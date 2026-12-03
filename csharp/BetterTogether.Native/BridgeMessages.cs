@@ -135,6 +135,9 @@ namespace BetterTogether.Native
         ProvideHostSave = 17,
         RequestTeleport = 18,
         ProvideTeleport = 19,
+        LocalPlayerSparHit = 20,
+        LocalPlayerAudio = 21,
+        LocalPlayerMapPos = 22,
     }
 
     /// <summary>
@@ -171,6 +174,16 @@ namespace BetterTogether.Native
         ApplyHostSave = 26,
         ServeTeleportRequest = 27,
         ExecuteTeleport = 28,
+        RemotePlayerSparHit = 29,
+        RemotePlayerAudio = 30,
+        RemotePlayerMapPos = 31,
+    }
+
+    public struct SteamOutboundFrame
+    {
+        public ulong PeerSteamId;
+        public bool Reliable;
+        public byte[] Payload;
     }
 
     public struct BridgeEvent
@@ -359,6 +372,26 @@ namespace BetterTogether.Native
                 case BridgeEventKind.ProvideTeleport:
                     w.WriteVarUInt32(ev.PlayerId);
                     w.WriteString(ev.TextA);
+                    w.WriteF32(ev.FloatA);
+                    w.WriteF32(ev.FloatB);
+                    break;
+                case BridgeEventKind.LocalPlayerSparHit:
+                    w.WriteVarUInt32(ev.SceneId);
+                    w.WriteVarUInt32(ev.PlayerId);
+                    w.WriteF32(ev.FloatA);
+                    w.WriteF32(ev.FloatB);
+                    w.WriteF32(ev.FloatC);
+                    w.WriteU8((byte)ev.IntA);
+                    break;
+                case BridgeEventKind.LocalPlayerAudio:
+                    w.WriteVarUInt32(ev.SceneId);
+                    w.WriteString(ev.TextA);
+                    w.WriteF32(ev.FloatA);
+                    w.WriteF32(ev.FloatB);
+                    w.WriteF32(ev.FloatC);
+                    w.WriteF32(ev.FloatD);
+                    break;
+                case BridgeEventKind.LocalPlayerMapPos:
                     w.WriteF32(ev.FloatA);
                     w.WriteF32(ev.FloatB);
                     break;
@@ -566,6 +599,29 @@ namespace BetterTogether.Native
                     cmd.FloatA = r.ReadF32();
                     cmd.FloatB = r.ReadF32();
                     break;
+                case BridgeCommandKind.RemotePlayerSparHit:
+                    cmd.PlayerId = r.ReadVarUInt32();
+                    cmd.SecondaryPlayerId = r.ReadVarUInt32();
+                    cmd.SceneId = r.ReadVarUInt32();
+                    cmd.FloatA = r.ReadF32();
+                    cmd.FloatB = r.ReadF32();
+                    cmd.FloatC = r.ReadF32();
+                    cmd.IntA = r.ReadU8();
+                    break;
+                case BridgeCommandKind.RemotePlayerAudio:
+                    cmd.PlayerId = r.ReadVarUInt32();
+                    cmd.SceneId = r.ReadVarUInt32();
+                    cmd.TextA = r.ReadString();
+                    cmd.FloatA = r.ReadF32();
+                    cmd.FloatB = r.ReadF32();
+                    cmd.FloatC = r.ReadF32();
+                    cmd.FloatD = r.ReadF32();
+                    break;
+                case BridgeCommandKind.RemotePlayerMapPos:
+                    cmd.PlayerId = r.ReadVarUInt32();
+                    cmd.FloatA = r.ReadF32();
+                    cmd.FloatB = r.ReadF32();
+                    break;
                 default:
                     throw new InvalidDataException($"Unknown BridgeCommandKind: {kind}");
             }
@@ -678,6 +734,25 @@ namespace BetterTogether.Native
                     throw new InvalidDataException($"Unknown WorldFlagKind: {kind}");
             }
             return f;
+        }
+
+        public static void ReadSteamOutboundBatch(ReadOnlySpan<byte> data, List<SteamOutboundFrame> destination)
+        {
+            destination.Clear();
+            var r = new PostcardReader(data);
+            int count = checked((int)r.ReadVarUInt32());
+            for (int i = 0; i < count; i++)
+            {
+                ulong steamId = r.ReadVarUInt64();
+                bool reliable = r.ReadBool();
+                byte[] payload = r.ReadBytes();
+                destination.Add(new SteamOutboundFrame
+                {
+                    PeerSteamId = steamId,
+                    Reliable = reliable,
+                    Payload = payload,
+                });
+            }
         }
     }
 }

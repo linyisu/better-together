@@ -94,6 +94,30 @@ namespace BetterTogether.Native
         [DllImport(__DllName, EntryPoint = "bt_free_buffer", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern void bt_free_buffer(BtBuffer buf);
 
+        /// <summary>
+        ///  Notify the SteamSockets transport bridge that a Steam peer connected.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "bt_engine_steam_on_peer_connected", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void bt_engine_steam_on_peer_connected(BtEngine* handle, ulong peer_steam_id);
+
+        /// <summary>
+        ///  Notify the SteamSockets transport bridge that a Steam peer disconnected.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "bt_engine_steam_on_peer_disconnected", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void bt_engine_steam_on_peer_disconnected(BtEngine* handle, ulong peer_steam_id, byte* reason_ptr, System.UIntPtr reason_len);
+
+        /// <summary>
+        ///  Feed a raw wire envelope received from Steamworks.NET into the SteamSockets transport bridge.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "bt_engine_steam_on_packet", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern int bt_engine_steam_on_packet(BtEngine* handle, ulong peer_steam_id, [MarshalAs(UnmanagedType.U1)] bool reliable, byte* payload_ptr, System.UIntPtr payload_len);
+
+        /// <summary>
+        ///  Drain outbound frames queued for Steamworks.NET (`SteamOutboundBatch` postcard-encoded).
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "bt_engine_steam_poll_outbound", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern BtBuffer bt_engine_steam_poll_outbound(BtEngine* handle);
+
 
     }
 

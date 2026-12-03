@@ -1,11 +1,12 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bt_protocol::{
     compress_bytes, decompress_bounded, BridgeCommand, BridgeCommandBatch, BridgeEvent,
     BridgeEventBatch, ChannelKind, LanAnnouncement, NetEntityId, PeerSummary, PlayerId, SceneId,
-    WireEnvelope, WirePacket, WorldFlagFilter, WorldFlagValue, MAX_RELIABLE_FRAME_BYTES,
-    PROTOCOL_VERSION,
+    SteamOutboundBatch, WireEnvelope, WirePacket, WorldFlagFilter, WorldFlagValue,
+    MAX_RELIABLE_FRAME_BYTES, PROTOCOL_VERSION,
 };
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::oneshot;
@@ -17,6 +18,7 @@ use crate::room::{RoomDispatch, RoomState};
 use crate::ticket::RoomTicket;
 use crate::transport::iroh::{IrohConfig, IrohTransport};
 use crate::transport::lan::{LanBroadcaster, LanScanner};
+use crate::transport::steam::{SteamBridgeTransport, SteamTransportBridge};
 use crate::transport::{
     ConnectionPathKind, PeerHandle, Transport, TransportBackendKind, TransportEvent,
 };
@@ -76,7 +78,7 @@ pub struct EngineStatus {
 
 #[derive(Debug, Clone)]
 struct JoinTarget {
-    ticket: RoomTicket,
+    ticket: Option<RoomTicket>,
     effective_pin: String,
     player_name: String,
     last_scene_name: String,
@@ -123,6 +125,7 @@ pub struct CoopEngine {
     config: EngineConfig,
     start_instant: Instant,
     role: SessionRole,
+    steam_bridge: Option<Arc<SteamTransportBridge>>,
     lan_scanner: Option<LanScanner>,
     last_lan_emit_ms: u64,
     pending_commands: Vec<BridgeCommand>,
@@ -150,6 +153,7 @@ impl CoopEngine {
             config,
             start_instant: Instant::now(),
             role: SessionRole::Idle,
+            steam_bridge: None,
             lan_scanner,
             last_lan_emit_ms: 0,
             pending_commands: Vec::with_capacity(64),
@@ -227,12 +231,39 @@ impl CoopEngine {
                 Ok(ticket_str)
             }
             TransportBackendKind::SteamSockets => {
-                Err(CoreError::UnsupportedBackend("SteamSockets (scheduled for Phase 2)"))
+                let bridge = SteamTransportBridge::new(None);
+                let transport = SteamBridgeTransport::new(Arc::clone(&bridge));
+                let room = RoomState::new(
+                    room_name,
+                    room_pin.clone(),
+                    host_name,
+                    self.config.max_players,
+                );
+                let ticket_str = "STEAM-HOST".to_string();
+
+                self.steam_bridge = Some(bridge);
+                self.pending_commands.push(BridgeCommand::RoomHosted {
+                    local_player_id: PlayerId::HOST,
+                    ticket: ticket_str.clone(),
+                    room_pin,
+                });
+
+                self.role = SessionRole::Host {
+                    room,
+                    transport: Box::new(transport),
+                    handle_to_player: HashMap::new(),
+                    player_to_handle: HashMap::new(),
+                    peer_last_seen_ms: HashMap::new(),
+                    ticket_str: ticket_str.clone(),
+                    broadcaster: None,
+                };
+
+                Ok(ticket_str)
             }
         }
     }
 
-    /// Join an existing room via a `BT1-...` room ticket.
+    /// Join an existing room via a `BT1-...` room ticket (Iroh) or `STEAM:<steam_id_u64>` (Steam).
     pub fn join_room(
         &mut self,
         ticket_str: &str,
@@ -258,7 +289,7 @@ impl CoopEngine {
                     .block_on(IrohTransport::connect(rt_handle, &ticket, iroh_cfg))?;
 
                 let join_target = JoinTarget {
-                    ticket: ticket.clone(),
+                    ticket: Some(ticket),
                     effective_pin: effective_pin.clone(),
                     player_name: player_name.clone(),
                     last_scene_name: String::new(),
@@ -291,9 +322,84 @@ impl CoopEngine {
                 Ok(())
             }
             TransportBackendKind::SteamSockets => {
-                Err(CoreError::UnsupportedBackend("SteamSockets (scheduled for Phase 2)"))
+                let raw = ticket_str
+                    .trim()
+                    .strip_prefix("STEAM:")
+                    .or_else(|| ticket_str.trim().strip_prefix("steam:"))
+                    .unwrap_or(ticket_str.trim());
+                let host_steam_id: u64 = raw.parse().map_err(|_| {
+                    CoreError::InvalidTicket(format!(
+                        "expected STEAM:<steam_id64> for SteamSockets backend, got '{ticket_str}'"
+                    ))
+                })?;
+
+                let effective_pin = room_pin_override.unwrap_or_default();
+                let bridge = SteamTransportBridge::new(Some(host_steam_id));
+                let transport = SteamBridgeTransport::new(Arc::clone(&bridge));
+
+                let hello = WireEnvelope {
+                    sender: PlayerId::NONE,
+                    packet: WirePacket::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        room_pin: effective_pin.clone(),
+                        player_name: player_name.clone(),
+                    },
+                };
+                transport.send_to(PeerHandle::HOST_LINK, ChannelKind::Reliable, &hello)?;
+
+                self.steam_bridge = Some(bridge);
+                self.role = SessionRole::Client {
+                    transport: Box::new(transport),
+                    join_target: JoinTarget {
+                        ticket: None,
+                        effective_pin,
+                        player_name,
+                        last_scene_name: String::new(),
+                    },
+                    local_player_id: PlayerId::NONE,
+                    host_player_id: PlayerId::HOST,
+                    welcomed: false,
+                    peers: HashMap::new(),
+                    scene_owners: HashMap::new(),
+                    local_scene_id: SceneId::NONE,
+                    last_ping_ms: 0,
+                    ping_seq: 0,
+                    rtt_ms: 0,
+                };
+                Ok(())
             }
         }
+    }
+
+    pub fn steam_on_peer_connected(&self, peer_steam_id: u64) {
+        if let Some(bridge) = &self.steam_bridge {
+            bridge.push_peer_connected(peer_steam_id);
+        }
+    }
+
+    pub fn steam_on_peer_disconnected(&self, peer_steam_id: u64, reason: String) {
+        if let Some(bridge) = &self.steam_bridge {
+            bridge.push_peer_disconnected(peer_steam_id, reason);
+        }
+    }
+
+    pub fn steam_on_packet(
+        &self,
+        peer_steam_id: u64,
+        reliable: bool,
+        payload: &[u8],
+    ) -> Result<(), CoreError> {
+        if let Some(bridge) = &self.steam_bridge {
+            bridge.push_raw_packet(peer_steam_id, reliable, payload)?;
+        }
+        Ok(())
+    }
+
+    pub fn steam_poll_outbound(&self) -> SteamOutboundBatch {
+        self.steam_bridge
+            .as_ref()
+            .map(|b| b.drain_outbound())
+            .unwrap_or_default()
     }
 
     /// Disconnect the active Host or Client session without shutting down the engine.
@@ -326,6 +432,7 @@ impl CoopEngine {
                 });
             }
         }
+        self.steam_bridge = None;
         self.player_interps.clear();
         self.enemy_interps.clear();
     }
@@ -688,18 +795,19 @@ impl CoopEngine {
                     }
                 }
             } else if now_ms >= *next_retry_ms {
-                let (tx, rx) = oneshot::channel();
-                let rt_handle = self.rt.handle().clone();
-                let ticket = join_target.ticket.clone();
-                let iroh_cfg = IrohConfig {
-                    use_relay: self.config.use_relay,
-                    ..IrohConfig::default()
-                };
-                self.rt.spawn(async move {
-                    let res = IrohTransport::connect(rt_handle, &ticket, iroh_cfg).await;
-                    let _ = tx.send(res);
-                });
-                *inflight = Some(rx);
+                if let Some(ticket) = join_target.ticket.clone() {
+                    let (tx, rx) = oneshot::channel();
+                    let rt_handle = self.rt.handle().clone();
+                    let iroh_cfg = IrohConfig {
+                        use_relay: self.config.use_relay,
+                        ..IrohConfig::default()
+                    };
+                    self.rt.spawn(async move {
+                        let res = IrohTransport::connect(rt_handle, &ticket, iroh_cfg).await;
+                        let _ = tx.send(res);
+                    });
+                    *inflight = Some(rx);
+                }
             }
         }
 
@@ -838,7 +946,9 @@ impl CoopEngine {
         match event {
             TransportEvent::PeerConnected { .. } => {}
             TransportEvent::PeerDisconnected { reason, .. } => {
-                if self.config.auto_reconnect {
+                let can_reconnect = self.config.auto_reconnect
+                    && matches!(self.config.backend, TransportBackendKind::IrohP2p);
+                if can_reconnect {
                     let old = std::mem::replace(&mut self.role, SessionRole::Idle);
                     if let SessionRole::Client {
                         transport,
@@ -1233,6 +1343,49 @@ impl CoopEngine {
                     y,
                 });
             }
+            WirePacket::PlayerSparHit {
+                scene_id,
+                target_player_id,
+                hit_x,
+                hit_y,
+                direction,
+                attack_type,
+            } => {
+                self.pending_commands.push(BridgeCommand::RemotePlayerSparHit {
+                    attacker_id: sender,
+                    target_player_id,
+                    scene_id,
+                    hit_x,
+                    hit_y,
+                    direction,
+                    attack_type,
+                });
+            }
+            WirePacket::PlayerAudio {
+                scene_id,
+                clip_name,
+                x,
+                y,
+                volume,
+                pitch,
+            } => {
+                self.pending_commands.push(BridgeCommand::RemotePlayerAudio {
+                    player_id: sender,
+                    scene_id,
+                    clip_name,
+                    x,
+                    y,
+                    volume,
+                    pitch,
+                });
+            }
+            WirePacket::PlayerMapPos { x, y } => {
+                self.pending_commands.push(BridgeCommand::RemotePlayerMapPos {
+                    player_id: sender,
+                    x,
+                    y,
+                });
+            }
             WirePacket::Hello { .. } | WirePacket::Ping { .. } => {}
         }
     }
@@ -1439,6 +1592,37 @@ fn bridge_event_to_packet(event: BridgeEvent, host_id: PlayerId) -> Option<WireP
             x,
             y,
         },
+        BridgeEvent::LocalPlayerSparHit {
+            scene_id,
+            target_player_id,
+            hit_x,
+            hit_y,
+            direction,
+            attack_type,
+        } => WirePacket::PlayerSparHit {
+            scene_id,
+            target_player_id,
+            hit_x,
+            hit_y,
+            direction,
+            attack_type,
+        },
+        BridgeEvent::LocalPlayerAudio {
+            scene_id,
+            clip_name,
+            x,
+            y,
+            volume,
+            pitch,
+        } => WirePacket::PlayerAudio {
+            scene_id,
+            clip_name,
+            x,
+            y,
+            volume,
+            pitch,
+        },
+        BridgeEvent::LocalPlayerMapPos { x, y } => WirePacket::PlayerMapPos { x, y },
     })
 }
 
@@ -1586,6 +1770,115 @@ mod tests {
         assert!(host_got_pose, "host should receive interpolated remote pose over QUIC datagram");
         assert!(host_got_damage, "host (SceneOwner) should receive EnemyDamage over reliable stream");
         assert!(client_saw_owner, "client should be informed Host is SceneOwner");
+
+        client.shutdown();
+        host.shutdown();
+    }
+
+    #[test]
+    fn steam_sockets_bridge_end_to_end_and_zero_damage_spar_hit() {
+        let steam_cfg = EngineConfig {
+            backend: TransportBackendKind::SteamSockets,
+            use_relay: false,
+            enable_lan_discovery: false,
+            auto_reconnect: false,
+            peer_timeout_ms: 15_000,
+            interpolation_delay_ms: 20,
+            max_players: 4,
+        };
+
+        let mut host = CoopEngine::new(steam_cfg.clone()).unwrap();
+        let mut client = CoopEngine::new(steam_cfg).unwrap();
+
+        const HOST_STEAM_ID: u64 = 76561198000000001;
+        const GUEST_STEAM_ID: u64 = 76561198000000002;
+
+        let ticket = host
+            .host_room("SteamCoop".into(), "8888".into(), "HostHornet".into())
+            .unwrap();
+        assert_eq!(ticket, "STEAM-HOST");
+
+        client
+            .join_room(
+                &format!("STEAM:{HOST_STEAM_ID}"),
+                Some("8888".into()),
+                "GuestHornet".into(),
+            )
+            .unwrap();
+        host.steam_on_peer_connected(GUEST_STEAM_ID);
+
+        let pump = |h: &mut CoopEngine, c: &mut CoopEngine, now_ms: u64| {
+            for f in c.steam_poll_outbound().frames {
+                assert_eq!(f.peer_steam_id, HOST_STEAM_ID);
+                h.steam_on_packet(GUEST_STEAM_ID, f.reliable, &f.payload)
+                    .unwrap();
+            }
+            for f in h.steam_poll_outbound().frames {
+                assert_eq!(f.peer_steam_id, GUEST_STEAM_ID);
+                c.steam_on_packet(HOST_STEAM_ID, f.reliable, &f.payload)
+                    .unwrap();
+            }
+            (h.tick(now_ms), c.tick(now_ms))
+        };
+
+        let mut connected = false;
+        for step in 0..10u64 {
+            let (_, cc) = pump(&mut host, &mut client, step * 16);
+            if cc
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, BridgeCommand::Connected { .. }))
+            {
+                connected = true;
+                break;
+            }
+        }
+        assert!(connected, "Steam bridge client should receive Welcome");
+
+        let scene_name = "BoneBottom_01".to_string();
+        let scene_id = SceneId::from_name(&scene_name);
+        host.push_events(BridgeEventBatch {
+            events: vec![BridgeEvent::LocalSceneChanged {
+                scene_name: scene_name.clone(),
+            }],
+        });
+        client.push_events(BridgeEventBatch {
+            events: vec![BridgeEvent::LocalSceneChanged {
+                scene_name,
+            }],
+        });
+        let _ = pump(&mut host, &mut client, 200);
+
+        // Client slashes Host for zero-damage sparring hitbox feedback
+        client.push_events(BridgeEventBatch {
+            events: vec![BridgeEvent::LocalPlayerSparHit {
+                scene_id,
+                target_player_id: PlayerId::HOST,
+                hit_x: 4.5,
+                hit_y: 2.0,
+                direction: 270.0,
+                attack_type: 0,
+            }],
+        });
+
+        let mut host_got_spar = false;
+        for step in 15..25u64 {
+            let (hc, _) = pump(&mut host, &mut client, step * 16);
+            if hc.commands.iter().any(|cmd| {
+                matches!(
+                    cmd,
+                    BridgeCommand::RemotePlayerSparHit {
+                        target_player_id: PlayerId::HOST,
+                        direction,
+                        ..
+                    } if (*direction - 270.0).abs() < 0.01
+                )
+            }) {
+                host_got_spar = true;
+                break;
+            }
+        }
+        assert!(host_got_spar, "host should receive non-damaging spar hit over Steam bridge");
 
         client.shutdown();
         host.shutdown();

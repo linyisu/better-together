@@ -1,0 +1,317 @@
+using System;
+using System.Collections.Generic;
+using BetterTogether.Native;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace BetterTogether.Bridge.Sync
+{
+    /// <summary>
+    /// Thin C# bridge for local Hornet motion/animation/sub-VFX capture and applying
+    /// Rust-interpolated poses, animations, and non-damaging sparring knockback feedback.
+    /// Zero per-frame FindObjectOfType calls on the hot path.
+    /// </summary>
+    public sealed class PlayerSyncBridge
+    {
+        private readonly BridgeRuntime _runtime;
+        private HeroController? _cachedHero;
+        private Rigidbody2D? _cachedRb;
+        private tk2dSprite? _cachedHeroSprite;
+
+        private string _lastSceneName = string.Empty;
+        private uint _motionSeq;
+        private float _lastMotionSentTime;
+        private float _localFlashTimer;
+        private Color _localBaseColor = Color.white;
+
+        private readonly Dictionary<ParticleSystem, bool> _trackedParticles = new Dictionary<ParticleSystem, bool>(16);
+        private readonly List<(ParticleSystem ps, string path)> _trackedParticleList = new List<(ParticleSystem, string)>(16);
+
+        public HeroController? LocalHero => _cachedHero;
+
+        public PlayerSyncBridge(BridgeRuntime runtime)
+        {
+            _runtime = runtime;
+        }
+
+        public void Reset()
+        {
+            _lastSceneName = string.Empty;
+            _motionSeq = 0;
+            _trackedParticles.Clear();
+            _trackedParticleList.Clear();
+        }
+
+        public void ForceSendCurrentScene()
+        {
+            string sceneName = SceneManager.GetActiveScene().name;
+            if (string.IsNullOrEmpty(sceneName)) return;
+            _lastSceneName = sceneName;
+            _runtime.Session.CurrentSceneName = sceneName;
+            _runtime.Session.CurrentSceneId = NativeEngine.ComputeSceneId(sceneName);
+
+            _runtime.EnqueueEvent(new BridgeEvent
+            {
+                Kind = BridgeEventKind.LocalSceneChanged,
+                TextA = sceneName,
+            });
+        }
+
+        public void TickCollect()
+        {
+            string sceneName = SceneManager.GetActiveScene().name;
+            if (!string.IsNullOrEmpty(sceneName) && sceneName != _lastSceneName)
+            {
+                _lastSceneName = sceneName;
+                _runtime.Session.CurrentSceneName = sceneName;
+                _runtime.Session.CurrentSceneId = NativeEngine.ComputeSceneId(sceneName);
+                RefreshHeroCache();
+                RefreshAvatarVisibilities();
+
+                if (_runtime.Session.IsActive)
+                {
+                    _runtime.EnqueueEvent(new BridgeEvent
+                    {
+                        Kind = BridgeEventKind.LocalSceneChanged,
+                        TextA = sceneName,
+                    });
+                }
+            }
+
+            if (_cachedHero == null)
+                RefreshHeroCache();
+
+            if (!_runtime.Session.IsActive || _cachedHero == null)
+                return;
+
+            // 1. Stream motion snapshot at configured Hz (interpolated in Rust!)
+            int hz = Mathf.Clamp(_runtime.Config.PlayerSyncHz.Value, 15, 60);
+            float interval = 1f / hz;
+            float now = Time.unscaledTime;
+            if (now - _lastMotionSentTime >= interval)
+            {
+                _lastMotionSentTime = now;
+                Vector3 pos = _cachedHero.transform.position;
+                Vector2 vel = _cachedRb != null ? _cachedRb.linearVelocity : Vector2.zero;
+                float scaleX = _cachedHero.transform.localScale.x < 0f ? -1f : 1f;
+
+                _runtime.EnqueueEvent(new BridgeEvent
+                {
+                    Kind = BridgeEventKind.LocalPlayerMotion,
+                    SceneId = _runtime.Session.CurrentSceneId,
+                    Snapshot = new MotionSnapshot
+                    {
+                        Seq = ++_motionSeq,
+                        TimestampMs = (uint)(Time.unscaledTime * 1000f),
+                        X = pos.x,
+                        Y = pos.y,
+                        Vx = vel.x,
+                        Vy = vel.y,
+                        ScaleX = scaleX,
+                    },
+                });
+            }
+
+            // 2. Track local Hornet child ParticleSystem transitions (zero allocations)
+            for (int i = 0; i < _trackedParticleList.Count; i++)
+            {
+                var (ps, path) = _trackedParticleList[i];
+                if (ps == null) continue;
+                bool playing = ps.isPlaying && ps.gameObject.activeInHierarchy;
+                if (_trackedParticles.TryGetValue(ps, out bool wasPlaying) && wasPlaying != playing)
+                {
+                    _trackedParticles[ps] = playing;
+                    _runtime.EnqueueEvent(new BridgeEvent
+                    {
+                        Kind = BridgeEventKind.LocalPlayerParticle,
+                        SceneId = _runtime.Session.CurrentSceneId,
+                        TextA = path,
+                        BoolA = playing,
+                    });
+                }
+            }
+        }
+
+        public void TickApply()
+        {
+            if (_localFlashTimer > 0f)
+            {
+                _localFlashTimer -= Time.deltaTime;
+                if (_localFlashTimer <= 0f && _cachedHeroSprite != null)
+                    _cachedHeroSprite.color = _localBaseColor;
+            }
+        }
+
+        public void OnLocalMainAnimPlayed(string clipName, int startFrame, float fps)
+        {
+            if (!_runtime.Session.IsActive || string.IsNullOrEmpty(clipName)) return;
+            ToolCrestId crest = DetectCurrentCrest();
+
+            _runtime.EnqueueEvent(new BridgeEvent
+            {
+                Kind = BridgeEventKind.LocalPlayerAnim,
+                SceneId = _runtime.Session.CurrentSceneId,
+                TextA = clipName,
+                Crest = crest,
+                IntA = startFrame,
+                FloatA = fps,
+            });
+        }
+
+        public void OnLocalSubAnimPlayed(Transform animTransform, string clipName, float durationSec)
+        {
+            if (!_runtime.Session.IsActive || _cachedHero == null || string.IsNullOrEmpty(clipName)) return;
+            string relPath = RemotePlayerAvatar.GetRelativePath(_cachedHero.transform, animTransform);
+            if (string.IsNullOrEmpty(relPath)) return;
+
+            _runtime.EnqueueEvent(new BridgeEvent
+            {
+                Kind = BridgeEventKind.LocalPlayerSubAnim,
+                SceneId = _runtime.Session.CurrentSceneId,
+                TextA = relPath,
+                TextB = clipName,
+                BoolA = true,
+                FloatA = durationSec,
+            });
+        }
+
+        public void HandleRemotePose(uint playerId, uint sceneId, in InterpolatedPose pose)
+        {
+            if (sceneId != _runtime.Session.CurrentSceneId) return;
+            RemotePlayerAvatar? avatar = EnsureAvatar(playerId);
+            if (avatar == null) return;
+            if (!avatar.IsVisible) avatar.SetVisible(true);
+            avatar.ApplyPose(pose);
+        }
+
+        public void HandleRemoteAnim(uint playerId, uint sceneId, string clipName, ToolCrestId crest, int startFrame, float fps)
+        {
+            if (sceneId != _runtime.Session.CurrentSceneId) return;
+            RemotePlayerAvatar? avatar = EnsureAvatar(playerId);
+            avatar?.ApplyAnimation(clipName, crest, startFrame, fps);
+        }
+
+        public void HandleRemoteSubAnim(uint playerId, uint sceneId, string relPath, string clipName, bool visible, float durationSec)
+        {
+            if (sceneId != _runtime.Session.CurrentSceneId) return;
+            RemotePlayerAvatar? avatar = EnsureAvatar(playerId);
+            avatar?.ApplySubAnim(relPath, clipName, visible, durationSec);
+        }
+
+        public void HandleRemoteParticle(uint playerId, uint sceneId, string relPath, bool playing)
+        {
+            if (sceneId != _runtime.Session.CurrentSceneId) return;
+            RemotePlayerAvatar? avatar = EnsureAvatar(playerId);
+            avatar?.ApplyParticle(relPath, playing);
+        }
+
+        public void HandleRemoteSparHit(uint attackerId, uint targetPlayerId, uint sceneId, float hitX, float hitY, float direction, byte attackType)
+        {
+            if (sceneId != _runtime.Session.CurrentSceneId) return;
+
+            Vector3 pos = new Vector3(hitX, hitY, 0f);
+            RemotePlayerAvatar.SpawnClashSpark(pos, direction);
+            RemotePlayerAvatar.PlayClashAudio(pos);
+
+            // If WE are the teammate who got playfully struck: visual flash + gentle zero-damage nudge (STRICTLY NO HP LOSS!)
+            if (targetPlayerId == _runtime.Session.LocalPlayerId && _cachedHero != null)
+            {
+                if (_cachedHeroSprite != null)
+                {
+                    _localBaseColor = Color.white;
+                    _cachedHeroSprite.color = new Color(1.0f, 0.94f, 0.65f, 1.0f);
+                    _localFlashTimer = 0.14f;
+                }
+
+                if (_cachedRb != null && _runtime.Config.EnableSparringHitbox.Value)
+                {
+                    float rad = direction * Mathf.Deg2Rad;
+                    Vector2 impulse = new Vector2(Mathf.Cos(rad), Mathf.Sin(rad) * 0.4f) * 5.5f;
+                    _cachedRb.linearVelocity += impulse;
+                }
+                return;
+            }
+
+            // Otherwise flash the remote avatar who got hit
+            if (_runtime.Session.RemotePeers.TryGetValue(targetPlayerId, out var peer) && peer.Avatar != null)
+            {
+                peer.Avatar.TriggerSparVisual(pos, direction);
+            }
+        }
+
+        public void RefreshAvatarVisibilities()
+        {
+            uint myScene = _runtime.Session.CurrentSceneId;
+            foreach (var kv in _runtime.Session.RemotePeers)
+            {
+                var peer = kv.Value;
+                bool sameScene = myScene != 0 && peer.SceneId == myScene;
+                if (peer.Avatar != null)
+                    peer.Avatar.SetVisible(sameScene);
+            }
+        }
+
+        private RemotePlayerAvatar? EnsureAvatar(uint playerId)
+        {
+            if (!_runtime.Session.RemotePeers.TryGetValue(playerId, out RemotePeerState? peer))
+                return null;
+            if (peer.Avatar != null) return peer.Avatar;
+
+            if (_cachedHero == null) RefreshHeroCache();
+            if (_cachedHero == null) return null;
+
+            peer.Avatar = RemotePlayerAvatar.Create(playerId, peer.Name, _cachedHero);
+            return peer.Avatar;
+        }
+
+        private void RefreshHeroCache()
+        {
+            _cachedHero = HeroController.SilentInstance ?? HeroController.instance;
+            if (_cachedHero == null)
+            {
+                _cachedRb = null;
+                _cachedHeroSprite = null;
+                return;
+            }
+
+            _cachedRb = _cachedHero.GetComponent<Rigidbody2D>();
+            _cachedHeroSprite = _cachedHero.GetComponent<tk2dSprite>();
+
+            _trackedParticles.Clear();
+            _trackedParticleList.Clear();
+            var psAll = _cachedHero.GetComponentsInChildren<ParticleSystem>(true);
+            for (int i = 0; i < psAll.Length; i++)
+            {
+                var ps = psAll[i];
+                if (ps == null || ps.transform == _cachedHero.transform) continue;
+                string rel = RemotePlayerAvatar.GetRelativePath(_cachedHero.transform, ps.transform);
+                if (string.IsNullOrEmpty(rel) || _trackedParticles.ContainsKey(ps)) continue;
+                _trackedParticles[ps] = ps.isPlaying && ps.gameObject.activeInHierarchy;
+                _trackedParticleList.Add((ps, rel));
+            }
+        }
+
+        private static ToolCrestId DetectCurrentCrest()
+        {
+            try
+            {
+                string id = PlayerData.instance != null ? PlayerData.instance.CurrentCrestID : string.Empty;
+                return id switch
+                {
+                    "Hunter_v3" or "Hunter" => ToolCrestId.HunterV3,
+                    "Reaper" => ToolCrestId.Reaper,
+                    "Wanderer" => ToolCrestId.Wanderer,
+                    "Warrior" => ToolCrestId.Warrior,
+                    "Witch" => ToolCrestId.Witch,
+                    "Toolmaster" => ToolCrestId.Toolmaster,
+                    "Spell" => ToolCrestId.Spell,
+                    _ => ToolCrestId.Unknown,
+                };
+            }
+            catch
+            {
+                return ToolCrestId.Unknown;
+            }
+        }
+    }
+}

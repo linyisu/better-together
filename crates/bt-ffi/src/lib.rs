@@ -341,6 +341,89 @@ pub extern "C" fn bt_free_buffer(buf: BtBuffer) {
     }
 }
 
+/// Notify the SteamSockets transport bridge that a Steam peer connected.
+#[no_mangle]
+pub extern "C" fn bt_engine_steam_on_peer_connected(handle: *mut BtEngine, peer_steam_id: u64) {
+    let Some(state) = (unsafe { handle.as_ref() }) else {
+        return;
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        state.engine.steam_on_peer_connected(peer_steam_id);
+    }));
+}
+
+/// Notify the SteamSockets transport bridge that a Steam peer disconnected.
+#[no_mangle]
+pub extern "C" fn bt_engine_steam_on_peer_disconnected(
+    handle: *mut BtEngine,
+    peer_steam_id: u64,
+    reason_ptr: *const u8,
+    reason_len: usize,
+) {
+    let Some(state) = (unsafe { handle.as_ref() }) else {
+        return;
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let reason = unsafe { read_utf8(reason_ptr, reason_len) };
+        state
+            .engine
+            .steam_on_peer_disconnected(peer_steam_id, reason);
+    }));
+}
+
+/// Feed a raw wire envelope received from Steamworks.NET into the SteamSockets transport bridge.
+#[no_mangle]
+pub extern "C" fn bt_engine_steam_on_packet(
+    handle: *mut BtEngine,
+    peer_steam_id: u64,
+    reliable: bool,
+    payload_ptr: *const u8,
+    payload_len: usize,
+) -> i32 {
+    let Some(state) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    if payload_ptr.is_null() || payload_len == 0 {
+        return 0;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let slice = unsafe { std::slice::from_raw_parts(payload_ptr, payload_len) };
+        match state
+            .engine
+            .steam_on_packet(peer_steam_id, reliable, slice)
+        {
+            Ok(()) => 0,
+            Err(e) => {
+                state.last_error = format!("invalid steam packet: {e}");
+                -4
+            }
+        }
+    }));
+    res.unwrap_or(-99)
+}
+
+/// Drain outbound frames queued for Steamworks.NET (`SteamOutboundBatch` postcard-encoded).
+#[no_mangle]
+pub extern "C" fn bt_engine_steam_poll_outbound(handle: *mut BtEngine) -> BtBuffer {
+    let Some(state) = (unsafe { handle.as_mut() }) else {
+        return BtBuffer::empty();
+    };
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let batch = state.engine.steam_poll_outbound();
+        if batch.frames.is_empty() {
+            return BtBuffer::empty();
+        }
+        match encode_raw(&batch) {
+            Ok(bytes) => BtBuffer::from_vec(bytes),
+            Err(e) => {
+                state.last_error = format!("failed to encode steam outbound batch: {e}");
+                BtBuffer::empty()
+            }
+        }
+    }));
+    res.unwrap_or_else(|_| BtBuffer::empty())
+}
+
 unsafe fn read_utf8(ptr: *const u8, len: usize) -> String {
     if ptr.is_null() || len == 0 {
         return String::new();

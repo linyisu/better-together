@@ -1,0 +1,12 @@
+<Project>
+  <PropertyGroup>
+    <SilksongGameDir Condition="'$(SilksongGameDir)' == '' and '$(SILKSONG_GAME_DIR)' != ''">$(SILKSONG_GAME_DIR)</SilksongGameDir>
+    <SilksongGameDir Condition="'$(SilksongGameDir)' == ''">/home/linyisu/.local/share/Steam/steamapps/common/Hollow Knight Silksong</SilksongGameDir>
+    <ManagedDir>$(SilksongGameDir)/Hollow Knight Silksong_Data/Managed</ManagedDir>
+    <BepInExCoreDir>$(SilksongGameDir)/BepInEx/core</BepInExCoreDir>
+    <BepInExPluginDir>$(SilksongGameDir)/BepInEx/plugins/BetterTogether</BepInExPluginDir>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+</Project>

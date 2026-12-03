@@ -115,6 +115,27 @@ pub enum BridgeEvent {
         x: f32,
         y: f32,
     },
+    /// Zero-damage teammate attack clash / pogo sparring event (strictly NO PvP HP loss).
+    LocalPlayerSparHit {
+        scene_id: SceneId,
+        target_player_id: PlayerId,
+        hit_x: f32,
+        hit_y: f32,
+        direction: f32,
+        attack_type: u8,
+    },
+    LocalPlayerAudio {
+        scene_id: SceneId,
+        clip_name: String,
+        x: f32,
+        y: f32,
+        volume: f32,
+        pitch: f32,
+    },
+    LocalPlayerMapPos {
+        x: f32,
+        y: f32,
+    },
 }
 
 /// Interpolated 2D pose output calculated in Rust for a remote player or enemy.
@@ -287,4 +308,42 @@ pub enum BridgeCommand {
         x: f32,
         y: f32,
     },
+    /// Non-damaging sparring hit feedback (VFX/SFX/recoil, zero damage).
+    RemotePlayerSparHit {
+        attacker_id: PlayerId,
+        target_player_id: PlayerId,
+        scene_id: SceneId,
+        hit_x: f32,
+        hit_y: f32,
+        direction: f32,
+        attack_type: u8,
+    },
+    RemotePlayerAudio {
+        player_id: PlayerId,
+        scene_id: SceneId,
+        clip_name: String,
+        x: f32,
+        y: f32,
+        volume: f32,
+        pitch: f32,
+    },
+    RemotePlayerMapPos {
+        player_id: PlayerId,
+        x: f32,
+        y: f32,
+    },
+}
+
+/// Outbound Steam Networking Sockets frame drained by C# bridge to send via Steamworks.NET.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteamOutboundFrame {
+    pub peer_steam_id: u64,
+    pub reliable: bool,
+    pub payload: Vec<u8>,
+}
+
+/// Batch of outbound Steam frames polled once per frame when using `SteamSockets` backend.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteamOutboundBatch {
+    pub frames: Vec<SteamOutboundFrame>,
 }

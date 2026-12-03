@@ -282,15 +282,40 @@ pub enum WirePacket {
         x: f32,
         y: f32,
     },
+
+    // --- Co-op Sparring (Zero-Damage Hitbox Feedback), Audio & Map ---
+    /// Non-damaging sparring hit feedback when teammates clash/pogo each other (strictly NO PvP damage).
+    PlayerSparHit {
+        scene_id: SceneId,
+        target_player_id: PlayerId,
+        hit_x: f32,
+        hit_y: f32,
+        direction: f32,
+        attack_type: u8,
+    },
+    PlayerAudio {
+        scene_id: SceneId,
+        clip_name: String,
+        x: f32,
+        y: f32,
+        volume: f32,
+        pitch: f32,
+    },
+    PlayerMapPos {
+        x: f32,
+        y: f32,
+    },
 }
 
 impl WirePacket {
     /// Returns the preferred transport channel for this packet type.
     pub const fn channel(&self) -> ChannelKind {
         match self {
-            Self::PlayerMotion { .. } | Self::EnemyMotion { .. } | Self::VfxMove { .. } => {
-                ChannelKind::Unreliable
-            }
+            Self::PlayerMotion { .. }
+            | Self::EnemyMotion { .. }
+            | Self::VfxMove { .. }
+            | Self::PlayerAudio { .. }
+            | Self::PlayerMapPos { .. } => ChannelKind::Unreliable,
             _ => ChannelKind::Reliable,
         }
     }
@@ -320,7 +345,9 @@ impl WirePacket {
             | Self::EnemyTarget { scene_id, .. }
             | Self::EnemyHp { scene_id, .. }
             | Self::EnemyDie { scene_id, .. }
-            | Self::BattleWave { scene_id, .. } => {
+            | Self::BattleWave { scene_id, .. }
+            | Self::PlayerSparHit { scene_id, .. }
+            | Self::PlayerAudio { scene_id, .. } => {
                 let effective = if *scene_id == SceneId::NONE {
                     sender_scene
                 } else {
@@ -346,7 +373,7 @@ impl WirePacket {
                 }
             }
 
-            Self::WorldFlag(_) => ForwardScope::Room,
+            Self::WorldFlag(_) | Self::PlayerMapPos { .. } => ForwardScope::Room,
 
             Self::HostSaveRequest { target_host_id, .. } => ForwardScope::Targeted(*target_host_id),
             Self::HostSaveData { target_player_id, .. }

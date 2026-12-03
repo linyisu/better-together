@@ -1,5 +1,6 @@
 pub mod iroh;
 pub mod lan;
+pub mod steam;
 
 use bt_protocol::{ChannelKind, WireEnvelope};
 

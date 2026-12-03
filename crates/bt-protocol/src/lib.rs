@@ -4,7 +4,10 @@ pub mod ids;
 pub mod messages;
 pub mod world_filter;
 
-pub use bridge::{BridgeCommand, BridgeCommandBatch, BridgeEvent, BridgeEventBatch, InterpolatedPose};
+pub use bridge::{
+    BridgeCommand, BridgeCommandBatch, BridgeEvent, BridgeEventBatch, InterpolatedPose,
+    SteamOutboundBatch, SteamOutboundFrame,
+};
 pub use codec::{
     compress_bytes, decode_datagram, decode_raw, decode_reliable_body, decompress_bounded,
     encode_datagram, encode_raw, encode_reliable_frame, CodecError,

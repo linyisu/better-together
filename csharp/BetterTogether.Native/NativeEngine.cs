@@ -187,6 +187,48 @@ namespace BetterTogether.Native
             return ConsumeUtf8Buffer(NativeMethods.bt_engine_last_error(_handle));
         }
 
+        public void SteamOnPeerConnected(ulong peerSteamId)
+        {
+            if (_handle == null) return;
+            NativeMethods.bt_engine_steam_on_peer_connected(_handle, peerSteamId);
+        }
+
+        public void SteamOnPeerDisconnected(ulong peerSteamId, string reason = "steam disconnect")
+        {
+            if (_handle == null) return;
+            byte[] bytes = Encoding.UTF8.GetBytes(reason ?? string.Empty);
+            fixed (byte* ptr = bytes)
+            {
+                NativeMethods.bt_engine_steam_on_peer_disconnected(_handle, peerSteamId, ptr, (UIntPtr)bytes.Length);
+            }
+        }
+
+        public void SteamOnPacket(ulong peerSteamId, bool reliable, ReadOnlySpan<byte> payload)
+        {
+            if (_handle == null || payload.IsEmpty) return;
+            fixed (byte* ptr = payload)
+            {
+                NativeMethods.bt_engine_steam_on_packet(_handle, peerSteamId, reliable, ptr, (UIntPtr)payload.Length);
+            }
+        }
+
+        public void SteamPollOutbound(List<SteamOutboundFrame> destination)
+        {
+            destination.Clear();
+            if (_handle == null) return;
+            BtBuffer buf = NativeMethods.bt_engine_steam_poll_outbound(_handle);
+            if (buf.ptr == null || buf.len == UIntPtr.Zero) return;
+            try
+            {
+                var span = new ReadOnlySpan<byte>(buf.ptr, checked((int)buf.len.ToUInt64()));
+                BridgeCodec.ReadSteamOutboundBatch(span, destination);
+            }
+            finally
+            {
+                NativeMethods.bt_free_buffer(buf);
+            }
+        }
+
         public static uint ComputeSceneId(string sceneName)
         {
             if (string.IsNullOrEmpty(sceneName)) return 0;

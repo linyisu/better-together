@@ -13,6 +13,7 @@ static class Program
         TestGoldenEvents(Path.Combine(goldenDir, "bridge_events.postcard"));
         TestGoldenCommands(Path.Combine(goldenDir, "bridge_commands.postcard"));
         TestLiveNativeP2pRoundtrip();
+        TestLiveSteamBridgeAndSparHit();
         Console.WriteLine("ALL C# NATIVE CONFORMANCE & FFI P2P TESTS PASSED.");
         return 0;
     }
@@ -155,5 +156,97 @@ static class Program
             throw new Exception($"Unexpected client status: state={st.State}, id={st.LocalPlayerId}, path={st.PathKind}");
 
         Console.WriteLine($"[PASS] Live C# <-> Rust iroh QUIC P2P roundtrip (id=#{st.LocalPlayerId}, path={st.PathKind})");
+    }
+
+    static void TestLiveSteamBridgeAndSparHit()
+    {
+        var opts = new EngineOptions
+        {
+            Backend = TransportBackend.SteamSockets,
+            UseRelay = false,
+            EnableLanDiscovery = false,
+            AutoReconnect = false,
+            InterpolationDelayMs = 20,
+            MaxPlayers = 4,
+        };
+
+        using var host = new NativeEngine(opts);
+        using var client = new NativeEngine(opts);
+
+        const ulong hostSteamId = 76561198000010001UL;
+        const ulong guestSteamId = 76561198000010002UL;
+
+        string ticket = host.HostRoom("SteamFfiRoom", "9999", "Host");
+        if (ticket != "STEAM-HOST")
+            throw new Exception($"Unexpected Steam host ticket: {ticket}");
+
+        client.JoinRoom($"STEAM:{hostSteamId}", "9999", "Guest");
+        host.SteamOnPeerConnected(guestSteamId);
+
+        var hostOut = new List<SteamOutboundFrame>();
+        var clientOut = new List<SteamOutboundFrame>();
+        var hostCmds = new List<BridgeCommand>();
+        var clientCmds = new List<BridgeCommand>();
+
+        void Pump(ulong nowMs)
+        {
+            client.SteamPollOutbound(clientOut);
+            foreach (var f in clientOut)
+                host.SteamOnPacket(guestSteamId, f.Reliable, f.Payload);
+
+            host.SteamPollOutbound(hostOut);
+            foreach (var f in hostOut)
+                client.SteamOnPacket(hostSteamId, f.Reliable, f.Payload);
+
+            host.Tick(nowMs, hostCmds);
+            client.Tick(nowMs, clientCmds);
+        }
+
+        bool connected = false;
+        for (ulong step = 0; step < 12; step++)
+        {
+            Pump(step * 16);
+            if (clientCmds.Any(c => c.Kind == BridgeCommandKind.Connected))
+            {
+                connected = true;
+                break;
+            }
+        }
+        if (!connected)
+            throw new Exception("C# SteamSockets bridge failed to connect");
+
+        uint sceneId = NativeEngine.ComputeSceneId("BoneBottom_01");
+        host.PushEvents(new[] { new BridgeEvent { Kind = BridgeEventKind.LocalSceneChanged, TextA = "BoneBottom_01" } });
+        client.PushEvents(new[] { new BridgeEvent { Kind = BridgeEventKind.LocalSceneChanged, TextA = "BoneBottom_01" } });
+        Pump(240);
+
+        client.PushEvents(new[]
+        {
+            new BridgeEvent
+            {
+                Kind = BridgeEventKind.LocalPlayerSparHit,
+                SceneId = sceneId,
+                PlayerId = 1,
+                FloatA = 3.5f,
+                FloatB = 1.25f,
+                FloatC = 270f,
+                IntA = 0,
+            }
+        });
+
+        bool gotSpar = false;
+        for (ulong step = 16; step < 24; step++)
+        {
+            Pump(step * 16);
+            if (hostCmds.Any(c => c.Kind == BridgeCommandKind.RemotePlayerSparHit && c.SecondaryPlayerId == 1 && Math.Abs(c.FloatC - 270f) < 0.01f))
+            {
+                gotSpar = true;
+                break;
+            }
+        }
+        if (!gotSpar)
+            throw new Exception("Host did not receive RemotePlayerSparHit over SteamSockets FFI bridge");
+
+        Console.WriteLine("[PASS] Live C# <-> Rust SteamSockets bridge + zero-damage SparHit roundtrip");
     }
 }
