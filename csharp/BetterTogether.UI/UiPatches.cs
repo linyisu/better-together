@@ -1,52 +1,75 @@
 using HarmonyLib;
+using UnityEngine.UI;
 
 namespace BetterTogether.UI
 {
-    /// <summary>
-    /// Ensures Silksong's MainMenuOptions.ConfigureNavigation NEVER overwrites explicit keyboard/gamepad
-    /// focus navigation past our injected Main Menu "联机" button (especially on Steam where
-    /// HasNativeAchievementsDialog hides AchievementsButton and rewires OptionsButton -> Extras/Quit).
-    /// </summary>
     [HarmonyPatch(typeof(MainMenuOptions), nameof(MainMenuOptions.ConfigureNavigation))]
     internal static class MainMenuOptionsConfigureNavPatch
     {
-        private static void Postfix(MainMenuOptions __instance)
+        private static void Postfix()
         {
-            NativeCoopMenuController.Instance?.OnMainMenuConfigureNavigation(__instance);
+            NativeCoopMenuManager.Instance?.RepairMainMenuNavigation();
         }
     }
 
-    /// <summary>
-    /// Ensures MenuButtonList.SetupActive on Main Menu or Pause Menu keeps our injected "联机"
-    /// button in the active keyboard/gamepad navigation loop whenever Silksong rebuilds menu lists.
-    /// </summary>
     [HarmonyPatch(typeof(MenuButtonList), nameof(MenuButtonList.SetupActive))]
     internal static class MenuButtonListSetupActivePatch
     {
         private static void Prefix(MenuButtonList __instance)
         {
-            NativeCoopMenuController.Instance?.EnsureRegisteredInMenuButtonList(__instance);
+            NativeCoopMenuManager.Instance?.OnBeforeMenuButtonListSetup(__instance);
         }
 
         private static void Postfix(MenuButtonList __instance)
         {
-            NativeCoopMenuController.Instance?.OnMenuButtonListSetupComplete(__instance);
+            NativeCoopMenuManager.Instance?.OnAfterMenuButtonListSetup(__instance);
         }
     }
 
     /// <summary>
-    /// Intercepts UIManager.UIGoBack when our cloned Coop MenuScreen is open so pressing Esc / Gamepad B
-    /// on ANY MenuSelectable (or when nothing is selected) cleanly closes Coop MenuScreen with native audio.
+    /// Keeps our Pause Menu "联机" button as a 100% genuine PauseMenuButton (preserving native cursors,
+    /// flashEffect, audio, sizing, and OnCancel unpause) while routing OnSubmit to OpenCoopFromPause.
+    /// </summary>
+    [HarmonyPatch(typeof(PauseMenuButton), nameof(PauseMenuButton.OnSubmit))]
+    internal static class PauseMenuButtonSubmitPatch
+    {
+        private static bool Prefix(PauseMenuButton __instance)
+        {
+            var mgr = NativeCoopMenuManager.Instance;
+            if (mgr != null && mgr.IsPauseCoopButton(__instance))
+            {
+                mgr.TriggerPauseCoopSubmit(__instance);
+                return false;
+            }
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Captures value changes on all cloned native MenuOptionHorizontal ("< 左右切换 >") rows.
+    /// </summary>
+    [HarmonyPatch(typeof(MenuOptionHorizontal), "UpdateSetting")]
+    internal static class MenuOptionHorizontalUpdateSettingPatch
+    {
+        private static void Postfix(MenuOptionHorizontal __instance)
+        {
+            NativeCoopMenuManager.Instance?.OnHorizontalOptionChanged(__instance);
+        }
+    }
+
+    /// <summary>
+    /// Intercepts UIManager.UIGoBack when our Coop MenuScreen or Coop Settings MenuScreen is open
+    /// so Esc / Gamepad B / X backs out natively with cancel audio and vibration.
     /// </summary>
     [HarmonyPatch(typeof(UIManager), nameof(UIManager.UIGoBack))]
     internal static class UIManagerGoBackPatch
     {
         private static bool Prefix(ref bool __result)
         {
-            var ctrl = NativeCoopMenuController.Instance;
-            if (ctrl != null && ctrl.IsOpen)
+            var mgr = NativeCoopMenuManager.Instance;
+            if (mgr != null && mgr.IsAnyCoopScreenOpen)
             {
-                ctrl.OnBackPressed();
+                mgr.HandleBackNavigation();
                 __result = true;
                 return false;
             }

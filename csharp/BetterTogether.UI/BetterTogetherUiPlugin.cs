@@ -20,8 +20,8 @@ namespace BetterTogether.UI
         {
             var host = new GameObject("BetterTogether_NativeMenuUI");
             DontDestroyOnLoad(host);
-            var controller = host.AddComponent<NativeCoopMenuController>();
-            controller.Initialize(Logger);
+            var manager = host.AddComponent<NativeCoopMenuManager>();
+            manager.Initialize(Logger);
 
             _harmony = new Harmony(PluginGuid);
             try
@@ -33,7 +33,7 @@ namespace BetterTogether.UI
                 Logger.LogError($"UI Harmony patch error: {ex}");
             }
 
-            Logger.LogInfo($"{PluginName} v{PluginVersion} ready (100% native MenuScreen + MenuButtonList + Gamepad/Keyboard nav).");
+            Logger.LogInfo($"{PluginName} v{PluginVersion} loaded.");
         }
 
         private void OnDestroy()

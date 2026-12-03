@@ -11,12 +11,12 @@ namespace BetterTogether.Bridge.Patches
         new[] { typeof(int), typeof(Action<bool>), typeof(bool), typeof(AutoSaveName) })]
     internal static class GuestDiskSaveGuardPatch
     {
-        private static bool Prefix(Action<bool>? callback)
+        private static bool Prefix(Action<bool>? ogCallback)
         {
             var rt = BridgeRuntime.Instance;
             if (rt != null && rt.WorldSaveSync.DiskSaveGuardActive)
             {
-                callback?.Invoke(true);
+                ogCallback?.Invoke(true);
                 return false;
             }
             return true;
