@@ -1,4 +1,5 @@
 using System;
+using System.Reflection;
 using TMPro;
 using TeamCherry.Localization;
 using UnityEngine;
@@ -8,6 +9,9 @@ namespace BetterTogether.UI
 {
     internal static class NativeTextHelper
     {
+        private static readonly FieldInfo? HasApplyButtonField =
+            typeof(MenuOptionHorizontal).GetField("hasApplyButton", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
         public static bool IsChineseLanguage()
         {
             try
@@ -50,26 +54,31 @@ namespace BetterTogether.UI
         }
 
         /// <summary>
-        /// Configures a cloned Silksong `MenuOptionHorizontal` (`左标题    < 右选项 >`):
-        /// strips localization overwriters, sets the left title label, and configures the option list.
+        /// Configures a genuine Silksong `MenuOptionHorizontal` (`左标题    < 右选项 >`):
+        /// strips localization overwriters, clears `menuSetting` / `applyButton`, sets left title label,
+        /// and populates the option list cleanly.
         /// </summary>
         public static void ConfigureHorizontalOption(
             MenuOptionHorizontal opt,
+            GameObject rowRoot,
             string leftTitle,
             string[] options,
             int selectedIndex)
         {
             if (opt == null) return;
-            StripLocalizationScripts(opt.gameObject);
+            StripLocalizationScripts(rowRoot != null ? rowRoot : opt.gameObject);
 
             opt.localizeText = false;
             opt.menuSetting = null;
             opt.applyButton = null;
             opt.refreshListOnChange = null;
             opt.applySettingOn = MenuOptionHorizontal.ApplyOnType.Scroll;
+            HasApplyButtonField?.SetValue(opt, false);
 
-            // Update left-side title Text (any child Text that is NOT opt.optionText)
-            var texts = opt.GetComponentsInChildren<Text>(true);
+            // Search rowRoot for the left-side title label (any Text/TMP_Text that is NOT opt.optionText)
+            GameObject searchRoot = rowRoot != null ? rowRoot : opt.gameObject;
+            bool titleSet = false;
+            var texts = searchRoot.GetComponentsInChildren<Text>(true);
             for (int i = 0; i < texts.Length; i++)
             {
                 var t = texts[i];
@@ -77,7 +86,22 @@ namespace BetterTogether.UI
                 t.horizontalOverflow = HorizontalWrapMode.Overflow;
                 t.verticalOverflow = VerticalWrapMode.Overflow;
                 t.text = leftTitle;
+                titleSet = true;
                 break;
+            }
+
+            if (!titleSet)
+            {
+                var tmps = searchRoot.GetComponentsInChildren<TMP_Text>(true);
+                for (int i = 0; i < tmps.Length; i++)
+                {
+                    var tmp = tmps[i];
+                    if (tmp == null) continue;
+                    tmp.textWrappingMode = TextWrappingModes.NoWrap;
+                    tmp.overflowMode = TextOverflowModes.Overflow;
+                    tmp.text = leftTitle;
+                    break;
+                }
             }
 
             if (opt.optionText != null)
@@ -99,8 +123,7 @@ namespace BetterTogether.UI
                 if (mb == null) continue;
                 string tn = mb.GetType().Name;
                 if (tn.IndexOf("Localiz", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    tn == "SetTextMeshProGameText" ||
-                    tn == "FixVerticalAlign")
+                    tn == "SetTextMeshProGameText")
                 {
                     UnityEngine.Object.DestroyImmediate(mb);
                 }
