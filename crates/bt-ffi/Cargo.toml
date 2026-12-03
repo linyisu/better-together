@@ -1,0 +1,17 @@
+[package]
+name = "bt-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "better_together_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bt-core.workspace = true
+bt-protocol.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+csbindgen = "1.9"

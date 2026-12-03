@@ -1,0 +1,16 @@
+[package]
+name = "bt-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bt-protocol.workspace = true
+bytes.workspace = true
+data-encoding.workspace = true
+iroh.workspace = true
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

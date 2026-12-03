@@ -1,0 +1,1593 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use bt_protocol::{
+    compress_bytes, decompress_bounded, BridgeCommand, BridgeCommandBatch, BridgeEvent,
+    BridgeEventBatch, ChannelKind, LanAnnouncement, NetEntityId, PeerSummary, PlayerId, SceneId,
+    WireEnvelope, WirePacket, WorldFlagFilter, WorldFlagValue, MAX_RELIABLE_FRAME_BYTES,
+    PROTOCOL_VERSION,
+};
+use tokio::runtime::{Builder, Runtime};
+use tokio::sync::oneshot;
+use tracing::{debug, info, warn};
+
+use crate::error::CoreError;
+use crate::interpolator::SnapshotInterpolator;
+use crate::room::{RoomDispatch, RoomState};
+use crate::ticket::RoomTicket;
+use crate::transport::iroh::{IrohConfig, IrohTransport};
+use crate::transport::lan::{LanBroadcaster, LanScanner};
+use crate::transport::{
+    ConnectionPathKind, PeerHandle, Transport, TransportBackendKind, TransportEvent,
+};
+
+const PING_INTERVAL_MS: u64 = 2_000;
+const LAN_SCAN_EMIT_INTERVAL_MS: u64 = 1_500;
+const RECONNECT_BASE_DELAY_MS: u64 = 1_000;
+const RECONNECT_MAX_DELAY_MS: u64 = 15_000;
+
+/// Coarse lifecycle state exposed to the C# UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ConnectionState {
+    Idle = 0,
+    Hosting = 1,
+    Connecting = 2,
+    Connected = 3,
+}
+
+/// Engine-level runtime configuration.
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub backend: TransportBackendKind,
+    pub use_relay: bool,
+    pub enable_lan_discovery: bool,
+    pub auto_reconnect: bool,
+    pub peer_timeout_ms: u64,
+    pub interpolation_delay_ms: u32,
+    pub max_players: u8,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            backend: TransportBackendKind::IrohP2p,
+            use_relay: true,
+            enable_lan_discovery: true,
+            auto_reconnect: true,
+            peer_timeout_ms: 15_000,
+            interpolation_delay_ms: 60,
+            max_players: 4,
+        }
+    }
+}
+
+/// Lightweight status snapshot for immediate UI polling.
+#[derive(Debug, Clone)]
+pub struct EngineStatus {
+    pub state: ConnectionState,
+    pub path_kind: ConnectionPathKind,
+    pub local_player_id: PlayerId,
+    pub host_player_id: PlayerId,
+    pub peer_count: u8,
+    pub rtt_ms: u32,
+    pub ticket: String,
+}
+
+#[derive(Debug, Clone)]
+struct JoinTarget {
+    ticket: RoomTicket,
+    effective_pin: String,
+    player_name: String,
+    last_scene_name: String,
+}
+
+enum SessionRole {
+    Idle,
+    Host {
+        room: RoomState,
+        transport: Box<dyn Transport>,
+        handle_to_player: HashMap<PeerHandle, PlayerId>,
+        player_to_handle: HashMap<PlayerId, PeerHandle>,
+        peer_last_seen_ms: HashMap<PeerHandle, u64>,
+        ticket_str: String,
+        broadcaster: Option<LanBroadcaster>,
+    },
+    Client {
+        transport: Box<dyn Transport>,
+        join_target: JoinTarget,
+        local_player_id: PlayerId,
+        host_player_id: PlayerId,
+        welcomed: bool,
+        peers: HashMap<PlayerId, PeerSummary>,
+        scene_owners: HashMap<SceneId, PlayerId>,
+        local_scene_id: SceneId,
+        last_ping_ms: u64,
+        ping_seq: u32,
+        rtt_ms: u32,
+    },
+    Reconnecting {
+        join_target: JoinTarget,
+        attempt: u32,
+        next_retry_ms: u64,
+        inflight: Option<oneshot::Receiver<Result<IrohTransport, CoreError>>>,
+    },
+}
+
+/// Top-level Rust engine owned by `bt-ffi` (one instance per game process).
+///
+/// Owns its internal multi-threaded Tokio runtime, active transport, Host `RoomState`
+/// (when hosting), per-entity `SnapshotInterpolator`s, and outbound command queue.
+pub struct CoopEngine {
+    rt: Runtime,
+    config: EngineConfig,
+    start_instant: Instant,
+    role: SessionRole,
+    lan_scanner: Option<LanScanner>,
+    last_lan_emit_ms: u64,
+    pending_commands: Vec<BridgeCommand>,
+    player_interps: HashMap<PlayerId, (SceneId, SnapshotInterpolator)>,
+    enemy_interps: HashMap<(SceneId, NetEntityId), SnapshotInterpolator>,
+    scratch_transport_events: Vec<TransportEvent>,
+}
+
+impl CoopEngine {
+    pub fn new(config: EngineConfig) -> Result<Self, CoreError> {
+        let rt = Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("bt-net")
+            .enable_all()
+            .build()?;
+
+        let lan_scanner = if config.enable_lan_discovery {
+            Some(LanScanner::start(rt.handle()))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            rt,
+            config,
+            start_instant: Instant::now(),
+            role: SessionRole::Idle,
+            lan_scanner,
+            last_lan_emit_ms: 0,
+            pending_commands: Vec::with_capacity(64),
+            player_interps: HashMap::new(),
+            enemy_interps: HashMap::new(),
+            scratch_transport_events: Vec::with_capacity(64),
+        })
+    }
+
+    /// Start hosting a new room using the configured P2P backend.
+    /// Returns the shareable `BT1-...` room ticket string.
+    pub fn host_room(
+        &mut self,
+        room_name: String,
+        room_pin: String,
+        host_name: String,
+    ) -> Result<String, CoreError> {
+        self.disconnect("starting new host session");
+
+        match self.config.backend {
+            TransportBackendKind::IrohP2p => {
+                let iroh_cfg = IrohConfig {
+                    use_relay: self.config.use_relay,
+                    ..IrohConfig::default()
+                };
+                let rt_handle = self.rt.handle().clone();
+                let (transport, ticket) = self.rt.block_on(IrohTransport::host(
+                    rt_handle,
+                    room_name.clone(),
+                    room_pin.clone(),
+                    iroh_cfg,
+                ))?;
+                let ticket_str = ticket.encode()?;
+                let room = RoomState::new(
+                    room_name.clone(),
+                    room_pin.clone(),
+                    host_name.clone(),
+                    self.config.max_players,
+                );
+
+                let broadcaster = if self.config.enable_lan_discovery {
+                    Some(LanBroadcaster::start(
+                        self.rt.handle(),
+                        LanAnnouncement {
+                            protocol_version: PROTOCOL_VERSION,
+                            room_name,
+                            host_name,
+                            player_count: 1,
+                            max_players: self.config.max_players,
+                            has_pin: !room_pin.is_empty(),
+                            ticket: ticket_str.clone(),
+                        },
+                    ))
+                } else {
+                    None
+                };
+
+                info!(ticket = %ticket_str, "hosting P2P room");
+                self.pending_commands.push(BridgeCommand::RoomHosted {
+                    local_player_id: PlayerId::HOST,
+                    ticket: ticket_str.clone(),
+                    room_pin,
+                });
+
+                self.role = SessionRole::Host {
+                    room,
+                    transport: Box::new(transport),
+                    handle_to_player: HashMap::new(),
+                    player_to_handle: HashMap::new(),
+                    peer_last_seen_ms: HashMap::new(),
+                    ticket_str: ticket_str.clone(),
+                    broadcaster,
+                };
+
+                Ok(ticket_str)
+            }
+            TransportBackendKind::SteamSockets => {
+                Err(CoreError::UnsupportedBackend("SteamSockets (scheduled for Phase 2)"))
+            }
+        }
+    }
+
+    /// Join an existing room via a `BT1-...` room ticket.
+    pub fn join_room(
+        &mut self,
+        ticket_str: &str,
+        room_pin_override: Option<String>,
+        player_name: String,
+    ) -> Result<(), CoreError> {
+        self.disconnect("joining new room");
+
+        match self.config.backend {
+            TransportBackendKind::IrohP2p => {
+                let ticket = RoomTicket::decode(ticket_str)?;
+                let effective_pin = room_pin_override
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| ticket.room_pin.clone());
+
+                let iroh_cfg = IrohConfig {
+                    use_relay: self.config.use_relay,
+                    ..IrohConfig::default()
+                };
+                let rt_handle = self.rt.handle().clone();
+                let transport = self
+                    .rt
+                    .block_on(IrohTransport::connect(rt_handle, &ticket, iroh_cfg))?;
+
+                let join_target = JoinTarget {
+                    ticket: ticket.clone(),
+                    effective_pin: effective_pin.clone(),
+                    player_name: player_name.clone(),
+                    last_scene_name: String::new(),
+                };
+
+                // Immediately send Hello handshake on the reliable stream
+                let hello = WireEnvelope {
+                    sender: PlayerId::NONE,
+                    packet: WirePacket::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        room_pin: effective_pin,
+                        player_name,
+                    },
+                };
+                transport.send_to(PeerHandle::HOST_LINK, ChannelKind::Reliable, &hello)?;
+
+                self.role = SessionRole::Client {
+                    transport: Box::new(transport),
+                    join_target,
+                    local_player_id: PlayerId::NONE,
+                    host_player_id: PlayerId::HOST,
+                    welcomed: false,
+                    peers: HashMap::new(),
+                    scene_owners: HashMap::new(),
+                    local_scene_id: SceneId::NONE,
+                    last_ping_ms: 0,
+                    ping_seq: 0,
+                    rtt_ms: 0,
+                };
+                Ok(())
+            }
+            TransportBackendKind::SteamSockets => {
+                Err(CoreError::UnsupportedBackend("SteamSockets (scheduled for Phase 2)"))
+            }
+        }
+    }
+
+    /// Disconnect the active Host or Client session without shutting down the engine.
+    pub fn disconnect(&mut self, reason: &str) {
+        let old = std::mem::replace(&mut self.role, SessionRole::Idle);
+        match old {
+            SessionRole::Idle => {}
+            SessionRole::Host {
+                transport,
+                broadcaster,
+                ..
+            } => {
+                if let Some(b) = broadcaster {
+                    b.stop();
+                }
+                transport.shutdown();
+                self.pending_commands.push(BridgeCommand::Disconnected {
+                    reason: reason.to_string(),
+                });
+            }
+            SessionRole::Client { transport, .. } => {
+                transport.shutdown();
+                self.pending_commands.push(BridgeCommand::Disconnected {
+                    reason: reason.to_string(),
+                });
+            }
+            SessionRole::Reconnecting { .. } => {
+                self.pending_commands.push(BridgeCommand::Disconnected {
+                    reason: reason.to_string(),
+                });
+            }
+        }
+        self.player_interps.clear();
+        self.enemy_interps.clear();
+    }
+
+    /// Push a batch of local game events from C# into the engine.
+    pub fn push_events(&mut self, batch: BridgeEventBatch) {
+        let tick_ms = self.monotonic_ms();
+        for ev in batch.events {
+            self.handle_local_event(ev, tick_ms);
+        }
+    }
+
+    /// Advance network I/O, room coordination, and motion interpolators, returning
+    /// all commands for C# to apply on this frame.
+    pub fn tick(&mut self, now_ms: u64) -> BridgeCommandBatch {
+        let now_sec = (now_ms as f64) * 0.001;
+
+        // 1. Drain transport events
+        self.scratch_transport_events.clear();
+        match &self.role {
+            SessionRole::Idle | SessionRole::Reconnecting { .. } => {}
+            SessionRole::Host { transport, .. } | SessionRole::Client { transport, .. } => {
+                transport.poll_events(&mut self.scratch_transport_events);
+            }
+        }
+        let events = std::mem::take(&mut self.scratch_transport_events);
+        for ev in events {
+            self.handle_transport_event(ev, now_ms, now_sec);
+        }
+
+        // 1b. Host peer heartbeat timeout eviction
+        self.evict_timed_out_peers(now_ms, now_sec);
+
+        // 1c. Client non-blocking auto-reconnect state machine
+        self.tick_reconnect(now_ms);
+
+        // 2. Client periodic RTT ping
+        if let SessionRole::Client {
+            transport,
+            local_player_id,
+            welcomed,
+            last_ping_ms,
+            ping_seq,
+            ..
+        } = &mut self.role
+        {
+            if *welcomed && now_ms.saturating_sub(*last_ping_ms) >= PING_INTERVAL_MS {
+                *last_ping_ms = now_ms;
+                *ping_seq = ping_seq.wrapping_add(1);
+                let env = WireEnvelope {
+                    sender: *local_player_id,
+                    packet: WirePacket::Ping {
+                        seq: *ping_seq,
+                        client_time_ms: now_ms,
+                    },
+                };
+                let _ = transport.send_to(PeerHandle::HOST_LINK, ChannelKind::Reliable, &env);
+            }
+        }
+
+        // 3. Sample all remote player & enemy interpolators
+        for (&player_id, (scene_id, interp)) in &self.player_interps {
+            if let Some(pose) = interp.sample(now_sec) {
+                self.pending_commands.push(BridgeCommand::RemotePlayerPose {
+                    player_id,
+                    scene_id: *scene_id,
+                    pose,
+                });
+            }
+        }
+        for (&(scene_id, entity_id), interp) in &self.enemy_interps {
+            if let Some(pose) = interp.sample(now_sec) {
+                self.pending_commands.push(BridgeCommand::RemoteEnemyPose {
+                    scene_id,
+                    entity_id,
+                    pose,
+                });
+            }
+        }
+
+        // 4. Periodically emit discovered LAN rooms when idle
+        if matches!(self.role, SessionRole::Idle) {
+            if let Some(scanner) = &self.lan_scanner {
+                if now_ms.saturating_sub(self.last_lan_emit_ms) >= LAN_SCAN_EMIT_INTERVAL_MS {
+                    self.last_lan_emit_ms = now_ms;
+                    let rooms = scanner.active_rooms();
+                    if !rooms.is_empty() {
+                        self.pending_commands
+                            .push(BridgeCommand::LanRoomsUpdated { rooms });
+                    }
+                }
+            }
+        }
+
+        BridgeCommandBatch {
+            commands: std::mem::take(&mut self.pending_commands),
+        }
+    }
+
+    pub fn status(&self) -> EngineStatus {
+        match &self.role {
+            SessionRole::Idle => EngineStatus {
+                state: ConnectionState::Idle,
+                path_kind: ConnectionPathKind::Unknown,
+                local_player_id: PlayerId::NONE,
+                host_player_id: PlayerId::NONE,
+                peer_count: 0,
+                rtt_ms: 0,
+                ticket: String::new(),
+            },
+            SessionRole::Host {
+                room,
+                transport,
+                player_to_handle,
+                ticket_str,
+                ..
+            } => {
+                // Summarize path kind across connected peers
+                let mut has_direct = false;
+                let mut has_relay = false;
+                for &handle in player_to_handle.values() {
+                    match transport.peer_path_kind(handle) {
+                        ConnectionPathKind::Direct => has_direct = true,
+                        ConnectionPathKind::Relay => has_relay = true,
+                        ConnectionPathKind::Mixed => {
+                            has_direct = true;
+                            has_relay = true;
+                        }
+                        ConnectionPathKind::Unknown => {}
+                    }
+                }
+                let path_kind = match (has_direct, has_relay) {
+                    (true, true) => ConnectionPathKind::Mixed,
+                    (true, false) => ConnectionPathKind::Direct,
+                    (false, true) => ConnectionPathKind::Relay,
+                    (false, false) => ConnectionPathKind::Unknown,
+                };
+                EngineStatus {
+                    state: ConnectionState::Hosting,
+                    path_kind,
+                    local_player_id: PlayerId::HOST,
+                    host_player_id: PlayerId::HOST,
+                    peer_count: room.player_count().min(u8::MAX as usize) as u8,
+                    rtt_ms: 0,
+                    ticket: ticket_str.clone(),
+                }
+            }
+            SessionRole::Client {
+                transport,
+                local_player_id,
+                host_player_id,
+                welcomed,
+                peers,
+                rtt_ms,
+                ..
+            } => {
+                let path_kind = transport.peer_path_kind(PeerHandle::HOST_LINK);
+                let effective_rtt = transport
+                    .peer_rtt_ms(PeerHandle::HOST_LINK)
+                    .unwrap_or(*rtt_ms);
+                EngineStatus {
+                    state: if *welcomed {
+                        ConnectionState::Connected
+                    } else {
+                        ConnectionState::Connecting
+                    },
+                    path_kind,
+                    local_player_id: *local_player_id,
+                    host_player_id: *host_player_id,
+                    peer_count: peers.len().min(u8::MAX as usize) as u8,
+                    rtt_ms: effective_rtt,
+                    ticket: String::new(),
+                }
+            }
+            SessionRole::Reconnecting { .. } => EngineStatus {
+                state: ConnectionState::Connecting,
+                path_kind: ConnectionPathKind::Unknown,
+                local_player_id: PlayerId::NONE,
+                host_player_id: PlayerId::HOST,
+                peer_count: 0,
+                rtt_ms: 0,
+                ticket: String::new(),
+            },
+        }
+    }
+
+    /// Cleanly shut down all sessions, LAN tasks, and background runtime threads.
+    pub fn shutdown(mut self) {
+        self.disconnect("engine shutdown");
+        if let Some(scanner) = self.lan_scanner.take() {
+            scanner.stop();
+        }
+        self.rt.shutdown_timeout(Duration::from_millis(500));
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        self.start_instant.elapsed().as_millis() as u64
+    }
+
+    fn make_interpolator(&self) -> SnapshotInterpolator {
+        let delay = f64::from(self.config.interpolation_delay_ms) * 0.001;
+        SnapshotInterpolator::new(delay, 0.12, 16.0 * 16.0)
+    }
+
+    fn handle_local_event(&mut self, event: BridgeEvent, now_ms: u64) {
+        // Filter personal PlayerData flags centrally in Rust
+        if let BridgeEvent::LocalWorldFlag(ref flag) = event {
+            let allowed = match flag {
+                WorldFlagValue::PlayerDataBool { field_name, .. } => {
+                    WorldFlagFilter::should_sync_pd_bool(field_name)
+                }
+                WorldFlagValue::PlayerDataInt { field_name, .. } => {
+                    WorldFlagFilter::should_sync_pd_int(field_name)
+                }
+                WorldFlagValue::PersistentBool { .. } | WorldFlagValue::PersistentInt { .. } => {
+                    true
+                }
+            };
+            if !allowed {
+                return;
+            }
+        }
+
+        let host_id = match &mut self.role {
+            SessionRole::Host { .. } => PlayerId::HOST,
+            SessionRole::Client { host_player_id, .. } => *host_player_id,
+            SessionRole::Reconnecting { join_target, .. } => {
+                if let BridgeEvent::LocalSceneChanged { scene_name } = event {
+                    join_target.last_scene_name = scene_name;
+                }
+                return;
+            }
+            SessionRole::Idle => return,
+        };
+
+        let Some(packet) = bridge_event_to_packet(event, host_id) else {
+            return;
+        };
+
+        match &mut self.role {
+            SessionRole::Idle | SessionRole::Reconnecting { .. } => {}
+            SessionRole::Host {
+                room,
+                transport,
+                player_to_handle,
+                ..
+            } => {
+                let dispatches = room.route_packet(PlayerId::HOST, packet, now_ms);
+                let local_deliveries = execute_host_dispatches(
+                    dispatches,
+                    transport.as_ref(),
+                    player_to_handle,
+                );
+                for env in local_deliveries {
+                    self.apply_inbound_envelope(env, now_ms, (now_ms as f64) * 0.001);
+                }
+            }
+            SessionRole::Client {
+                transport,
+                join_target,
+                local_player_id,
+                welcomed,
+                local_scene_id,
+                ..
+            } => {
+                if let WirePacket::SceneChange {
+                    scene_name,
+                    scene_id,
+                } = &packet
+                {
+                    join_target.last_scene_name = scene_name.clone();
+                    *local_scene_id = *scene_id;
+                    self.enemy_interps.clear();
+                }
+                if !*welcomed {
+                    return;
+                }
+                let channel = packet.channel();
+                let env = WireEnvelope {
+                    sender: *local_player_id,
+                    packet,
+                };
+                let _ = transport.send_to(PeerHandle::HOST_LINK, channel, &env);
+            }
+        }
+    }
+
+    fn handle_transport_event(&mut self, event: TransportEvent, now_ms: u64, now_sec: f64) {
+        match &mut self.role {
+            SessionRole::Idle | SessionRole::Reconnecting { .. } => {}
+            SessionRole::Host { .. } => self.handle_host_transport_event(event, now_ms, now_sec),
+            SessionRole::Client { .. } => {
+                self.handle_client_transport_event(event, now_ms, now_sec)
+            }
+        }
+    }
+
+    fn evict_timed_out_peers(&mut self, now_ms: u64, now_sec: f64) {
+        let timeout_ms = self.config.peer_timeout_ms;
+        if timeout_ms == 0 {
+            return;
+        }
+        let timed_out: Vec<PeerHandle> = match &self.role {
+            SessionRole::Host {
+                peer_last_seen_ms, ..
+            } => peer_last_seen_ms
+                .iter()
+                .filter(|(_, &last)| now_ms.saturating_sub(last) >= timeout_ms)
+                .map(|(&h, _)| h)
+                .collect(),
+            _ => return,
+        };
+
+        for handle in timed_out {
+            if let SessionRole::Host { transport, .. } = &self.role {
+                transport.disconnect_peer(handle, "heartbeat timeout");
+            }
+            self.handle_host_transport_event(
+                TransportEvent::PeerDisconnected {
+                    handle,
+                    reason: "heartbeat timeout".into(),
+                },
+                now_ms,
+                now_sec,
+            );
+        }
+    }
+
+    fn tick_reconnect(&mut self, now_ms: u64) {
+        let mut connected_result: Option<(IrohTransport, JoinTarget)> = None;
+        let mut failed_reason: Option<String> = None;
+
+        if let SessionRole::Reconnecting {
+            join_target,
+            attempt,
+            next_retry_ms,
+            inflight,
+        } = &mut self.role
+        {
+            if let Some(rx) = inflight.as_mut() {
+                match rx.try_recv() {
+                    Ok(Ok(transport)) => {
+                        *inflight = None;
+                        connected_result = Some((transport, join_target.clone()));
+                    }
+                    Ok(Err(e)) => {
+                        *inflight = None;
+                        *attempt = attempt.saturating_add(1);
+                        let backoff = (RECONNECT_BASE_DELAY_MS
+                            .saturating_mul(1u64 << (*attempt).min(4)))
+                        .min(RECONNECT_MAX_DELAY_MS);
+                        *next_retry_ms = now_ms.saturating_add(backoff);
+                        failed_reason = Some(e.to_string());
+                    }
+                    Err(oneshot::error::TryRecvError::Empty) => {}
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        *inflight = None;
+                        *attempt = attempt.saturating_add(1);
+                        *next_retry_ms = now_ms.saturating_add(RECONNECT_BASE_DELAY_MS);
+                    }
+                }
+            } else if now_ms >= *next_retry_ms {
+                let (tx, rx) = oneshot::channel();
+                let rt_handle = self.rt.handle().clone();
+                let ticket = join_target.ticket.clone();
+                let iroh_cfg = IrohConfig {
+                    use_relay: self.config.use_relay,
+                    ..IrohConfig::default()
+                };
+                self.rt.spawn(async move {
+                    let res = IrohTransport::connect(rt_handle, &ticket, iroh_cfg).await;
+                    let _ = tx.send(res);
+                });
+                *inflight = Some(rx);
+            }
+        }
+
+        if let Some(err) = failed_reason {
+            debug!(%err, "auto-reconnect attempt failed; will retry");
+        }
+
+        if let Some((transport, join_target)) = connected_result {
+            let hello = WireEnvelope {
+                sender: PlayerId::NONE,
+                packet: WirePacket::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    room_pin: join_target.effective_pin.clone(),
+                    player_name: join_target.player_name.clone(),
+                },
+            };
+            if transport
+                .send_to(PeerHandle::HOST_LINK, ChannelKind::Reliable, &hello)
+                .is_ok()
+            {
+                let local_scene_id = SceneId::from_name(&join_target.last_scene_name);
+                info!("reconnected to host; awaiting Welcome");
+                self.role = SessionRole::Client {
+                    transport: Box::new(transport),
+                    join_target,
+                    local_player_id: PlayerId::NONE,
+                    host_player_id: PlayerId::HOST,
+                    welcomed: false,
+                    peers: HashMap::new(),
+                    scene_owners: HashMap::new(),
+                    local_scene_id,
+                    last_ping_ms: now_ms,
+                    ping_seq: 0,
+                    rtt_ms: 0,
+                };
+            } else {
+                transport.shutdown();
+            }
+        }
+    }
+
+    fn handle_host_transport_event(&mut self, event: TransportEvent, now_ms: u64, now_sec: f64) {
+        let mut local_deliveries: Vec<WireEnvelope> = Vec::new();
+        let mut removed_player: Option<PlayerId> = None;
+
+        if let SessionRole::Host {
+            room,
+            transport,
+            handle_to_player,
+            player_to_handle,
+            peer_last_seen_ms,
+            broadcaster,
+            ..
+        } = &mut self.role
+        {
+            match event {
+                TransportEvent::PeerConnected { handle } => {
+                    peer_last_seen_ms.insert(handle, now_ms);
+                    debug!(?handle, "host awaiting Hello from new peer");
+                }
+                TransportEvent::PeerDisconnected { handle, reason } => {
+                    peer_last_seen_ms.remove(&handle);
+                    debug!(?handle, %reason, "peer disconnected from host");
+                    if let Some(pid) = handle_to_player.remove(&handle) {
+                        player_to_handle.remove(&pid);
+                        removed_player = Some(pid);
+                        let dispatches = room.remove_peer(pid);
+                        if let Some(b) = broadcaster {
+                            b.update_player_count(room.player_count().min(u8::MAX as usize) as u8);
+                        }
+                        local_deliveries.extend(execute_host_dispatches(
+                            dispatches,
+                            transport.as_ref(),
+                            player_to_handle,
+                        ));
+                    }
+                }
+                TransportEvent::PacketReceived { from, envelope, .. } => {
+                    peer_last_seen_ms.insert(from, now_ms);
+                    if let WirePacket::Hello {
+                        protocol_version,
+                        room_pin,
+                        player_name,
+                    } = envelope.packet
+                    {
+                        match room.accept_hello(protocol_version, &room_pin, player_name, now_ms) {
+                            Ok((assigned, dispatches)) => {
+                                handle_to_player.insert(from, assigned);
+                                player_to_handle.insert(assigned, from);
+                                if let Some(b) = broadcaster {
+                                    b.update_player_count(
+                                        room.player_count().min(u8::MAX as usize) as u8,
+                                    );
+                                }
+                                local_deliveries.extend(execute_host_dispatches(
+                                    dispatches,
+                                    transport.as_ref(),
+                                    player_to_handle,
+                                ));
+                            }
+                            Err(reason) => {
+                                peer_last_seen_ms.remove(&from);
+                                let rej = WireEnvelope {
+                                    sender: PlayerId::NONE,
+                                    packet: WirePacket::Rejected {
+                                        reason: reason.clone(),
+                                    },
+                                };
+                                let _ = transport.send_to(from, ChannelKind::Reliable, &rej);
+                                transport.disconnect_peer(from, &reason);
+                            }
+                        }
+                    } else if let Some(&sender_id) = handle_to_player.get(&from) {
+                        let dispatches = room.route_packet(sender_id, envelope.packet, now_ms);
+                        local_deliveries.extend(execute_host_dispatches(
+                            dispatches,
+                            transport.as_ref(),
+                            player_to_handle,
+                        ));
+                    } else {
+                        warn!(?from, "dropping pre-handshake packet");
+                    }
+                }
+            }
+        }
+
+        if let Some(pid) = removed_player {
+            self.player_interps.remove(&pid);
+        }
+        for env in local_deliveries {
+            self.apply_inbound_envelope(env, now_ms, now_sec);
+        }
+    }
+
+    fn handle_client_transport_event(&mut self, event: TransportEvent, now_ms: u64, now_sec: f64) {
+        match event {
+            TransportEvent::PeerConnected { .. } => {}
+            TransportEvent::PeerDisconnected { reason, .. } => {
+                if self.config.auto_reconnect {
+                    let old = std::mem::replace(&mut self.role, SessionRole::Idle);
+                    if let SessionRole::Client {
+                        transport,
+                        join_target,
+                        ..
+                    } = old
+                    {
+                        transport.shutdown();
+                        self.player_interps.clear();
+                        self.enemy_interps.clear();
+                        self.pending_commands.push(BridgeCommand::Disconnected {
+                            reason: format!("{reason} (reconnecting...)"),
+                        });
+                        self.role = SessionRole::Reconnecting {
+                            join_target,
+                            attempt: 0,
+                            next_retry_ms: now_ms.saturating_add(RECONNECT_BASE_DELAY_MS),
+                            inflight: None,
+                        };
+                    }
+                } else {
+                    self.disconnect(&reason);
+                }
+            }
+            TransportEvent::PacketReceived { envelope, .. } => {
+                self.apply_inbound_envelope(envelope, now_ms, now_sec);
+            }
+        }
+    }
+
+    fn apply_inbound_envelope(&mut self, env: WireEnvelope, now_ms: u64, now_sec: f64) {
+        let sender = env.sender;
+        match env.packet {
+            WirePacket::Welcome {
+                assigned_player_id,
+                host_player_id,
+                peers,
+                scene_owners,
+                ..
+            } => {
+                if let SessionRole::Client {
+                    transport,
+                    join_target,
+                    local_player_id,
+                    host_player_id: host_ref,
+                    welcomed,
+                    peers: peer_map,
+                    scene_owners: owner_map,
+                    ..
+                } = &mut self.role
+                {
+                    *local_player_id = assigned_player_id;
+                    *host_ref = host_player_id;
+                    *welcomed = true;
+                    peer_map.clear();
+                    for p in &peers {
+                        peer_map.insert(p.player_id, p.clone());
+                    }
+                    owner_map.clear();
+                    for &(sid, oid) in &scene_owners {
+                        owner_map.insert(sid, oid);
+                    }
+                    if !join_target.last_scene_name.is_empty() {
+                        let scene_name = join_target.last_scene_name.clone();
+                        let scene_id = SceneId::from_name(&scene_name);
+                        let env = WireEnvelope {
+                            sender: assigned_player_id,
+                            packet: WirePacket::SceneChange {
+                                scene_name,
+                                scene_id,
+                            },
+                        };
+                        let _ = transport.send_to(PeerHandle::HOST_LINK, ChannelKind::Reliable, &env);
+                    }
+                }
+                self.pending_commands.push(BridgeCommand::Connected {
+                    local_player_id: assigned_player_id,
+                    host_player_id,
+                    peers,
+                    scene_owners,
+                });
+            }
+            WirePacket::Rejected { reason } => {
+                self.pending_commands.push(BridgeCommand::ErrorNotice {
+                    message: format!("Rejected by host: {reason}"),
+                });
+                self.disconnect(&reason);
+            }
+            WirePacket::PlayerJoined { peer } => {
+                if let SessionRole::Client { peers, .. } = &mut self.role {
+                    peers.insert(peer.player_id, peer.clone());
+                }
+                self.pending_commands.push(BridgeCommand::PeerJoined(peer));
+            }
+            WirePacket::PlayerLeft {
+                player_id,
+                new_host_id,
+            } => {
+                self.player_interps.remove(&player_id);
+                if let SessionRole::Client {
+                    peers,
+                    host_player_id,
+                    ..
+                } = &mut self.role
+                {
+                    peers.remove(&player_id);
+                    *host_player_id = new_host_id;
+                }
+                self.pending_commands.push(BridgeCommand::PeerLeft {
+                    player_id,
+                    new_host_id,
+                });
+            }
+            WirePacket::Pong { client_time_ms, .. } => {
+                let rtt = now_ms.saturating_sub(client_time_ms).min(u32::MAX as u64) as u32;
+                if let SessionRole::Client { rtt_ms, .. } = &mut self.role {
+                    *rtt_ms = rtt;
+                }
+                self.pending_commands
+                    .push(BridgeCommand::RttUpdated { rtt_ms: rtt });
+            }
+            WirePacket::SceneChange {
+                scene_name,
+                scene_id,
+            } => {
+                if let SessionRole::Client { peers, .. } = &mut self.role {
+                    if let Some(p) = peers.get_mut(&sender) {
+                        p.scene_name = scene_name.clone();
+                        p.scene_id = scene_id;
+                    }
+                }
+                // Only drop buffered motion if it belongs to a different scene;
+                // an unreliable datagram for the new scene may legitimately beat the reliable SceneChange.
+                if let Some((buffered_scene, _)) = self.player_interps.get(&sender) {
+                    if *buffered_scene != scene_id {
+                        self.player_interps.remove(&sender);
+                    }
+                }
+                self.pending_commands.push(BridgeCommand::PeerSceneChanged {
+                    player_id: sender,
+                    scene_name,
+                    scene_id,
+                });
+            }
+            WirePacket::SceneOwnerChanged {
+                scene_id,
+                owner_id,
+                dead_entities,
+                battle_waves,
+            } => {
+                if let SessionRole::Client { scene_owners, .. } = &mut self.role {
+                    scene_owners.insert(scene_id, owner_id);
+                }
+                self.pending_commands.push(BridgeCommand::SceneOwnerUpdated {
+                    scene_id,
+                    owner_id,
+                    dead_entities,
+                    battle_waves,
+                });
+            }
+            WirePacket::PlayerMotion { scene_id, snapshot } => {
+                let interp_template = self.make_interpolator();
+                let entry = self
+                    .player_interps
+                    .entry(sender)
+                    .or_insert_with(|| (scene_id, interp_template));
+                if entry.0 != scene_id {
+                    entry.0 = scene_id;
+                    entry.1.reset();
+                }
+                entry.1.push(snapshot, now_sec);
+            }
+            WirePacket::PlayerAnim {
+                scene_id,
+                clip_name,
+                crest,
+                start_frame,
+                fps,
+            } => {
+                self.pending_commands.push(BridgeCommand::RemotePlayerAnim {
+                    player_id: sender,
+                    scene_id,
+                    clip_name,
+                    crest,
+                    start_frame,
+                    fps,
+                });
+            }
+            WirePacket::PlayerSubAnim {
+                scene_id,
+                relative_path,
+                clip_name,
+                visible,
+                duration_sec,
+            } => {
+                self.pending_commands
+                    .push(BridgeCommand::RemotePlayerSubAnim {
+                        player_id: sender,
+                        scene_id,
+                        relative_path,
+                        clip_name,
+                        visible,
+                        duration_sec,
+                    });
+            }
+            WirePacket::PlayerParticle {
+                scene_id,
+                relative_path,
+                playing,
+            } => {
+                self.pending_commands
+                    .push(BridgeCommand::RemotePlayerParticle {
+                        player_id: sender,
+                        scene_id,
+                        relative_path,
+                        playing,
+                    });
+            }
+            WirePacket::VfxSpawn {
+                scene_id,
+                instance_id,
+                prefab_name,
+                x,
+                y,
+                rot_z,
+                scale_x,
+                scale_y,
+            } => {
+                self.pending_commands.push(BridgeCommand::RemoteVfxSpawn {
+                    player_id: sender,
+                    scene_id,
+                    instance_id,
+                    prefab_name,
+                    x,
+                    y,
+                    rot_z,
+                    scale_x,
+                    scale_y,
+                });
+            }
+            WirePacket::VfxMove {
+                scene_id,
+                instance_id,
+                x,
+                y,
+                rot_z,
+                scale_x,
+            } => {
+                self.pending_commands.push(BridgeCommand::RemoteVfxMove {
+                    player_id: sender,
+                    scene_id,
+                    instance_id,
+                    x,
+                    y,
+                    rot_z,
+                    scale_x,
+                });
+            }
+            WirePacket::VfxDespawn {
+                scene_id,
+                instance_id,
+            } => {
+                self.pending_commands.push(BridgeCommand::RemoteVfxDespawn {
+                    player_id: sender,
+                    scene_id,
+                    instance_id,
+                });
+            }
+            WirePacket::EnemyMotion {
+                scene_id,
+                entity_id,
+                snapshot,
+            } => {
+                let interp_template = self.make_interpolator();
+                let interp = self
+                    .enemy_interps
+                    .entry((scene_id, entity_id))
+                    .or_insert(interp_template);
+                interp.push(snapshot, now_sec);
+            }
+            WirePacket::EnemyFsmState {
+                scene_id,
+                entity_id,
+                fsm_name,
+                state_name,
+            } => {
+                self.pending_commands
+                    .push(BridgeCommand::RemoteEnemyFsmState {
+                        scene_id,
+                        entity_id,
+                        fsm_name,
+                        state_name,
+                    });
+            }
+            WirePacket::EnemyTarget {
+                scene_id,
+                entity_id,
+                target_player_id,
+            } => {
+                self.pending_commands.push(BridgeCommand::RemoteEnemyTarget {
+                    scene_id,
+                    entity_id,
+                    target_player_id,
+                });
+            }
+            WirePacket::EnemyDamage(damage) => {
+                self.pending_commands.push(BridgeCommand::ApplyEnemyDamage {
+                    from_player_id: sender,
+                    damage,
+                });
+            }
+            WirePacket::EnemyHp {
+                scene_id,
+                entity_id,
+                hp,
+            } => {
+                self.pending_commands.push(BridgeCommand::RemoteEnemyHp {
+                    scene_id,
+                    entity_id,
+                    hp,
+                });
+            }
+            WirePacket::EnemyDie {
+                scene_id,
+                entity_id,
+            } => {
+                self.enemy_interps.remove(&(scene_id, entity_id));
+                self.pending_commands.push(BridgeCommand::RemoteEnemyDie {
+                    scene_id,
+                    entity_id,
+                });
+            }
+            WirePacket::BattleWave {
+                scene_id,
+                battle_object_name,
+                wave_index,
+                completed,
+            } => {
+                self.pending_commands.push(BridgeCommand::RemoteBattleWave {
+                    scene_id,
+                    battle_object_name,
+                    wave_index,
+                    completed,
+                });
+            }
+            WirePacket::WorldFlag(flag) => {
+                self.pending_commands
+                    .push(BridgeCommand::ApplyWorldFlag(flag));
+            }
+            WirePacket::HostSaveRequest { mode, .. } => {
+                self.pending_commands
+                    .push(BridgeCommand::ServeHostSaveRequest {
+                        requester_id: sender,
+                        mode,
+                    });
+            }
+            WirePacket::HostSaveData {
+                mode,
+                scene_name,
+                x,
+                y,
+                zstd_save_json,
+                ..
+            } => match decompress_bounded(&zstd_save_json, MAX_RELIABLE_FRAME_BYTES) {
+                Ok(raw_save_json) => {
+                    self.pending_commands.push(BridgeCommand::ApplyHostSave {
+                        mode,
+                        scene_name,
+                        x,
+                        y,
+                        raw_save_json,
+                    });
+                }
+                Err(e) => {
+                    self.pending_commands.push(BridgeCommand::ErrorNotice {
+                        message: format!("Failed to decompress host save: {e}"),
+                    });
+                }
+            },
+            WirePacket::TeleportRequest { .. } => {
+                self.pending_commands
+                    .push(BridgeCommand::ServeTeleportRequest {
+                        requester_id: sender,
+                    });
+            }
+            WirePacket::TeleportResponse {
+                scene_name, x, y, ..
+            } => {
+                self.pending_commands.push(BridgeCommand::ExecuteTeleport {
+                    scene_name,
+                    x,
+                    y,
+                });
+            }
+            WirePacket::Hello { .. } | WirePacket::Ping { .. } => {}
+        }
+    }
+}
+
+fn execute_host_dispatches(
+    dispatches: Vec<RoomDispatch>,
+    transport: &dyn Transport,
+    player_to_handle: &HashMap<PlayerId, PeerHandle>,
+) -> Vec<WireEnvelope> {
+    let mut local_for_host = Vec::new();
+    for dispatch in dispatches {
+        let channel = dispatch.envelope.packet.channel();
+        for target in dispatch.targets {
+            if target == PlayerId::HOST {
+                local_for_host.push(dispatch.envelope.clone());
+            } else if let Some(&handle) = player_to_handle.get(&target) {
+                let _ = transport.send_to(handle, channel, &dispatch.envelope);
+            }
+        }
+    }
+    local_for_host
+}
+
+fn bridge_event_to_packet(event: BridgeEvent, host_id: PlayerId) -> Option<WirePacket> {
+    Some(match event {
+        BridgeEvent::LocalSceneChanged { scene_name } => {
+            let scene_id = SceneId::from_name(&scene_name);
+            WirePacket::SceneChange {
+                scene_name,
+                scene_id,
+            }
+        }
+        BridgeEvent::LocalPlayerMotion { scene_id, snapshot } => {
+            WirePacket::PlayerMotion { scene_id, snapshot }
+        }
+        BridgeEvent::LocalPlayerAnim {
+            scene_id,
+            clip_name,
+            crest,
+            start_frame,
+            fps,
+        } => WirePacket::PlayerAnim {
+            scene_id,
+            clip_name,
+            crest,
+            start_frame,
+            fps,
+        },
+        BridgeEvent::LocalPlayerSubAnim {
+            scene_id,
+            relative_path,
+            clip_name,
+            visible,
+            duration_sec,
+        } => WirePacket::PlayerSubAnim {
+            scene_id,
+            relative_path,
+            clip_name,
+            visible,
+            duration_sec,
+        },
+        BridgeEvent::LocalPlayerParticle {
+            scene_id,
+            relative_path,
+            playing,
+        } => WirePacket::PlayerParticle {
+            scene_id,
+            relative_path,
+            playing,
+        },
+        BridgeEvent::LocalVfxSpawn {
+            scene_id,
+            instance_id,
+            prefab_name,
+            x,
+            y,
+            rot_z,
+            scale_x,
+            scale_y,
+        } => WirePacket::VfxSpawn {
+            scene_id,
+            instance_id,
+            prefab_name,
+            x,
+            y,
+            rot_z,
+            scale_x,
+            scale_y,
+        },
+        BridgeEvent::LocalVfxMove {
+            scene_id,
+            instance_id,
+            x,
+            y,
+            rot_z,
+            scale_x,
+        } => WirePacket::VfxMove {
+            scene_id,
+            instance_id,
+            x,
+            y,
+            rot_z,
+            scale_x,
+        },
+        BridgeEvent::LocalVfxDespawn {
+            scene_id,
+            instance_id,
+        } => WirePacket::VfxDespawn {
+            scene_id,
+            instance_id,
+        },
+        BridgeEvent::LocalEnemyMotion {
+            scene_id,
+            entity_id,
+            snapshot,
+        } => WirePacket::EnemyMotion {
+            scene_id,
+            entity_id,
+            snapshot,
+        },
+        BridgeEvent::LocalEnemyFsmState {
+            scene_id,
+            entity_id,
+            fsm_name,
+            state_name,
+        } => WirePacket::EnemyFsmState {
+            scene_id,
+            entity_id,
+            fsm_name,
+            state_name,
+        },
+        BridgeEvent::LocalEnemyTarget {
+            scene_id,
+            entity_id,
+            target_player_id,
+        } => WirePacket::EnemyTarget {
+            scene_id,
+            entity_id,
+            target_player_id,
+        },
+        BridgeEvent::LocalEnemyDamage(info) => WirePacket::EnemyDamage(info),
+        BridgeEvent::LocalEnemyHp {
+            scene_id,
+            entity_id,
+            hp,
+        } => WirePacket::EnemyHp {
+            scene_id,
+            entity_id,
+            hp,
+        },
+        BridgeEvent::LocalEnemyDie {
+            scene_id,
+            entity_id,
+        } => WirePacket::EnemyDie {
+            scene_id,
+            entity_id,
+        },
+        BridgeEvent::LocalBattleWave {
+            scene_id,
+            battle_object_name,
+            wave_index,
+            completed,
+        } => WirePacket::BattleWave {
+            scene_id,
+            battle_object_name,
+            wave_index,
+            completed,
+        },
+        BridgeEvent::LocalWorldFlag(flag) => WirePacket::WorldFlag(flag),
+        BridgeEvent::RequestHostSave { mode } => WirePacket::HostSaveRequest {
+            target_host_id: host_id,
+            mode,
+        },
+        BridgeEvent::ProvideHostSave {
+            target_player_id,
+            mode,
+            scene_name,
+            x,
+            y,
+            raw_save_json,
+        } => {
+            let zstd_save_json = compress_bytes(&raw_save_json).ok()?;
+            WirePacket::HostSaveData {
+                target_player_id,
+                mode,
+                scene_name,
+                x,
+                y,
+                zstd_save_json,
+            }
+        }
+        BridgeEvent::RequestTeleport { target_player_id } => {
+            WirePacket::TeleportRequest { target_player_id }
+        }
+        BridgeEvent::ProvideTeleport {
+            target_player_id,
+            scene_name,
+            x,
+            y,
+        } => WirePacket::TeleportResponse {
+            target_player_id,
+            scene_name,
+            x,
+            y,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bt_protocol::{EnemyDamageInfo, MotionSnapshot};
+
+    #[test]
+    fn iroh_p2p_end_to_end_host_and_client_sync() {
+        let local_cfg = EngineConfig {
+            backend: TransportBackendKind::IrohP2p,
+            use_relay: false,
+            enable_lan_discovery: false,
+            auto_reconnect: false,
+            peer_timeout_ms: 15_000,
+            interpolation_delay_ms: 20,
+            max_players: 4,
+        };
+
+        let mut host = CoopEngine::new(local_cfg.clone()).unwrap();
+        let mut client = CoopEngine::new(local_cfg).unwrap();
+
+        let ticket = host
+            .host_room("SilksongTest".into(), "4242".into(), "HostHornet".into())
+            .unwrap();
+        assert!(ticket.starts_with("BT1-"));
+
+        client
+            .join_room(&ticket, None, "GuestHornet".into())
+            .unwrap();
+
+        // Pump both engines until handshake completes
+        let mut host_saw_join = false;
+        let mut client_connected = false;
+        for step in 0..100u64 {
+            let now = step * 16;
+            let hc = host.tick(now);
+            let cc = client.tick(now);
+            if hc
+                .commands
+                .iter()
+                .any(|c| matches!(c, BridgeCommand::PeerJoined(_)))
+            {
+                host_saw_join = true;
+            }
+            if cc
+                .commands
+                .iter()
+                .any(|c| matches!(c, BridgeCommand::Connected { .. }))
+            {
+                client_connected = true;
+            }
+            if host_saw_join && client_connected {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(host_saw_join, "host should observe PeerJoined");
+        assert!(client_connected, "client should receive Welcome/Connected");
+        assert_eq!(host.status().peer_count, 2);
+
+        // Both enter the same scene
+        let scene_name = "MossGrotto_01".to_string();
+        let scene_id = SceneId::from_name(&scene_name);
+        host.push_events(BridgeEventBatch {
+            events: vec![BridgeEvent::LocalSceneChanged {
+                scene_name: scene_name.clone(),
+            }],
+        });
+        client.push_events(BridgeEventBatch {
+            events: vec![BridgeEvent::LocalSceneChanged {
+                scene_name: scene_name.clone(),
+            }],
+        });
+
+        // Client pushes a motion snapshot (sent via QUIC datagram) and an EnemyDamage (reliable)
+        client.push_events(BridgeEventBatch {
+            events: vec![
+                BridgeEvent::LocalPlayerMotion {
+                    scene_id,
+                    snapshot: MotionSnapshot {
+                        seq: 1,
+                        timestamp_ms: 1000,
+                        x: 12.5,
+                        y: 3.25,
+                        vx: 1.0,
+                        vy: 0.0,
+                        scale_x: -1.0,
+                    },
+                },
+                BridgeEvent::LocalEnemyDamage(EnemyDamageInfo {
+                    scene_id,
+                    entity_id: NetEntityId::from_spawn(&scene_name, "MossGrub", 5.0, 2.0, 0),
+                    damage_dealt: 10,
+                    multiplier: 1.0,
+                    attack_type: 0,
+                    direction: 0.0,
+                    magnitude_multiplier: 1.0,
+                    special_type: 0,
+                }),
+            ],
+        });
+
+        let mut host_got_pose = false;
+        let mut host_got_damage = false;
+        let mut client_saw_owner = false;
+
+        for step in 100..200u64 {
+            let now = step * 16;
+            let hc = host.tick(now);
+            let cc = client.tick(now);
+
+            for cmd in hc.commands {
+                match cmd {
+                    BridgeCommand::RemotePlayerPose { pose, .. }
+                        if (pose.x - 12.5).abs() < 0.01 =>
+                    {
+                        host_got_pose = true;
+                    }
+                    BridgeCommand::ApplyEnemyDamage { damage, .. } if damage.damage_dealt == 10 => {
+                        host_got_damage = true;
+                    }
+                    _ => {}
+                }
+            }
+            for cmd in cc.commands {
+                if matches!(
+                    cmd,
+                    BridgeCommand::SceneOwnerUpdated {
+                        owner_id: PlayerId::HOST,
+                        ..
+                    }
+                ) {
+                    client_saw_owner = true;
+                }
+            }
+
+            if host_got_pose && host_got_damage && client_saw_owner {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(host_got_pose, "host should receive interpolated remote pose over QUIC datagram");
+        assert!(host_got_damage, "host (SceneOwner) should receive EnemyDamage over reliable stream");
+        assert!(client_saw_owner, "client should be informed Host is SceneOwner");
+
+        client.shutdown();
+        host.shutdown();
+    }
+}

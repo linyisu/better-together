@@ -1,0 +1,13 @@
+[package]
+name = "bt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bt-cli"
+path = "src/main.rs"
+
+[dependencies]
+bt-core.workspace = true
+bt-protocol.workspace = true
