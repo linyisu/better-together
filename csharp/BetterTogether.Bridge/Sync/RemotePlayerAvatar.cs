@@ -302,8 +302,11 @@ namespace BetterTogether.Bridge.Sync
             tmp.alignment = TextAlignmentOptions.Center;
             tmp.color = new Color(0.96f, 0.88f, 0.64f, 0.96f);
             tmp.textWrappingMode = TextWrappingModes.NoWrap;
-            tmp.outlineWidth = 0.22f;
-            tmp.outlineColor = new Color32(0, 0, 0, 235);
+            if (tmp.fontSharedMaterial != null)
+            {
+                tmp.outlineWidth = 0.22f;
+                tmp.outlineColor = new Color32(0, 0, 0, 235);
+            }
 
             var mr = npGo.GetComponent<MeshRenderer>();
             if (mr != null)

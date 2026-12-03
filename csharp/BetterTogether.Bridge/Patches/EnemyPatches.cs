@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq.Expressions;
 using System.Reflection;
+using GlobalEnums;
 using HarmonyLib;
 using HutongGames.PlayMaker;
 using UnityEngine;
@@ -37,7 +38,17 @@ namespace BetterTogether.Bridge.Patches
         }
     }
 
-    [HarmonyPatch(typeof(HealthManager), nameof(HealthManager.Die))]
+    [HarmonyPatch(typeof(HealthManager), nameof(HealthManager.Die), new[]
+    {
+        typeof(float?),
+        typeof(AttackTypes),
+        typeof(NailElements),
+        typeof(GameObject),
+        typeof(bool),
+        typeof(float),
+        typeof(bool),
+        typeof(bool),
+    })]
     internal static class EnemyDiePatch
     {
         private static void Postfix(HealthManager __instance)

@@ -34,7 +34,8 @@ namespace BetterTogether.UI
         private Transform? _buttonContainer;
         private GameObject? _menuButtonTemplate;
         private MenuButton? _backButton;
-        private TMP_Text? _statusBanner;
+        private Font? _nativeMenuFont;
+        private Text? _statusBanner;
 
         // Dynamic MenuButton rows inside our cloned MenuScreen
         private readonly List<MenuButton> _activeRows = new List<MenuButton>(12);
@@ -62,8 +63,9 @@ namespace BetterTogether.UI
         private MenuButton? _mainMenuEntry;
         private GameObject? _pauseMenuEntry;
 
-        // Subtle borderless in-game HUD status (native TMP, visible only during gameplay when connected)
-        private TMP_Text? _inGameHudText;
+        // Subtle borderless in-game HUD status (native UI Text using Silksong's menu font)
+        private Text? _inGameHudText;
+        private bool _sessionHooked;
 
         public void Initialize(ManualLogSource log)
         {
@@ -100,14 +102,24 @@ namespace BetterTogether.UI
 
             try
             {
-                BuildClonedCoopScreen(ui);
-                InjectMainMenuEntry(ui);
-                InjectPauseMenuEntry(ui);
-                BuildInGameHud(ui);
+                if (_coopScreen == null)
+                    BuildClonedCoopScreen(ui);
+                if (_mainMenuEntry == null)
+                    InjectMainMenuEntry(ui);
+                if (_pauseMenuEntry == null)
+                    InjectPauseMenuEntry(ui);
+                if (_inGameHudText == null)
+                    BuildInGameHud(ui);
 
-                rt.OnSessionChanged += OnSessionChanged;
-                _built = true;
-                _log.LogInfo("Native cloned Silksong Coop MenuScreen installed (Main Menu + Pause Menu).");
+                if (!_sessionHooked)
+                {
+                    rt.OnSessionChanged += OnSessionChanged;
+                    _sessionHooked = true;
+                }
+
+                _built = _coopScreen != null && _mainMenuEntry != null;
+                if (_built)
+                    _log.LogInfo("Native cloned Silksong Coop MenuScreen installed (Main Menu + Pause Menu).");
             }
             catch (Exception ex)
             {
@@ -163,6 +175,11 @@ namespace BetterTogether.UI
 
             if (templateBtn == null || _buttonContainer == null)
                 throw new InvalidOperationException("Could not locate MenuButton template inside optionsMenuScreen.");
+
+            // Capture Silksong's authentic native menu Font directly from the cloned Options button
+            Text? templateText = templateBtn.GetComponentInChildren<Text>(true);
+            if (templateText != null && templateText.font != null)
+                _nativeMenuFont = templateText.font;
 
             // Keep an inactive pristine template copy for instantiating our rows
             _menuButtonTemplate = Instantiate(templateBtn.gameObject, cloned.transform);
@@ -223,16 +240,20 @@ namespace BetterTogether.UI
             le.minHeight = 46f;
             le.preferredHeight = 46f;
 
-            var tmp = go.AddComponent<TextMeshProUGUI>();
-            var (font, mat) = NativeTextHelper.ResolveGameTmpFont();
-            if (font != null) tmp.font = font;
-            if (mat != null) tmp.fontSharedMaterial = mat;
-            tmp.fontSize = 24f;
-            tmp.alignment = TextAlignmentOptions.Center;
-            tmp.color = new Color(0.95f, 0.86f, 0.62f, 0.94f);
-            tmp.textWrappingMode = TextWrappingModes.Normal;
-            tmp.raycastTarget = false;
-            _statusBanner = tmp;
+            var txt = go.AddComponent<Text>();
+            txt.font = _nativeMenuFont;
+            txt.fontSize = 24;
+            txt.alignment = TextAnchor.MiddleCenter;
+            txt.color = new Color(0.95f, 0.86f, 0.62f, 0.94f);
+            txt.horizontalOverflow = HorizontalWrapMode.Wrap;
+            txt.verticalOverflow = VerticalWrapMode.Overflow;
+            txt.raycastTarget = false;
+
+            var outline = go.AddComponent<Outline>();
+            outline.effectColor = new Color(0f, 0f, 0f, 0.85f);
+            outline.effectDistance = new Vector2(1.5f, -1.5f);
+
+            _statusBanner = txt;
         }
 
         private MenuButton CreateRowButton(string name, Action onClick)
@@ -849,21 +870,23 @@ namespace BetterTogether.UI
             rt.anchorMax = new Vector2(0f, 1f);
             rt.pivot = new Vector2(0f, 1f);
             rt.anchoredPosition = new Vector2(28f, -20f);
-            rt.sizeDelta = new Vector2(520f, 40f);
+            rt.sizeDelta = new Vector2(560f, 44f);
 
-            var tmp = go.AddComponent<TextMeshProUGUI>();
-            var (font, mat) = NativeTextHelper.ResolveGameTmpFont();
-            if (font != null) tmp.font = font;
-            if (mat != null) tmp.fontSharedMaterial = mat;
-            tmp.fontSize = 22f;
-            tmp.alignment = TextAlignmentOptions.TopLeft;
-            tmp.color = new Color(0.95f, 0.87f, 0.65f, 0.85f);
-            tmp.outlineWidth = 0.2f;
-            tmp.outlineColor = new Color32(0, 0, 0, 220);
-            tmp.raycastTarget = false;
+            var txt = go.AddComponent<Text>();
+            txt.font = _nativeMenuFont;
+            txt.fontSize = 24;
+            txt.alignment = TextAnchor.UpperLeft;
+            txt.color = new Color(0.95f, 0.87f, 0.65f, 0.88f);
+            txt.horizontalOverflow = HorizontalWrapMode.Overflow;
+            txt.verticalOverflow = VerticalWrapMode.Overflow;
+            txt.raycastTarget = false;
+
+            var outline = go.AddComponent<Outline>();
+            outline.effectColor = new Color(0f, 0f, 0f, 0.88f);
+            outline.effectDistance = new Vector2(1.5f, -1.5f);
+
             go.SetActive(false);
-
-            _inGameHudText = tmp;
+            _inGameHudText = txt;
         }
 
         private void RefreshInGameHud()
