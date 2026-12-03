@@ -9,18 +9,26 @@ using GlobalEnums;
 using UnityEngine;
 using UnityEngine.Events;
 using UnityEngine.EventSystems;
+using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 
 namespace BetterTogether.UI
 {
     /// <summary>
-    /// Complete native Silksong UI manager built on two genuine cloned `MenuScreen`s:
-    /// 1. `_coopScreen` (cloned from `UIManager.optionsMenuScreen` — pure white `MenuButton`s,
-    ///    zero yellow banners, native topFleur/bottomFleur/backButton, deterministic vertical spacing).
-    /// 2. `_settingsScreen` (cloned from `UIManager.gameOptionsMenuScreen` — genuine `typeof(MenuOptionHorizontal)`
-    ///    `< 左右切换 >` rows with native slider audio, arrow clicks, and deterministic vertical spacing).
+    /// Native Silksong Menu Architecture modeled on Silksong's `UIManager` + `Silksong.ModMenu`'s
+    /// `SimpleMenuScreen` & `MenuScreenNavigation` stack:
     ///
-    /// Guarantees 100% uninterrupted Keyboard & Gamepad focus on Main Menu, Pause Menu, and both Coop screens.
+    /// 1. Clean `SimpleMenuScreen`-style layout: Both `_coopScreen` ("联机") and `_settingsScreen` ("联机设置")
+    ///    clone `optionsMenuScreen`'s pure outer shell (`Title`, `topFleur`, `bottomFleur`, `backButton`),
+    ///    strip `MenuButtonList` (preventing `Awake` from wiping `defaultHighlight` or `OnEnable` from spawning
+    ///    competing `SelectDelayed` coroutines), and mount a mathematically centered `VerticalLayoutGroup`
+    ///    with Silksong's exact native 1080p row pitch (`86px` for buttons, `72px` for settings).
+    /// 2. Geometric bounds auto-centering on `MenuOptionHorizontal`: Measures the exact left-title `xMin` and
+    ///    right-cursor/value `xMax` inside each slot so `无伤切磋碰撞 ...... < 开启 >` is 100% centered at `x = 0`.
+    /// 3. Step-by-step debounced navigation stack: `ESC` / Gamepad `B` / `返回` always pops exactly ONE level
+    ///    (`联机设置 -> 联机 -> 暂停菜单 / 主菜单`) with zero cursor jumping.
+    /// 4. Self-healing scene/UIManager lifecycle: Re-injects automatically on `UIManager.Start`, `SceneInit`,
+    ///    `SceneManager.activeSceneChanged`, and after returning from Credits (`Menu_Credits`) or Save-Quit.
     /// </summary>
     public sealed class NativeCoopMenuManager : MonoBehaviour
     {
@@ -28,6 +36,8 @@ namespace BetterTogether.UI
 
         private static readonly FieldInfo? EntriesField =
             typeof(MenuButtonList).GetField("entries", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        private static readonly FieldInfo? LastSelectedField =
+            typeof(MenuButtonList).GetField("lastSelected", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
         private static readonly Type? EntryType =
             typeof(MenuButtonList).GetNestedType("Entry", BindingFlags.NonPublic | BindingFlags.Public);
         private static readonly FieldInfo? EntrySelectableField =
@@ -44,26 +54,31 @@ namespace BetterTogether.UI
             typeof(MenuSelectable).GetMethod("ForceDeselect", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
         private static readonly MethodInfo? PlaySubmitSoundMethod =
             typeof(MenuSelectable).GetMethod("PlaySubmitSound", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        private static readonly MethodInfo? PlayCancelSoundMethod =
+            typeof(MenuSelectable).GetMethod("PlayCancelSound", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 
-        private enum ActiveCoopView
+        private enum CoopScreenId
         {
-            None = 0,
             Lobby = 1,
             Settings = 2,
         }
 
-        public bool IsAnyCoopScreenOpen => _view != ActiveCoopView.None;
+        private readonly Stack<CoopScreenId> _screenStack = new Stack<CoopScreenId>(4);
+
+        public bool IsAnyCoopScreenOpen => _screenStack.Count > 0 || _isTransitioning;
 
         private ManualLogSource _log = null!;
         private UIManager? _ui;
-        private bool _built;
         private bool _isTransitioning;
         private bool _openedFromPause;
+        private bool _pendingPopAfterTransition;
         private bool _sessionSubscribed;
-        private ActiveCoopView _view = ActiveCoopView.None;
+        private bool _lobbyCenteredOnce;
+        private bool _settingsCenteredOnce;
 
-        private float _lastProbeTime;
-        private float _lastNavCheckTime;
+        private int _lastBackFrame = -100;
+        private float _lastBackTime = -10f;
+        private float _lastLifecycleCheckTime;
         private float _lastHudRefreshTime;
 
         // Main Menu & Pause Menu Native Entries
@@ -71,17 +86,26 @@ namespace BetterTogether.UI
         private MenuButtonList? _mainMenuList;
         private PauseMenuButton? _pauseMenuEntry;
         private MenuButtonList? _pauseMenuList;
+        private float _pauseNativeStepY;
 
-        // Screen 1: Coop Lobby Screen (cloned from optionsMenuScreen)
-        private MenuScreen? _coopScreen;
-        private MenuButtonList? _coopList;
-        private RectTransform? _coopContentRoot;
+        // Shared Templates & Native Font
         private GameObject? _buttonTemplate;
-        private float _lobbyTemplateLocalX;
-        private float _lobbyTemplateHeight = 56f;
-        private MenuButton? _coopBackBtn;
+        private GameObject? _horizOptionTemplate;
         private Font? _nativeFont;
+
+        // Screen 1: Coop Lobby Screen
+        private MenuScreen? _coopScreen;
+        private RectTransform? _coopContentColumn;
+        private MenuButton? _coopBackBtn;
         private Text? _bottomNoteText;
+
+        private RectTransform? _slotMode;
+        private RectTransform? _slotPrimary;
+        private RectTransform? _slotSecondary;
+        private RectTransform? _slotLanJoin;
+        private RectTransform? _slotWarpPeer;
+        private RectTransform? _slotOpenSettings;
+        private RectTransform? _slotDisconnect;
 
         private MenuButton? _rowMode;
         private MenuButton? _rowPrimary;
@@ -92,14 +116,12 @@ namespace BetterTogether.UI
         private MenuButton? _rowDisconnect;
         private readonly List<Selectable> _lobbyVisibleSelectables = new List<Selectable>(8);
 
-        // Screen 2: Coop Settings Screen (cloned from gameOptionsMenuScreen with genuine MenuOptionHorizontal)
+        // Screen 2: Coop Settings Screen
         private MenuScreen? _settingsScreen;
-        private MenuButtonList? _settingsList;
-        private RectTransform? _settingsContentRoot;
-        private GameObject? _horizOptionTemplate;
-        private float _settingsTemplateLocalX;
-        private float _settingsTemplateHeight = 50f;
+        private RectTransform? _settingsContentColumn;
         private MenuButton? _settingsBackBtn;
+        private readonly List<(RectTransform Slot, Transform Inner, MenuOptionHorizontal Opt)> _settingsRowRecords =
+            new List<(RectTransform, Transform, MenuOptionHorizontal)>(8);
         private readonly Dictionary<MenuOptionHorizontal, Action<int>> _optionCallbacks =
             new Dictionary<MenuOptionHorizontal, Action<int>>(8);
         private readonly List<Selectable> _settingsVisibleSelectables = new List<Selectable>(10);
@@ -115,203 +137,333 @@ namespace BetterTogether.UI
         private static readonly float[] BossHpSteps = { 0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f };
         private static readonly float[] EnemyHpSteps = { 0f, 0.5f, 1.0f, 1.5f, 2.0f };
 
-        // Focus Guardian State
+        // Subtle Focus Recovery State (only if mouse clicks empty space)
         private Selectable? _lastValidLobbySelection;
         private Selectable? _lastValidSettingsSelection;
         private int _selectedLanIdx;
         private int _selectedPeerIdx;
 
-        // Minimal borderless in-game HUD (only during active gameplay when connected)
+        // Minimal borderless in-game HUD
         private Text? _inGameHudText;
 
         public void Initialize(ManualLogSource log)
         {
             Instance = this;
             _log = log;
+            SceneManager.activeSceneChanged += OnActiveSceneChanged;
         }
 
         private void OnDestroy()
         {
+            SceneManager.activeSceneChanged -= OnActiveSceneChanged;
+            if (BridgeRuntime.Instance != null && _sessionSubscribed)
+                BridgeRuntime.Instance.OnSessionChanged -= OnSessionStateChanged;
             if (Instance == this) Instance = null;
         }
 
         public bool IsPauseCoopButton(PauseMenuButton btn) => btn != null && btn == _pauseMenuEntry;
 
+        private void OnActiveSceneChanged(Scene oldScene, Scene newScene)
+        {
+            // Force immediate re-check on scene transitions (e.g. Menu_Credits -> Menu_Title, Quit_To_Menu -> Menu_Title)
+            _lastLifecycleCheckTime = -10f;
+            EnsureLifecycleHealthy(UIManager.instance);
+        }
+
+        internal void OnUIManagerReady(UIManager ui)
+        {
+            EnsureLifecycleHealthy(ui);
+        }
+
+        internal void OnMainMenuConfigured(MainMenuOptions mmo)
+        {
+            if (mmo == null) return;
+            EnsureLifecycleHealthy(UIManager.instance);
+            RepairMainMenuNavigation();
+        }
+
         private void Update()
         {
-            if (!_built)
+            // 1. Continuous self-healing lifecycle check (never stops working after Credits or Save-Quit!)
+            if (Time.unscaledTime - _lastLifecycleCheckTime >= 0.2f)
             {
-                if (Time.unscaledTime - _lastProbeTime < 0.35f) return;
-                _lastProbeTime = Time.unscaledTime;
-                TryInitializeAll();
-                return;
+                _lastLifecycleCheckTime = Time.unscaledTime;
+                EnsureLifecycleHealthy(UIManager.instance);
+
+                if (_screenStack.Count == 0 && !_isTransitioning)
+                {
+                    if (_ui?.mainMenuScreen != null && _ui.mainMenuScreen.gameObject.activeInHierarchy)
+                        RepairMainMenuNavigation();
+                    if (_ui?.pauseMenuScreen != null && _ui.pauseMenuScreen.gameObject.activeInHierarchy)
+                        RepairPauseMenuNavigation();
+                }
             }
 
-            if (_pauseMenuEntry == null && _ui != null && _ui.pauseMenuScreen != null)
-            {
-                TryInjectPauseMenu(_ui);
-            }
-
-            // 1. Per-frame Focus Guardian while Coop Lobby or Coop Settings screen is open
-            if (_view != ActiveCoopView.None && !_isTransitioning)
+            // 2. Gentle Focus Guardian ONLY when idle inside an open Coop screen (never fights transitions!)
+            if (_screenStack.Count > 0 && !_isTransitioning && (_ui == null || !_ui.IsFadingMenu))
             {
                 MaintainActiveCoopFocus();
             }
-            else if (_view == ActiveCoopView.None && Time.unscaledTime - _lastNavCheckTime >= 0.25f)
-            {
-                // 2. Periodic Navigation Guardian for Main Menu & Pause Menu so Up/Down ALWAYS reaches "联机"
-                _lastNavCheckTime = Time.unscaledTime;
-                if (_ui?.mainMenuScreen != null && _ui.mainMenuScreen.gameObject.activeInHierarchy)
-                    RepairMainMenuNavigation();
-                if (_ui?.pauseMenuScreen != null && _ui.pauseMenuScreen.gameObject.activeInHierarchy)
-                    RepairPauseMenuNavigation();
-            }
 
-            // 3. Lightweight text-only refresh for subtle HUD & bottom note (never toggles button active states)
+            // 3. Lightweight text-only refresh for subtle HUD & bottom note
             if (Time.unscaledTime - _lastHudRefreshTime >= 0.5f)
             {
                 _lastHudRefreshTime = Time.unscaledTime;
                 RefreshInGameHudTextOnly();
-                if (_view == ActiveCoopView.Lobby && !_isTransitioning)
+                if (_screenStack.Count > 0 && _screenStack.Peek() == CoopScreenId.Lobby && !_isTransitioning)
                     RefreshBottomNoteTextOnly();
             }
         }
 
-        private void TryInitializeAll()
-        {
-            var ui = UIManager.instance;
-            var rt = BridgeRuntime.Instance;
-            if (ui == null || rt == null || ui.optionsMenuScreen == null || ui.gameOptionsMenuScreen == null)
-                return;
+        // =====================================================================
+        // 1. Self-Healing Lifecycle (Survives Credits, Cutscenes, & Quit-to-Menu)
+        // =====================================================================
 
-            _ui = ui;
+        private void EnsureLifecycleHealthy(UIManager? ui)
+        {
+            var rt = BridgeRuntime.Instance;
+            if (ui == null || rt == null) return;
+
+            if (!_sessionSubscribed)
+            {
+                rt.OnSessionChanged += OnSessionStateChanged;
+                _sessionSubscribed = true;
+            }
+
+            // Detect UIManager replacement (happens after Menu_Credits or Quit_To_Menu!)
+            if (_ui != ui)
+            {
+                StopAllCoroutines();
+                if (_buttonTemplate != null) Destroy(_buttonTemplate);
+                if (_horizOptionTemplate != null) Destroy(_horizOptionTemplate);
+                _ui = ui;
+                _screenStack.Clear();
+                _isTransitioning = false;
+                _pendingPopAfterTransition = false;
+                _lobbyCenteredOnce = false;
+                _settingsCenteredOnce = false;
+                _coopScreen = null;
+                _settingsScreen = null;
+                _buttonTemplate = null;
+                _horizOptionTemplate = null;
+                _mainMenuEntry = null;
+                _mainMenuList = null;
+                _pauseMenuEntry = null;
+                _pauseMenuList = null;
+                _pauseNativeStepY = 0f;
+                _inGameHudText = null;
+                _settingsRowRecords.Clear();
+                _optionCallbacks.Clear();
+            }
 
             try
             {
-                if (_coopScreen == null)
+                if (_coopScreen == null && ui.optionsMenuScreen != null)
                     BuildCoopLobbyScreen(ui);
-                if (_settingsScreen == null)
+
+                if (_settingsScreen == null && ui.optionsMenuScreen != null && ui.gameOptionsMenuScreen != null)
                     BuildCoopSettingsScreen(ui);
-                if (_mainMenuEntry == null)
+
+                if (_mainMenuEntry == null && ui.mainMenuButtons != null && ui.mainMenuButtons.optionsButton != null)
                     TryInjectMainMenu(ui);
+
                 if (_pauseMenuEntry == null && ui.pauseMenuScreen != null)
                     TryInjectPauseMenu(ui);
-                if (_inGameHudText == null)
+
+                if (_inGameHudText == null && ui.UICanvas != null)
                     BuildInGameHud(ui);
-
-                if (!_sessionSubscribed)
-                {
-                    rt.OnSessionChanged += OnSessionStateChanged;
-                    _sessionSubscribed = true;
-                }
-
-                _built = _coopScreen != null && _settingsScreen != null && _mainMenuEntry != null;
-                if (_built)
-                    _log.LogInfo("Native Silksong Coop Lobby & Settings MenuScreens initialized cleanly.");
             }
             catch (Exception ex)
             {
-                _log.LogError($"NativeCoopMenuManager init error: {ex}");
+                _log.LogError($"NativeCoopMenuManager lifecycle init error: {ex}");
             }
         }
 
         private void OnSessionStateChanged()
         {
-            if (_view == ActiveCoopView.Lobby && !_isTransitioning)
-                RebuildLobbyRows();
+            if (_coopScreen != null && _screenStack.Count > 0 && _screenStack.Peek() == CoopScreenId.Lobby && !_isTransitioning)
+                RebuildLobbyRows(reselectIfHidden: true);
             RefreshInGameHudTextOnly();
         }
 
         // =====================================================================
-        // 1. Build Native Coop Lobby Screen (Cloned from optionsMenuScreen)
+        // 2. Clean `SimpleMenuScreen`-Style Shell Builder
+        // =====================================================================
+
+        private void BuildCleanMenuScreenShell(
+            UIManager ui,
+            string screenName,
+            string titleZh,
+            string titleEn,
+            float rowSpacing,
+            out MenuScreen screen,
+            out RectTransform contentColumn,
+            out MenuButton? backBtn)
+        {
+            MenuScreen cloned = Instantiate(ui.optionsMenuScreen, ui.optionsMenuScreen.transform.parent);
+            cloned.name = screenName;
+            cloned.gameObject.SetActive(false);
+
+            // Remove MenuButtonList so Awake/OnEnable NEVER wipes defaultHighlight or spawns competing SelectDelayed!
+            var oldList = cloned.GetComponent<MenuButtonList>();
+            if (oldList != null)
+                DestroyImmediate(oldList);
+
+            Transform? title = FindChildContains(cloned.transform, "Title");
+            if (title != null)
+                NativeTextHelper.SetLabel(title.gameObject, NativeTextHelper.T(titleZh, titleEn));
+
+            backBtn = cloned.backButton;
+
+            // Capture pristine MenuButton template & native Font once before cleaning old Options rows
+            if (_buttonTemplate == null || _nativeFont == null)
+            {
+                var allBtns = cloned.GetComponentsInChildren<MenuButton>(true);
+                for (int i = 0; i < allBtns.Length; i++)
+                {
+                    var b = allBtns[i];
+                    if (b == null || (backBtn != null && b == backBtn)) continue;
+
+                    Text? txt = b.GetComponentInChildren<Text>(true);
+                    if (_nativeFont == null && txt != null && txt.font != null)
+                        _nativeFont = txt.font;
+
+                    if (_buttonTemplate == null)
+                    {
+                        _buttonTemplate = Instantiate(b.gameObject, transform);
+                        _buttonTemplate.name = "BT_PristineMenuButtonTemplate";
+                        StripTriggersAndConditions(_buttonTemplate);
+                        _buttonTemplate.SetActive(false);
+                    }
+                    break;
+                }
+            }
+
+            // Strip everything inside cloned MenuScreen EXCEPT Title, topFleur, bottomFleur, and backButton!
+            for (int i = cloned.transform.childCount - 1; i >= 0; i--)
+            {
+                Transform child = cloned.transform.GetChild(i);
+                bool keep =
+                    (title != null && (child == title || title.IsChildOf(child))) ||
+                    (cloned.topFleur != null && (child == cloned.topFleur.transform || cloned.topFleur.transform.IsChildOf(child))) ||
+                    (cloned.bottomFleur != null && (child == cloned.bottomFleur.transform || cloned.bottomFleur.transform.IsChildOf(child))) ||
+                    (backBtn != null && (child == backBtn.transform || backBtn.transform.IsChildOf(child)));
+
+                if (!keep)
+                {
+                    DestroyImmediate(child.gameObject);
+                }
+                else if (backBtn != null && backBtn.transform.IsChildOf(child) && child != backBtn.transform)
+                {
+                    // If backBtn sat inside Content alongside old Options buttons, delete its siblings inside Content!
+                    for (int j = child.childCount - 1; j >= 0; j--)
+                    {
+                        Transform sub = child.GetChild(j);
+                        bool keepSub =
+                            (title != null && (sub == title || title.IsChildOf(sub))) ||
+                            (cloned.topFleur != null && (sub == cloned.topFleur.transform || cloned.topFleur.transform.IsChildOf(sub))) ||
+                            (cloned.bottomFleur != null && (sub == cloned.bottomFleur.transform || cloned.bottomFleur.transform.IsChildOf(sub))) ||
+                            (sub == backBtn.transform || backBtn.transform.IsChildOf(sub));
+                        if (!keepSub)
+                            DestroyImmediate(sub.gameObject);
+                    }
+                    DisableAutoLayoutsOnTransform(child);
+                }
+            }
+
+            if (backBtn != null)
+            {
+                MenuButton capturedBack = backBtn;
+                StripTriggersAndConditions(capturedBack.gameObject);
+                BindMenuButton(capturedBack, NativeTextHelper.T("返回", "BACK"),
+                    () => PopScreenStack(fromCancelKey: false, sourceSelectable: capturedBack),
+                    isProceed: false);
+            }
+
+            // Create mathematically pure centered VerticalLayoutGroup column
+            var colGo = new GameObject("BT_ContentColumn", typeof(RectTransform), typeof(VerticalLayoutGroup));
+            colGo.transform.SetParent(cloned.transform, false);
+
+            var colRt = colGo.GetComponent<RectTransform>();
+            colRt.anchorMin = new Vector2(0.5f, 0.5f);
+            colRt.anchorMax = new Vector2(0.5f, 0.5f);
+            colRt.pivot = new Vector2(0.5f, 0.5f);
+            colRt.anchoredPosition = new Vector2(0f, -24f);
+            colRt.sizeDelta = new Vector2(1000f, 520f);
+
+            var vlg = colGo.GetComponent<VerticalLayoutGroup>();
+            vlg.childAlignment = TextAnchor.MiddleCenter;
+            vlg.spacing = rowSpacing;
+            vlg.childControlWidth = false;
+            vlg.childControlHeight = false;
+            vlg.childForceExpandWidth = false;
+            vlg.childForceExpandHeight = false;
+
+            screen = cloned;
+            contentColumn = colRt;
+        }
+
+        // =====================================================================
+        // 3. Build Coop Lobby Screen ("联机") — Natural 86px Silksong Row Pitch
         // =====================================================================
 
         private void BuildCoopLobbyScreen(UIManager ui)
         {
-            MenuScreen cloned = Instantiate(ui.optionsMenuScreen, ui.optionsMenuScreen.transform.parent);
-            cloned.name = "BetterTogether_CoopScreen";
-            cloned.gameObject.SetActive(false);
+            BuildCleanMenuScreenShell(
+                ui,
+                "BetterTogether_CoopScreen",
+                "联机",
+                "MULTIPLAYER",
+                rowSpacing: 20f, // 66px button + 20px spacing = 86px native Silksong Options pitch!
+                out _coopScreen,
+                out _coopContentColumn,
+                out _coopBackBtn);
 
-            try
+            CreateSubtleBottomNote(_coopScreen.transform);
+
+            (_slotMode, _rowMode) = SpawnLobbyButtonSlot("BT_Mode", OnToggleModeClicked, isProceed: false);
+            (_slotPrimary, _rowPrimary) = SpawnLobbyButtonSlot("BT_Primary", OnPrimaryClicked, isProceed: false);
+            (_slotSecondary, _rowSecondary) = SpawnLobbyButtonSlot("BT_Secondary", OnSecondaryClicked, isProceed: false);
+            (_slotLanJoin, _rowLanJoin) = SpawnLobbyButtonSlot("BT_LanJoin", OnLanJoinClicked, isProceed: false);
+            (_slotWarpPeer, _rowWarpPeer) = SpawnLobbyButtonSlot("BT_WarpPeer", OnWarpPeerClicked, isProceed: false);
+            (_slotOpenSettings, _rowOpenSettings) = SpawnLobbyButtonSlot("BT_OpenSettings", OnOpenSettingsClicked, isProceed: true);
+            (_slotDisconnect, _rowDisconnect) = SpawnLobbyButtonSlot("BT_Disconnect", OnDisconnectClicked, isProceed: false);
+
+            RebuildLobbyRows(reselectIfHidden: false);
+        }
+
+        private (RectTransform Slot, MenuButton Button) SpawnLobbyButtonSlot(string name, Action onClick, bool isProceed)
+        {
+            var slotGo = new GameObject(name + "_Slot", typeof(RectTransform));
+            slotGo.transform.SetParent(_coopContentColumn!, false);
+
+            var slotRt = slotGo.GetComponent<RectTransform>();
+            slotRt.anchorMin = new Vector2(0.5f, 0.5f);
+            slotRt.anchorMax = new Vector2(0.5f, 0.5f);
+            slotRt.pivot = new Vector2(0.5f, 0.5f);
+            slotRt.sizeDelta = new Vector2(640f, 66f);
+
+            GameObject btnGo = Instantiate(_buttonTemplate!, slotGo.transform, false);
+            btnGo.name = name;
+            btnGo.SetActive(true);
+            StripTriggersAndConditions(btnGo);
+
+            if (btnGo.transform is RectTransform btnRt)
             {
-                _coopScreen = cloned;
-                _coopList = cloned.GetComponent<MenuButtonList>();
-
-                Transform? title = FindChildContains(cloned.transform, "Title");
-                if (title != null)
-                    NativeTextHelper.SetLabel(title.gameObject, NativeTextHelper.T("联机", "MULTIPLAYER"));
-
-                var allBtns = cloned.GetComponentsInChildren<MenuButton>(true);
-                var contentBtns = new List<MenuButton>(8);
-                for (int i = 0; i < allBtns.Length; i++)
-                {
-                    var b = allBtns[i];
-                    if (b == null) continue;
-                    if (cloned.backButton != null && (b == cloned.backButton || b.gameObject == cloned.backButton.gameObject))
-                    {
-                        _coopBackBtn = b;
-                        continue;
-                    }
-                    contentBtns.Add(b);
-                }
-
-                if (contentBtns.Count == 0)
-                    throw new InvalidOperationException("No MenuButton found in optionsMenuScreen.");
-
-                // Find true common container of all Options MenuButtons (handles wrapper GameObjects automatically!)
-                var btnTransforms = new List<Transform>(contentBtns.Count);
-                for (int i = 0; i < contentBtns.Count; i++)
-                    btnTransforms.Add(contentBtns[i].transform);
-
-                _coopContentRoot = FindLowestCommonContainer(btnTransforms, cloned.transform);
-
-                // Disable any LayoutGroup / ContentSizeFitter / TransformLayout on _coopContentRoot so rows NEVER stack!
-                DisableConflictingAutoLayouts(_coopContentRoot);
-
-                MenuButton firstBtn = contentBtns[0];
-                Transform firstRowRoot = GetDirectChildUnderContainer(firstBtn.transform, _coopContentRoot);
-
-                _lobbyTemplateLocalX = firstRowRoot.localPosition.x;
-                if (firstRowRoot is RectTransform firstRt && firstRt.rect.height > 10f)
-                    _lobbyTemplateHeight = firstRt.rect.height;
-
-                Text? sampleTxt = firstBtn.GetComponentInChildren<Text>(true);
-                if (sampleTxt != null && sampleTxt.font != null)
-                    _nativeFont = sampleTxt.font;
-
-                // Save clean inactive row template outside _coopContentRoot
-                _buttonTemplate = Instantiate(firstRowRoot.gameObject, cloned.transform);
-                _buttonTemplate.name = "BT_ButtonTemplate";
-                StripTriggersAndConditions(_buttonTemplate);
-                _buttonTemplate.SetActive(false);
-
-                // Remove all original Options row children from _coopContentRoot (preserving Back/Fleurs/Title if inside)
-                CleanContainerRows(_coopContentRoot, cloned, _coopBackBtn);
-
-                if (_coopBackBtn != null)
-                {
-                    StripTriggersAndConditions(_coopBackBtn.gameObject);
-                    BindMenuButton(_coopBackBtn, NativeTextHelper.T("返回", "BACK"), HandleBackNavigation, isProceed: false);
-                }
-
-                CreateSubtleBottomNote(cloned.transform);
-
-                _rowMode = SpawnLobbyButton("BT_Mode", OnToggleModeClicked, isProceed: false);
-                _rowPrimary = SpawnLobbyButton("BT_Primary", OnPrimaryClicked, isProceed: false);
-                _rowSecondary = SpawnLobbyButton("BT_Secondary", OnSecondaryClicked, isProceed: false);
-                _rowLanJoin = SpawnLobbyButton("BT_LanJoin", OnLanJoinClicked, isProceed: false);
-                _rowWarpPeer = SpawnLobbyButton("BT_WarpPeer", OnWarpPeerClicked, isProceed: false);
-                _rowOpenSettings = SpawnLobbyButton("BT_OpenSettings", OnOpenSettingsClicked, isProceed: true);
-                _rowDisconnect = SpawnLobbyButton("BT_Disconnect", OnDisconnectClicked, isProceed: false);
-
-                RebuildLobbyRows();
+                Vector2 sz = btnRt.sizeDelta;
+                if (sz.x < 100f) sz.x = 560f;
+                if (sz.y < 30f) sz.y = 62f;
+                btnRt.anchorMin = new Vector2(0.5f, 0.5f);
+                btnRt.anchorMax = new Vector2(0.5f, 0.5f);
+                btnRt.pivot = new Vector2(0.5f, 0.5f);
+                btnRt.sizeDelta = sz;
+                btnRt.anchoredPosition = Vector2.zero;
+                btnRt.localScale = Vector3.one;
             }
-            catch
-            {
-                _coopScreen = null;
-                DestroyImmediate(cloned.gameObject);
-                throw;
-            }
+
+            var btn = btnGo.GetComponent<MenuButton>();
+            BindMenuButton(btn, string.Empty, onClick, isProceed);
+            return (slotRt, btn);
         }
 
         private void CreateSubtleBottomNote(Transform screenRoot)
@@ -320,15 +472,15 @@ namespace BetterTogether.UI
             go.transform.SetParent(screenRoot, false);
 
             var rt = go.GetComponent<RectTransform>();
-            rt.anchorMin = new Vector2(0.5f, 0f);
-            rt.anchorMax = new Vector2(0.5f, 0f);
+            rt.anchorMin = new Vector2(0.5f, 0.5f);
+            rt.anchorMax = new Vector2(0.5f, 0.5f);
             rt.pivot = new Vector2(0.5f, 0.5f);
-            rt.anchoredPosition = new Vector2(0f, 185f);
+            rt.anchoredPosition = new Vector2(0f, -315f);
             rt.sizeDelta = new Vector2(1200f, 34f);
 
             var txt = go.AddComponent<Text>();
             txt.font = _nativeFont;
-            txt.fontSize = 20;
+            txt.fontSize = 21;
             txt.alignment = TextAnchor.MiddleCenter;
             txt.color = new Color(0.88f, 0.89f, 0.92f, 0.82f);
             txt.horizontalOverflow = HorizontalWrapMode.Overflow;
@@ -338,241 +490,311 @@ namespace BetterTogether.UI
             _bottomNoteText = txt;
         }
 
-        private MenuButton SpawnLobbyButton(string name, Action onClick, bool isProceed)
-        {
-            GameObject go = Instantiate(_buttonTemplate!, _coopContentRoot!);
-            go.name = name;
-            StripTriggersAndConditions(go);
-            NormalizeRowVerticalAnchor(go.transform as RectTransform, _lobbyTemplateHeight);
-            var btn = go.GetComponent<MenuButton>() ?? go.GetComponentInChildren<MenuButton>(true);
-            BindMenuButton(btn, string.Empty, onClick, isProceed);
-            return btn;
-        }
-
         // =====================================================================
-        // 2. Build Native Coop Settings Screen (Cloned from gameOptionsMenuScreen)
+        // 4. Build Coop Settings Screen ("联机设置") — Centered 72px Pitch
         // =====================================================================
 
         private void BuildCoopSettingsScreen(UIManager ui)
         {
-            MenuScreen cloned = Instantiate(ui.gameOptionsMenuScreen, ui.gameOptionsMenuScreen.transform.parent);
-            cloned.name = "BetterTogether_CoopSettingsScreen";
-            cloned.gameObject.SetActive(false);
+            BuildCleanMenuScreenShell(
+                ui,
+                "BetterTogether_CoopSettingsScreen",
+                "联机设置",
+                "COOP SETTINGS",
+                rowSpacing: 14f, // 58px option + 14px spacing = 72px generous Silksong Settings pitch!
+                out _settingsScreen,
+                out _settingsContentColumn,
+                out _settingsBackBtn);
 
-            try
+            EnsureHorizontalOptionTemplate(ui);
+
+            var cfg = BridgeRuntime.Instance!.Config;
+            string[] onOff = { NativeTextHelper.T("关闭", "OFF"), NativeTextHelper.T("开启", "ON") };
+            string[] bossSteps =
             {
-                // Remove GameMenuOptions / MenuScroller controllers so they never mutate our cloned Settings screen
-                foreach (var gmo in cloned.GetComponentsInChildren<GameMenuOptions>(true))
-                {
-                    if (gmo != null) DestroyImmediate(gmo);
-                }
-                foreach (var scroller in cloned.GetComponentsInChildren<MenuScroller>(true))
-                {
-                    if (scroller != null) DestroyImmediate(scroller);
-                }
-                foreach (var sr in cloned.GetComponentsInChildren<ScrollRect>(true))
-                {
-                    if (sr != null) sr.enabled = false;
-                }
-
-                _settingsScreen = cloned;
-                _settingsList = cloned.GetComponent<MenuButtonList>();
-                if (cloned.backButton != null)
-                    _settingsBackBtn = cloned.backButton;
-
-                Transform? title = FindChildContains(cloned.transform, "Title");
-                if (title != null)
-                    NativeTextHelper.SetLabel(title.gameObject, NativeTextHelper.T("联机设置", "COOP SETTINGS"));
-
-                // IMPORTANT: Pick an exact typeof(MenuOptionHorizontal) (NOT MenuLanguageSetting / MenuResolutionSetting,
-                // whose virtual UpdateText() overrides expect GameSettings / language tables!).
-                var existingHoriz = cloned.GetComponentsInChildren<MenuOptionHorizontal>(true);
-                if (existingHoriz.Length == 0)
-                    throw new InvalidOperationException("No MenuOptionHorizontal found in gameOptionsMenuScreen.");
-
-                MenuOptionHorizontal? sampleHoriz = null;
-                var horizTransforms = new List<Transform>(existingHoriz.Length);
-                for (int i = 0; i < existingHoriz.Length; i++)
-                {
-                    var h = existingHoriz[i];
-                    if (h == null) continue;
-                    horizTransforms.Add(h.transform);
-                    if (sampleHoriz == null && h.GetType() == typeof(MenuOptionHorizontal))
-                        sampleHoriz = h;
-                }
-
-                if (sampleHoriz == null)
-                    sampleHoriz = ReplaceSubclassWithPlainHorizontal(existingHoriz[0]);
-
-                // Find true common container of all option rows (handles per-option wrapper GameObjects!)
-                _settingsContentRoot = FindLowestCommonContainer(horizTransforms, cloned.transform);
-                DisableConflictingAutoLayouts(_settingsContentRoot);
-
-                Transform templateRoot = GetDirectChildUnderContainer(sampleHoriz.transform, _settingsContentRoot);
-                _settingsTemplateLocalX = templateRoot.localPosition.x;
-                if (templateRoot is RectTransform tRt && tRt.rect.height > 10f)
-                    _settingsTemplateHeight = tRt.rect.height;
-
-                _horizOptionTemplate = Instantiate(templateRoot.gameObject, cloned.transform);
-                _horizOptionTemplate.name = "BT_HorizOptionTemplate";
-                StripTriggersAndConditions(_horizOptionTemplate);
-                foreach (var ms in _horizOptionTemplate.GetComponentsInChildren<MenuSetting>(true))
-                {
-                    if (ms != null) DestroyImmediate(ms);
-                }
-                var tplOpt = _horizOptionTemplate.GetComponentInChildren<MenuOptionHorizontal>(true);
-                if (tplOpt != null)
-                {
-                    tplOpt.localizeText = false;
-                    tplOpt.menuSetting = null;
-                    tplOpt.applyButton = null;
-                    tplOpt.refreshListOnChange = null;
-                }
-                _horizOptionTemplate.SetActive(false);
-
-                // Clean all original option rows from _settingsContentRoot
-                CleanContainerRows(_settingsContentRoot, cloned, _settingsBackBtn);
-
-                // Hide any leftover Reset/Apply MenuButtons cloned outside _settingsContentRoot except _settingsBackBtn
-                foreach (var mb in cloned.GetComponentsInChildren<MenuButton>(true))
-                {
-                    if (mb == null) continue;
-                    if (_horizOptionTemplate != null && mb.transform.IsChildOf(_horizOptionTemplate.transform)) continue;
-                    if (_settingsBackBtn != null && mb == _settingsBackBtn) continue;
-                    mb.gameObject.SetActive(false);
-                }
-
-                // Also hide any leftover description texts (e.g. languageOptionDescription) outside _settingsContentRoot
-                foreach (var txt in cloned.GetComponentsInChildren<Text>(true))
-                {
-                    if (txt == null) continue;
-                    if (title != null && txt.transform.IsChildOf(title)) continue;
-                    if (_settingsBackBtn != null && txt.transform.IsChildOf(_settingsBackBtn.transform)) continue;
-                    if (_horizOptionTemplate != null && txt.transform.IsChildOf(_horizOptionTemplate.transform)) continue;
-                    if (_settingsContentRoot != null && txt.transform.IsChildOf(_settingsContentRoot)) continue;
-                    txt.gameObject.SetActive(false);
-                }
-
-                if (_settingsBackBtn != null)
-                {
-                    StripTriggersAndConditions(_settingsBackBtn.gameObject);
-                    BindMenuButton(_settingsBackBtn, NativeTextHelper.T("返回", "BACK"), HandleBackNavigation, isProceed: false);
-                }
-
-                var cfg = BridgeRuntime.Instance!.Config;
-                string[] onOff = { NativeTextHelper.T("关闭", "OFF"), NativeTextHelper.T("开启", "ON") };
-                string[] bossSteps =
-                {
-                    NativeTextHelper.T("不缩放", "1.0x"),
-                    "+0.5x", "+1.0x", "+1.5x", "+2.0x", "+3.0x"
-                };
-                string[] enemySteps =
-                {
-                    NativeTextHelper.T("不缩放", "1.0x"),
-                    "+0.5x", "+1.0x", "+1.5x", "+2.0x"
-                };
-
-                _optSparring = SpawnHorizontalOption("BT_Opt_Sparring",
-                    NativeTextHelper.T("无伤切磋碰撞", "SPARRING HITBOX"),
-                    onOff, cfg.EnableSparringHitbox.Value ? 1 : 0,
-                    idx => cfg.EnableSparringHitbox.Value = idx == 1);
-
-                _optBossHp = SpawnHorizontalOption("BT_Opt_BossHp",
-                    NativeTextHelper.T("Boss 血量倍率", "BOSS HP SCALE"),
-                    bossSteps, ClosestStepIndex(BossHpSteps, cfg.BossHpMultiplier.Value),
-                    idx => cfg.BossHpMultiplier.Value = BossHpSteps[Mathf.Clamp(idx, 0, BossHpSteps.Length - 1)]);
-
-                _optEnemyHp = SpawnHorizontalOption("BT_Opt_EnemyHp",
-                    NativeTextHelper.T("小怪血量倍率", "ENEMY HP SCALE"),
-                    enemySteps, ClosestStepIndex(EnemyHpSteps, cfg.EnemyHpMultiplier.Value),
-                    idx => cfg.EnemyHpMultiplier.Value = EnemyHpSteps[Mathf.Clamp(idx, 0, EnemyHpSteps.Length - 1)]);
-
-                _optWorldSync = SpawnHorizontalOption("BT_Opt_WorldSync",
-                    NativeTextHelper.T("世界机关同步", "SYNC WORLD"),
-                    onOff, cfg.SyncWorldProgress.Value ? 1 : 0,
-                    idx => cfg.SyncWorldProgress.Value = idx == 1);
-
-                _optAudio = SpawnHorizontalOption("BT_Opt_Audio",
-                    NativeTextHelper.T("队友音效同步", "TEAMMATE SFX"),
-                    onOff, cfg.EnableRemoteAudio.Value ? 1 : 0,
-                    idx => cfg.EnableRemoteAudio.Value = idx == 1);
-
-                _optMap = SpawnHorizontalOption("BT_Opt_Map",
-                    NativeTextHelper.T("地图队友标点", "MAP PINS"),
-                    onOff, cfg.EnableMapIcons.Value ? 1 : 0,
-                    idx => cfg.EnableMapIcons.Value = idx == 1);
-
-                _optNameplates = SpawnHorizontalOption("BT_Opt_Nameplates",
-                    NativeTextHelper.T("队友头顶名牌", "NAMEPLATES"),
-                    onOff, cfg.ShowNameplates.Value ? 1 : 0,
-                    idx => cfg.ShowNameplates.Value = idx == 1);
-
-                _settingsVisibleSelectables.Clear();
-                _settingsVisibleSelectables.Add(_optSparring);
-                _settingsVisibleSelectables.Add(_optBossHp);
-                _settingsVisibleSelectables.Add(_optEnemyHp);
-                _settingsVisibleSelectables.Add(_optWorldSync);
-                _settingsVisibleSelectables.Add(_optAudio);
-                _settingsVisibleSelectables.Add(_optMap);
-                _settingsVisibleSelectables.Add(_optNameplates);
-                if (_settingsBackBtn != null) _settingsVisibleSelectables.Add(_settingsBackBtn);
-
-                LayoutRowsBetweenFleurAndBack(
-                    _settingsScreen,
-                    _settingsContentRoot,
-                    _settingsVisibleSelectables,
-                    _settingsBackBtn,
-                    _settingsTemplateLocalX,
-                    preferredStep: 54f);
-
-                LinkVerticalNavigationLoop(_settingsVisibleSelectables);
-                SyncMenuButtonListEntries(_settingsList, _settingsVisibleSelectables);
-                if (_settingsScreen != null && _settingsVisibleSelectables.Count > 0)
-                    _settingsScreen.defaultHighlight = _settingsVisibleSelectables[0];
-            }
-            catch
+                NativeTextHelper.T("不缩放", "1.0x"),
+                "+0.5x", "+1.0x", "+1.5x", "+2.0x", "+3.0x"
+            };
+            string[] enemySteps =
             {
-                _settingsScreen = null;
-                _optionCallbacks.Clear();
-                DestroyImmediate(cloned.gameObject);
-                throw;
-            }
+                NativeTextHelper.T("不缩放", "1.0x"),
+                "+0.5x", "+1.0x", "+1.5x", "+2.0x"
+            };
+
+            _settingsRowRecords.Clear();
+            _settingsVisibleSelectables.Clear();
+
+            _optSparring = SpawnHorizontalOptionSlot("BT_Opt_Sparring",
+                NativeTextHelper.T("无伤切磋碰撞", "SPARRING HITBOX"),
+                onOff, cfg.EnableSparringHitbox.Value ? 1 : 0,
+                idx => cfg.EnableSparringHitbox.Value = idx == 1);
+
+            _optBossHp = SpawnHorizontalOptionSlot("BT_Opt_BossHp",
+                NativeTextHelper.T("Boss 血量倍率", "BOSS HP SCALE"),
+                bossSteps, ClosestStepIndex(BossHpSteps, cfg.BossHpMultiplier.Value),
+                idx => cfg.BossHpMultiplier.Value = BossHpSteps[Mathf.Clamp(idx, 0, BossHpSteps.Length - 1)]);
+
+            _optEnemyHp = SpawnHorizontalOptionSlot("BT_Opt_EnemyHp",
+                NativeTextHelper.T("小怪血量倍率", "ENEMY HP SCALE"),
+                enemySteps, ClosestStepIndex(EnemyHpSteps, cfg.EnemyHpMultiplier.Value),
+                idx => cfg.EnemyHpMultiplier.Value = EnemyHpSteps[Mathf.Clamp(idx, 0, EnemyHpSteps.Length - 1)]);
+
+            _optWorldSync = SpawnHorizontalOptionSlot("BT_Opt_WorldSync",
+                NativeTextHelper.T("世界机关同步", "SYNC WORLD"),
+                onOff, cfg.SyncWorldProgress.Value ? 1 : 0,
+                idx => cfg.SyncWorldProgress.Value = idx == 1);
+
+            _optAudio = SpawnHorizontalOptionSlot("BT_Opt_Audio",
+                NativeTextHelper.T("队友音效同步", "TEAMMATE SFX"),
+                onOff, cfg.EnableRemoteAudio.Value ? 1 : 0,
+                idx => cfg.EnableRemoteAudio.Value = idx == 1);
+
+            _optMap = SpawnHorizontalOptionSlot("BT_Opt_Map",
+                NativeTextHelper.T("地图队友标点", "MAP PINS"),
+                onOff, cfg.EnableMapIcons.Value ? 1 : 0,
+                idx => cfg.EnableMapIcons.Value = idx == 1);
+
+            _optNameplates = SpawnHorizontalOptionSlot("BT_Opt_Nameplates",
+                NativeTextHelper.T("队友头顶名牌", "NAMEPLATES"),
+                onOff, cfg.ShowNameplates.Value ? 1 : 0,
+                idx => cfg.ShowNameplates.Value = idx == 1);
+
+            _settingsVisibleSelectables.Add(_optSparring);
+            _settingsVisibleSelectables.Add(_optBossHp);
+            _settingsVisibleSelectables.Add(_optEnemyHp);
+            _settingsVisibleSelectables.Add(_optWorldSync);
+            _settingsVisibleSelectables.Add(_optAudio);
+            _settingsVisibleSelectables.Add(_optMap);
+            _settingsVisibleSelectables.Add(_optNameplates);
+            if (_settingsBackBtn != null) _settingsVisibleSelectables.Add(_settingsBackBtn);
+
+            LinkVerticalNavigationLoop(_settingsVisibleSelectables);
+            _settingsScreen.defaultHighlight = _settingsVisibleSelectables[0];
         }
 
-        private static MenuOptionHorizontal ReplaceSubclassWithPlainHorizontal(MenuOptionHorizontal sub)
+        private void EnsureHorizontalOptionTemplate(UIManager ui)
         {
-            GameObject go = sub.gameObject;
-            Text optTxt = sub.optionText;
-            Animator left = sub.leftCursor;
-            Animator right = sub.rightCursor;
-            Animator hi = sub.selectHighlight;
-            DestroyImmediate(sub);
+            if (_horizOptionTemplate != null) return;
 
-            var plain = go.AddComponent<MenuOptionHorizontal>();
-            plain.optionText = optTxt;
-            plain.leftCursor = left;
-            plain.rightCursor = right;
-            plain.selectHighlight = hi;
-            plain.localizeText = false;
-            return plain;
+            // Prefer UIManager's direct exact MenuSetting -> MenuOptionHorizontal components
+            MenuOptionHorizontal? sourceOpt = TryGetPlainHorizontal(ui.hudSetting)
+                ?? TryGetPlainHorizontal(ui.cameraShakeSetting)
+                ?? TryGetPlainHorizontal(ui.controllerRumbleSetting);
+
+            if (sourceOpt == null)
+            {
+                var all = ui.gameOptionsMenuScreen.GetComponentsInChildren<MenuOptionHorizontal>(true);
+                for (int i = 0; i < all.Length; i++)
+                {
+                    if (all[i] != null && all[i].GetType() == typeof(MenuOptionHorizontal))
+                    {
+                        sourceOpt = all[i];
+                        break;
+                    }
+                }
+            }
+
+            if (sourceOpt == null)
+                throw new InvalidOperationException("Could not locate plain MenuOptionHorizontal on UIManager.");
+
+            // Walk up one level ONLY if the left-side title Text sits on sourceOpt.transform.parent rather than sourceOpt itself
+            Transform sourceRoot = sourceOpt.transform;
+            if (!HasSeparateTitleText(sourceRoot.gameObject, sourceOpt.optionText)
+                && sourceRoot.parent != null
+                && sourceRoot.parent != ui.gameOptionsMenuScreen.transform)
+            {
+                sourceRoot = sourceRoot.parent;
+            }
+
+            _horizOptionTemplate = Instantiate(sourceRoot.gameObject, transform);
+            _horizOptionTemplate.name = "BT_PristineHorizOptionTemplate";
+            StripTriggersAndConditions(_horizOptionTemplate);
+            foreach (var ms in _horizOptionTemplate.GetComponentsInChildren<MenuSetting>(true))
+            {
+                if (ms != null) DestroyImmediate(ms);
+            }
+            var tplOpt = _horizOptionTemplate.GetComponentInChildren<MenuOptionHorizontal>(true);
+            if (tplOpt != null)
+            {
+                tplOpt.localizeText = false;
+                tplOpt.menuSetting = null;
+                tplOpt.applyButton = null;
+                tplOpt.refreshListOnChange = null;
+            }
+            _horizOptionTemplate.SetActive(false);
         }
 
-        private MenuOptionHorizontal SpawnHorizontalOption(
+        private static MenuOptionHorizontal? TryGetPlainHorizontal(MenuSetting? setting)
+        {
+            if (setting == null) return null;
+            var opt = setting.GetComponent<MenuOptionHorizontal>() ?? setting.GetComponentInChildren<MenuOptionHorizontal>(true);
+            return opt != null && opt.GetType() == typeof(MenuOptionHorizontal) ? opt : null;
+        }
+
+        private static bool HasSeparateTitleText(GameObject go, Text? optionText)
+        {
+            var texts = go.GetComponentsInChildren<Text>(true);
+            for (int i = 0; i < texts.Length; i++)
+            {
+                if (texts[i] != null && texts[i] != optionText)
+                    return true;
+            }
+            return false;
+        }
+
+        private MenuOptionHorizontal SpawnHorizontalOptionSlot(
             string name, string title, string[] options, int initialIdx, Action<int> onChanged)
         {
-            GameObject go = Instantiate(_horizOptionTemplate!, _settingsContentRoot!);
-            go.name = name;
-            StripTriggersAndConditions(go);
-            NormalizeRowVerticalAnchor(go.transform as RectTransform, _settingsTemplateHeight);
-            go.SetActive(true);
+            var slotGo = new GameObject(name + "_Slot", typeof(RectTransform));
+            slotGo.transform.SetParent(_settingsContentColumn!, false);
 
-            var opt = go.GetComponentInChildren<MenuOptionHorizontal>(true);
+            var slotRt = slotGo.GetComponent<RectTransform>();
+            slotRt.anchorMin = new Vector2(0.5f, 0.5f);
+            slotRt.anchorMax = new Vector2(0.5f, 0.5f);
+            slotRt.pivot = new Vector2(0.5f, 0.5f);
+            slotRt.sizeDelta = new Vector2(900f, 58f);
+
+            GameObject innerGo = Instantiate(_horizOptionTemplate!, slotGo.transform, false);
+            innerGo.name = name;
+            innerGo.SetActive(true);
+            StripTriggersAndConditions(innerGo);
+            innerGo.transform.localScale = Vector3.one;
+            innerGo.transform.localPosition = Vector3.zero;
+
+            var opt = innerGo.GetComponentInChildren<MenuOptionHorizontal>(true);
             opt.enabled = true;
             opt.interactable = true;
             opt.cancelAction = CancelAction.LeaveOptionsMenu;
-            NativeTextHelper.ConfigureHorizontalOption(opt, go, title, options, initialIdx);
+            NativeTextHelper.ConfigureHorizontalOption(opt, innerGo, title, options, initialIdx);
+
             _optionCallbacks[opt] = onChanged;
+            _settingsRowRecords.Add((slotRt, innerGo.transform, opt));
             return opt;
+        }
+
+        /// <summary>
+        /// Computes the exact geometric bounding box `[leftTitle.xMin, rightArrow.xMax]` of each cloned
+        /// `MenuOptionHorizontal` row once `_settingsScreen` is active on `UICanvas`, shifting `inner`
+        /// so `(leftEdge + rightEdge) / 2 == 0` (100% symmetric around screen center `x = 0`).
+        /// </summary>
+        private void CenterAllSettingsRowVisuals()
+        {
+            if (_settingsCenteredOnce || _settingsScreen == null || !_settingsScreen.gameObject.activeInHierarchy)
+                return;
+
+            Canvas.ForceUpdateCanvases();
+            LayoutRebuilder.ForceRebuildLayoutImmediate(_settingsContentColumn!);
+
+            for (int i = 0; i < _settingsRowRecords.Count; i++)
+            {
+                var (slotRt, inner, opt) = _settingsRowRecords[i];
+                if (slotRt == null || inner == null || opt == null) continue;
+
+                inner.localPosition = Vector3.zero;
+
+                RectTransform? leftTitleRt = null;
+                var texts = inner.GetComponentsInChildren<Text>(true);
+                for (int t = 0; t < texts.Length; t++)
+                {
+                    if (texts[t] != null && texts[t] != opt.optionText)
+                    {
+                        leftTitleRt = texts[t].rectTransform;
+                        break;
+                    }
+                }
+
+                RectTransform? optTxtRt = opt.optionText != null ? opt.optionText.rectTransform : null;
+                if (leftTitleRt == null || optTxtRt == null) continue;
+
+                // Left visual edge: start of left-aligned title text box
+                Vector3 leftStartWorld = leftTitleRt.TransformPoint(new Vector3(leftTitleRt.rect.xMin, leftTitleRt.rect.center.y, 0f));
+                Vector3 leftStartInSlot = slotRt.InverseTransformPoint(leftStartWorld);
+
+                // Right visual edge: optionText center + native 95px right-arrow span (immune to hidden cursor scale!)
+                Vector3 optCenterInSlot = slotRt.InverseTransformPoint(optTxtRt.TransformPoint(optTxtRt.rect.center));
+                float rightEndX = optCenterInSlot.x + 95f;
+
+                float midX = (leftStartInSlot.x + rightEndX) * 0.5f;
+                float midY = (leftStartInSlot.y + optCenterInSlot.y) * 0.5f;
+
+                inner.localPosition = new Vector3(-midX, -midY, 0f);
+            }
+
+            _settingsCenteredOnce = true;
+        }
+
+        private void CenterAllLobbyRowVisuals()
+        {
+            if (_lobbyCenteredOnce || _coopScreen == null || !_coopScreen.gameObject.activeInHierarchy || _coopContentColumn == null)
+                return;
+
+            Canvas.ForceUpdateCanvases();
+            LayoutRebuilder.ForceRebuildLayoutImmediate(_coopContentColumn);
+
+            RectTransform?[] slots = { _slotMode, _slotPrimary, _slotSecondary, _slotLanJoin, _slotWarpPeer, _slotOpenSettings, _slotDisconnect };
+            Vector3 sharedOffset = Vector3.zero;
+            bool measured = false;
+
+            for (int i = 0; i < slots.Length; i++)
+            {
+                RectTransform? slotRt = slots[i];
+                if (slotRt == null || !slotRt.gameObject.activeInHierarchy || slotRt.childCount == 0) continue;
+                Transform btnT = slotRt.GetChild(0);
+                btnT.localPosition = Vector3.zero;
+
+                Text? txt = btnT.GetComponentInChildren<Text>(true);
+                if (txt == null) continue;
+                Vector3 txtCenterInSlot = slotRt.InverseTransformPoint(txt.rectTransform.TransformPoint(txt.rectTransform.rect.center));
+                sharedOffset = new Vector3(-txtCenterInSlot.x, -txtCenterInSlot.y, 0f);
+                measured = true;
+                break;
+            }
+
+            if (!measured) return;
+
+            for (int i = 0; i < slots.Length; i++)
+            {
+                RectTransform? slotRt = slots[i];
+                if (slotRt != null && slotRt.childCount > 0)
+                    slotRt.GetChild(0).localPosition = sharedOffset;
+            }
+
+            _lobbyCenteredOnce = true;
+        }
+
+        /// <summary>
+        /// Places `columnRoot` vertically at the exact visual midpoint between `screen.topFleur` and `backBtn`
+        /// once `screen` is active on `UICanvas`.
+        /// </summary>
+        private void CenterColumnBetweenFleurAndBack(MenuScreen? screen, RectTransform? columnRoot, MenuButton? backBtn)
+        {
+            if (screen == null || columnRoot == null || !screen.gameObject.activeInHierarchy) return;
+
+            Canvas.ForceUpdateCanvases();
+
+            float topY = 285f;
+            if (screen.topFleur != null)
+                topY = screen.transform.InverseTransformPoint(screen.topFleur.transform.position).y;
+
+            float backY = -385f;
+            if (backBtn != null)
+                backY = screen.transform.InverseTransformPoint(backBtn.transform.position).y;
+
+            if (topY - backY > 240f)
+            {
+                float topSafe = topY - 78f;
+                float botSafe = backY + 86f;
+                float midY = (topSafe + botSafe) * 0.5f + 8f;
+                columnRoot.localPosition = new Vector3(0f, midY, 0f);
+                columnRoot.sizeDelta = new Vector2(1000f, Mathf.Max(360f, topSafe - botSafe));
+            }
+
+            LayoutRebuilder.ForceRebuildLayoutImmediate(columnRoot);
+
+            if (screen == _coopScreen && _bottomNoteText != null && backBtn != null)
+            {
+                _bottomNoteText.rectTransform.localPosition = new Vector3(0f, backY + 58f, 0f);
+            }
         }
 
         internal void OnHorizontalOptionChanged(MenuOptionHorizontal opt)
@@ -584,28 +806,44 @@ namespace BetterTogether.UI
         }
 
         // =====================================================================
-        // 3. Main Menu & Pause Menu Injection + Sibling Navigation Repair
+        // 5. Main Menu & Pause Menu Injection (Idempotent + Natural Spacing)
         // =====================================================================
 
         private void TryInjectMainMenu(UIManager ui)
         {
             if (ui.mainMenuButtons == null || ui.mainMenuButtons.optionsButton == null) return;
             MenuButton optBtn = ui.mainMenuButtons.optionsButton;
+            Transform parent = optBtn.transform.parent;
+            if (parent == null) return;
 
-            GameObject clone = Instantiate(optBtn.gameObject, optBtn.transform.parent);
-            clone.name = "BetterTogether_MainMenuButton";
+            // Reuse if already present in hierarchy
+            Transform? existing = parent.Find("BetterTogether_MainMenuButton");
+            GameObject clone;
+            if (existing != null)
+            {
+                clone = existing.gameObject;
+            }
+            else
+            {
+                clone = Instantiate(optBtn.gameObject, parent);
+                clone.name = "BetterTogether_MainMenuButton";
+            }
+
             StripTriggersAndConditions(clone);
             clone.transform.SetSiblingIndex(optBtn.transform.GetSiblingIndex() + 1);
             clone.SetActive(true);
 
             var mb = clone.GetComponent<MenuButton>();
-            BindMenuButton(mb, NativeTextHelper.T("联机", "MULTIPLAYER"), () => OpenCoopLobby(fromPause: false), isProceed: true);
+            BindMenuButton(mb, NativeTextHelper.T("联机", "MULTIPLAYER"), () => PushCoopLobby(fromPause: false), isProceed: true);
             mb.cancelAction = optBtn.cancelAction;
 
             _mainMenuEntry = mb;
             _mainMenuList = optBtn.GetComponentInParent<MenuButtonList>();
             if (_mainMenuList != null)
                 InsertEntryIntoList(_mainMenuList, optBtn, mb);
+
+            if (parent is RectTransform prt)
+                LayoutRebuilder.ForceRebuildLayoutImmediate(prt);
 
             RepairMainMenuNavigation();
         }
@@ -618,9 +856,18 @@ namespace BetterTogether.UI
             if (optPmb == null) return;
 
             Transform pauseContainer = optPmb.transform.parent;
-            Transform optRowRoot = GetDirectChildUnderContainer(optPmb.transform, pauseContainer as RectTransform);
+            if (pauseContainer == null) return;
 
-            GameObject clone = Instantiate(optRowRoot.gameObject, pauseContainer);
+            // Measure original native Pause Menu button pitch BEFORE inserting our button!
+            if (_pauseNativeStepY <= 1f)
+                _pauseNativeStepY = MeasureNativeSiblingStep(pauseContainer);
+
+            Transform optRowRoot = GetDirectChildUnder(optPmb.transform, pauseContainer);
+            Transform? existing = pauseContainer.Find("BetterTogether_PauseMenuButton");
+            GameObject clone = existing != null
+                ? existing.gameObject
+                : Instantiate(optRowRoot.gameObject, pauseContainer);
+
             clone.name = "BetterTogether_PauseMenuButton";
             StripTriggersAndConditions(clone);
             clone.transform.SetSiblingIndex(optRowRoot.GetSiblingIndex() + 1);
@@ -636,11 +883,27 @@ namespace BetterTogether.UI
             if (_pauseMenuList != null)
                 InsertEntryIntoList(_pauseMenuList, optPmb, pmb);
 
-            EnsurePauseContainerSpacing(pauseContainer);
+            ApplyPauseContainerSpacing(pauseContainer);
             RepairPauseMenuNavigation();
         }
 
-        private static void EnsurePauseContainerSpacing(Transform? pauseContainer)
+        private static float MeasureNativeSiblingStep(Transform container)
+        {
+            var ys = new List<float>(container.childCount);
+            for (int i = 0; i < container.childCount; i++)
+            {
+                Transform c = container.GetChild(i);
+                if (!c.gameObject.activeSelf) continue;
+                if (c.GetComponent<Selectable>() == null && c.GetComponentInChildren<Selectable>(false) == null) continue;
+                ys.Add(c.localPosition.y);
+            }
+            ys.Sort((a, b) => b.CompareTo(a));
+            if (ys.Count >= 2 && Mathf.Abs(ys[0] - ys[1]) > 20f)
+                return Mathf.Abs(ys[0] - ys[1]);
+            return 76f;
+        }
+
+        private void ApplyPauseContainerSpacing(Transform? pauseContainer)
         {
             if (pauseContainer == null) return;
 
@@ -664,27 +927,27 @@ namespace BetterTogether.UI
                 return;
             }
 
-            // Manual sibling coordinates: space active children evenly between top and bottom Y
+            // Preserve native Pause button pitch instead of squeezing 4 buttons into 3 buttons' height!
             var activeRows = new List<Transform>(pauseContainer.childCount);
-            float topY = float.MinValue;
-            float botY = float.MaxValue;
+            float sumY = 0f;
             for (int i = 0; i < pauseContainer.childCount; i++)
             {
                 Transform c = pauseContainer.GetChild(i);
                 if (!c.gameObject.activeSelf) continue;
                 if (c.GetComponent<Selectable>() == null && c.GetComponentInChildren<Selectable>(false) == null) continue;
                 activeRows.Add(c);
-                if (c.localPosition.y > topY) topY = c.localPosition.y;
-                if (c.localPosition.y < botY) botY = c.localPosition.y;
+                sumY += c.localPosition.y;
             }
 
-            if (activeRows.Count >= 3 && topY - botY > 40f)
+            if (activeRows.Count >= 2)
             {
-                float step = (topY - botY) / (activeRows.Count - 1);
+                float step = _pauseNativeStepY > 20f ? _pauseNativeStepY : 76f;
+                float centerY = sumY / activeRows.Count;
+                float startY = centerY + (activeRows.Count - 1) * step * 0.5f;
                 for (int i = 0; i < activeRows.Count; i++)
                 {
                     Vector3 lp = activeRows[i].localPosition;
-                    activeRows[i].localPosition = new Vector3(lp.x, topY - i * step, lp.z);
+                    activeRows[i].localPosition = new Vector3(lp.x, startY - i * step, lp.z);
                 }
             }
         }
@@ -702,7 +965,7 @@ namespace BetterTogether.UI
             ForceDeselectMethod?.Invoke(pmb, null);
             PlaySubmitSoundMethod?.Invoke(pmb, null);
 
-            OpenCoopLobby(fromPause: true);
+            PushCoopLobby(fromPause: true);
         }
 
         internal void OnBeforeMenuButtonListSetup(MenuButtonList list)
@@ -719,20 +982,18 @@ namespace BetterTogether.UI
 
         internal void OnAfterMenuButtonListSetup(MenuButtonList list)
         {
-            if (list == _mainMenuList)
-                RepairMainMenuNavigation();
-            else if (list == _pauseMenuList)
-                RepairPauseMenuNavigation();
-            else if (list == _coopList && _lobbyVisibleSelectables.Count > 1)
-                LinkVerticalNavigationLoop(_lobbyVisibleSelectables);
-            else if (list == _settingsList && _settingsVisibleSelectables.Count > 1)
-                LinkVerticalNavigationLoop(_settingsVisibleSelectables);
+            if (list == _mainMenuList) RepairMainMenuNavigation();
+            else if (list == _pauseMenuList) RepairPauseMenuNavigation();
         }
 
         internal void RepairMainMenuNavigation()
         {
-            if (_mainMenuEntry == null || _ui?.mainMenuButtons?.optionsButton == null) return;
-            Transform container = _ui.mainMenuButtons.optionsButton.transform.parent;
+            if (_ui?.mainMenuButtons?.optionsButton == null) return;
+            if (_mainMenuEntry == null)
+                TryInjectMainMenu(_ui);
+            if (_mainMenuEntry == null) return;
+
+            Transform? container = _ui.mainMenuButtons.optionsButton.transform.parent;
             if (container == null) return;
 
             var active = CollectActiveSiblingSelectables(container);
@@ -743,32 +1004,33 @@ namespace BetterTogether.UI
         private void RepairPauseMenuNavigation()
         {
             if (_pauseMenuEntry == null) return;
-            Transform? container = _pauseMenuList != null ? _pauseMenuEntry.transform.parent : _pauseMenuEntry.transform.parent;
+            Transform? container = _pauseMenuEntry.transform.parent;
             while (container != null && container.parent != null && CollectActiveSiblingSelectables(container).Count <= 1)
                 container = container.parent;
             if (container == null) return;
 
-            EnsurePauseContainerSpacing(container);
+            ApplyPauseContainerSpacing(container);
             var active = CollectActiveSiblingSelectables(container);
             if (active.Count > 1)
                 LinkVerticalNavigationLoop(active);
         }
 
         // =====================================================================
-        // 4. Per-Frame Focus Guardian (Guarantees Keyboard/Gamepad NEVER Dies)
+        // 6. Gentle Focus Recovery (Zero Cursor Jumping!)
         // =====================================================================
 
         private void MaintainActiveCoopFocus()
         {
             var es = EventSystem.current;
-            if (es == null) return;
+            if (es == null || _screenStack.Count == 0) return;
 
             if (!es.sendNavigationEvents)
                 es.sendNavigationEvents = true;
 
-            MenuScreen? activeScreen = _view == ActiveCoopView.Settings ? _settingsScreen : _coopScreen;
-            List<Selectable> validList = _view == ActiveCoopView.Settings ? _settingsVisibleSelectables : _lobbyVisibleSelectables;
-            if (activeScreen == null || validList.Count == 0) return;
+            CoopScreenId top = _screenStack.Peek();
+            MenuScreen? activeScreen = top == CoopScreenId.Settings ? _settingsScreen : _coopScreen;
+            List<Selectable> validList = top == CoopScreenId.Settings ? _settingsVisibleSelectables : _lobbyVisibleSelectables;
+            if (activeScreen == null || !activeScreen.gameObject.activeInHierarchy || validList.Count == 0) return;
 
             GameObject? curGo = es.currentSelectedGameObject;
             if (curGo != null && curGo.activeInHierarchy && curGo.transform.IsChildOf(activeScreen.transform))
@@ -776,67 +1038,113 @@ namespace BetterTogether.UI
                 var curSel = curGo.GetComponent<Selectable>();
                 if (curSel != null && curSel.interactable)
                 {
-                    if (_view == ActiveCoopView.Settings) _lastValidSettingsSelection = curSel;
+                    if (top == CoopScreenId.Settings) _lastValidSettingsSelection = curSel;
                     else _lastValidLobbySelection = curSel;
                     return;
                 }
             }
 
-            Selectable? fallback = _view == ActiveCoopView.Settings ? _lastValidSettingsSelection : _lastValidLobbySelection;
+            // Restore silently ONLY if focus fell completely outside activeScreen (e.g. clicking empty background)
+            Selectable? fallback = top == CoopScreenId.Settings ? _lastValidSettingsSelection : _lastValidLobbySelection;
             if (fallback == null || !fallback.gameObject.activeInHierarchy || !fallback.interactable)
                 fallback = validList[0];
 
-            SelectSelectableWithCursors(fallback);
-        }
-
-        private static void SelectSelectableWithCursors(Selectable target)
-        {
-            if (target == null || EventSystem.current == null) return;
-            EventSystem.current.firstSelectedGameObject = target.gameObject;
-            EventSystem.current.SetSelectedGameObject(null);
-            UIManager.HighlightSelectableNoSound(target);
-
-            var ms = target as MenuSelectable;
-            if (ms != null)
-            {
-                TriggerShowAnimator(ms.leftCursor);
-                TriggerShowAnimator(ms.rightCursor);
-                TriggerShowAnimator(ms.selectHighlight);
-            }
-        }
-
-        private static void TriggerShowAnimator(Animator? anim)
-        {
-            if (anim == null || !anim.gameObject.activeInHierarchy) return;
-            anim.ResetTrigger("hide");
-            anim.SetTrigger("show");
+            UIManager.HighlightSelectableNoSound(fallback);
         }
 
         // =====================================================================
-        // 5. Native Silksong Screen Transitions
+        // 7. Debounced Step-By-Step Screen Stack Transitions (Zero Cursor Jump!)
         // =====================================================================
 
-        public void OpenCoopLobby(bool fromPause)
+        public void PushCoopLobby(bool fromPause)
         {
-            if (_view != ActiveCoopView.None || _isTransitioning || _ui == null || _coopScreen == null) return;
+            if (_screenStack.Count > 0 || _isTransitioning) return;
+            EnsureLifecycleHealthy(UIManager.instance);
+            if (_ui == null || _coopScreen == null) return;
+
             _openedFromPause = fromPause;
+            _screenStack.Clear();
+            _screenStack.Push(CoopScreenId.Lobby);
             StartCoroutine(CoEnterLobby(fromPause));
         }
 
-        public void HandleBackNavigation()
+        public void PushCoopSettings()
         {
-            if (_isTransitioning || _view == ActiveCoopView.None) return;
-            if (_view == ActiveCoopView.Settings)
-                StartCoroutine(CoSettingsToLobby());
+            if (_isTransitioning || _screenStack.Count == 0 || _screenStack.Peek() != CoopScreenId.Lobby) return;
+            if (_ui == null || _settingsScreen == null) return;
+
+            _screenStack.Push(CoopScreenId.Settings);
+            StartCoroutine(CoTransitionScreens(_coopScreen!, _settingsScreen, CoopScreenId.Settings, preselect: null));
+        }
+
+        /// <summary>
+        /// Unified single-step Back / ESC / Gamepad-B handler.
+        /// Frame- and time-debounced so pressing ESC once ALWAYS pops exactly ONE screen level:
+        ///   Settings -> Lobby -> PauseMenu (or MainMenu).
+        /// </summary>
+        public void PopScreenStack(bool fromCancelKey, MenuSelectable? sourceSelectable)
+        {
+            // Debounce duplicate events fired on the same ESC keypress (e.g. OnCancel + PauseGameToggle)
+            if (Time.frameCount == _lastBackFrame || Time.unscaledTime - _lastBackTime < 0.16f)
+                return;
+
+            _lastBackFrame = Time.frameCount;
+            _lastBackTime = Time.unscaledTime;
+
+            if (_isTransitioning)
+            {
+                _pendingPopAfterTransition = true;
+                return;
+            }
+
+            if (_screenStack.Count == 0) return;
+
+            if (fromCancelKey)
+            {
+                PlayNativeCancelFeedback(sourceSelectable);
+            }
+
+            CoopScreenId popped = _screenStack.Pop();
+            if (popped == CoopScreenId.Settings && _screenStack.Count > 0 && _screenStack.Peek() == CoopScreenId.Lobby)
+            {
+                // Pop Level 2 -> Level 1: Return from "联机设置" to "联机", highlighting "联机设置" seamlessly!
+                Selectable? returnTarget = _rowOpenSettings != null ? (Selectable)_rowOpenSettings : null;
+                StartCoroutine(CoTransitionScreens(_settingsScreen!, _coopScreen!, CoopScreenId.Lobby, preselect: returnTarget));
+            }
             else
-                StartCoroutine(CoLeaveLobby());
+            {
+                // Pop Level 1 -> Level 0: Return from "联机" to Pause Menu or Main Menu!
+                _screenStack.Clear();
+                StartCoroutine(CoLeaveToHostMenu());
+            }
+        }
+
+        private void PlayNativeCancelFeedback(MenuSelectable? source)
+        {
+            if (source != null)
+            {
+                ForceDeselectMethod?.Invoke(source, null);
+                PlayCancelSoundMethod?.Invoke(source, null);
+                return;
+            }
+
+            var cur = EventSystem.current?.currentSelectedGameObject?.GetComponent<MenuSelectable>();
+            if (cur != null)
+            {
+                ForceDeselectMethod?.Invoke(cur, null);
+                PlayCancelSoundMethod?.Invoke(cur, null);
+            }
+            else if (_ui?.uiAudioPlayer != null)
+            {
+                _ui.uiAudioPlayer.PlayCancel();
+            }
         }
 
         private IEnumerator CoEnterLobby(bool fromPause)
         {
             var ui = _ui!;
             _isTransitioning = true;
-            _view = ActiveCoopView.Lobby;
+            _pendingPopAfterTransition = false;
 
             InputHandler.Instance?.StopUIInput();
 
@@ -861,123 +1169,150 @@ namespace BetterTogether.UI
                 yield return StartCoroutine(ui.HideMenu(ui.pauseMenuScreen));
             }
 
+            // Prepare _coopScreen BEFORE ShowMenu so ShowMenu highlights defaultHighlight ONCE with zero jump!
+            EventSystem.current?.SetSelectedGameObject(null);
             _coopScreen!.gameObject.SetActive(true);
-            Canvas.ForceUpdateCanvases();
-            RebuildLobbyRows();
-            AnchorBottomNoteAboveBack();
+            RebuildLobbyRows(reselectIfHidden: false);
+            CenterColumnBetweenFleurAndBack(_coopScreen, _coopContentColumn, _coopBackBtn);
+            CenterAllLobbyRowVisuals();
+
+            Selectable firstTarget = _lobbyVisibleSelectables.Count > 0 ? _lobbyVisibleSelectables[0] : _coopBackBtn!;
+            _coopScreen.defaultHighlight = firstTarget;
+            _lastValidLobbySelection = firstTarget;
 
             yield return StartCoroutine(ui.ShowMenu(_coopScreen));
             InputHandler.Instance?.StartUIInput();
 
-            LinkVerticalNavigationLoop(_lobbyVisibleSelectables);
-            if (_lobbyVisibleSelectables.Count > 0)
+            _isTransitioning = false;
+            ConsumePendingPopIfQueued();
+        }
+
+        private IEnumerator CoTransitionScreens(
+            MenuScreen fromScreen,
+            MenuScreen toScreen,
+            CoopScreenId targetId,
+            Selectable? preselect)
+        {
+            var ui = _ui!;
+            _isTransitioning = true;
+            _pendingPopAfterTransition = false;
+
+            InputHandler.Instance?.StopUIInput();
+            EventSystem.current?.SetSelectedGameObject(null);
+
+            if (fromScreen != null && fromScreen.gameObject.activeSelf)
             {
-                _lastValidLobbySelection = _lobbyVisibleSelectables[0];
-                SelectSelectableWithCursors(_lobbyVisibleSelectables[0]);
+                yield return StartCoroutine(ui.HideMenu(fromScreen));
+                fromScreen.gameObject.SetActive(false);
+                // HideMenu calls StartUIInput internally; stop it again until toScreen finishes fading in!
+                InputHandler.Instance?.StopUIInput();
             }
 
-            _isTransitioning = false;
-        }
+            EventSystem.current?.SetSelectedGameObject(null);
+            toScreen.gameObject.SetActive(true);
 
-        private IEnumerator CoLobbyToSettings()
-        {
-            var ui = _ui!;
-            _isTransitioning = true;
-            InputHandler.Instance?.StopUIInput();
-
-            if (_coopScreen != null)
-                yield return StartCoroutine(ui.HideMenu(_coopScreen));
-
-            _view = ActiveCoopView.Settings;
-            _settingsScreen!.gameObject.SetActive(true);
-            Canvas.ForceUpdateCanvases();
-            RefreshSettingsOptionValuesFromConfig();
-            LayoutRowsBetweenFleurAndBack(
-                _settingsScreen,
-                _settingsContentRoot,
-                _settingsVisibleSelectables,
-                _settingsBackBtn,
-                _settingsTemplateLocalX,
-                preferredStep: 54f);
-
-            yield return StartCoroutine(ui.ShowMenu(_settingsScreen));
-            InputHandler.Instance?.StartUIInput();
-
-            LinkVerticalNavigationLoop(_settingsVisibleSelectables);
-            if (_settingsVisibleSelectables.Count > 0)
+            if (targetId == CoopScreenId.Settings)
             {
-                _lastValidSettingsSelection = _settingsVisibleSelectables[0];
-                SelectSelectableWithCursors(_settingsVisibleSelectables[0]);
-            }
+                RefreshSettingsOptionValuesFromConfig();
+                CenterColumnBetweenFleurAndBack(_settingsScreen, _settingsContentColumn, _settingsBackBtn);
+                CenterAllSettingsRowVisuals();
+                LinkVerticalNavigationLoop(_settingsVisibleSelectables);
 
-            _isTransitioning = false;
-        }
-
-        private IEnumerator CoSettingsToLobby()
-        {
-            var ui = _ui!;
-            _isTransitioning = true;
-            InputHandler.Instance?.StopUIInput();
-
-            if (_settingsScreen != null)
-                yield return StartCoroutine(ui.HideMenu(_settingsScreen));
-
-            _view = ActiveCoopView.Lobby;
-            _coopScreen!.gameObject.SetActive(true);
-            Canvas.ForceUpdateCanvases();
-            RebuildLobbyRows();
-            AnchorBottomNoteAboveBack();
-
-            yield return StartCoroutine(ui.ShowMenu(_coopScreen));
-            InputHandler.Instance?.StartUIInput();
-
-            LinkVerticalNavigationLoop(_lobbyVisibleSelectables);
-            Selectable target = _rowOpenSettings != null && _rowOpenSettings.gameObject.activeInHierarchy
-                ? (Selectable)_rowOpenSettings
-                : _lobbyVisibleSelectables[0];
-            _lastValidLobbySelection = target;
-            SelectSelectableWithCursors(target);
-
-            _isTransitioning = false;
-        }
-
-        private IEnumerator CoLeaveLobby()
-        {
-            var ui = _ui!;
-            _isTransitioning = true;
-            InputHandler.Instance?.StopUIInput();
-
-            if (_coopScreen != null)
-                yield return StartCoroutine(ui.HideMenu(_coopScreen));
-
-            _view = ActiveCoopView.None;
-
-            if (_openedFromPause)
-            {
-                yield return StartCoroutine(ui.GoToPauseMenu());
-                RepairPauseMenuNavigation();
-                if (_pauseMenuEntry != null)
-                    SelectSelectableWithCursors(_pauseMenuEntry);
+                Selectable target = preselect != null && preselect.gameObject.activeInHierarchy
+                    ? preselect
+                    : _settingsVisibleSelectables[0];
+                toScreen.defaultHighlight = target;
+                _lastValidSettingsSelection = target;
             }
             else
             {
+                RebuildLobbyRows(reselectIfHidden: false);
+                CenterColumnBetweenFleurAndBack(_coopScreen, _coopContentColumn, _coopBackBtn);
+                CenterAllLobbyRowVisuals();
+
+                Selectable target = preselect != null && preselect.gameObject.activeInHierarchy
+                    ? preselect
+                    : _lobbyVisibleSelectables[0];
+                toScreen.defaultHighlight = target;
+                _lastValidLobbySelection = target;
+            }
+
+            // UIManager.ShowMenu calls toScreen.HighlightDefault() ONCE at the exact native fade frame!
+            yield return StartCoroutine(ui.ShowMenu(toScreen));
+            InputHandler.Instance?.StartUIInput();
+
+            _isTransitioning = false;
+            ConsumePendingPopIfQueued();
+        }
+
+        private IEnumerator CoLeaveToHostMenu()
+        {
+            var ui = _ui!;
+            _isTransitioning = true;
+            _pendingPopAfterTransition = false;
+
+            InputHandler.Instance?.StopUIInput();
+            EventSystem.current?.SetSelectedGameObject(null);
+
+            if (_settingsScreen != null && _settingsScreen.gameObject.activeSelf)
+            {
+                yield return StartCoroutine(ui.HideMenu(_settingsScreen));
+                _settingsScreen.gameObject.SetActive(false);
+                InputHandler.Instance?.StopUIInput();
+            }
+
+            if (_coopScreen != null && _coopScreen.gameObject.activeSelf)
+            {
+                yield return StartCoroutine(ui.HideMenu(_coopScreen));
+                _coopScreen.gameObject.SetActive(false);
+                InputHandler.Instance?.StopUIInput();
+            }
+
+            EventSystem.current?.SetSelectedGameObject(null);
+
+            if (_openedFromPause)
+            {
+                // Set PauseMenu's lastSelected to _pauseMenuEntry BEFORE GoToPauseMenu so DoSelect highlights "联机" directly!
+                if (_pauseMenuList != null && _pauseMenuEntry != null)
+                    LastSelectedField?.SetValue(_pauseMenuList, _pauseMenuEntry);
+
+                yield return StartCoroutine(ui.GoToPauseMenu());
+                RepairPauseMenuNavigation();
+            }
+            else
+            {
+                // Set MainMenuList's lastSelected to _mainMenuEntry BEFORE GoToMainMenu so MenuButtonList.DoSelect
+                // highlights "联机" immediately on frame 0 (zero jump from "开始游戏" to "联机"!)
+                if (_mainMenuList != null && _mainMenuEntry != null)
+                    LastSelectedField?.SetValue(_mainMenuList, _mainMenuEntry);
+
                 yield return StartCoroutine(ui.GoToMainMenu());
                 RepairMainMenuNavigation();
-                if (_mainMenuEntry != null)
-                    SelectSelectableWithCursors(_mainMenuEntry);
             }
 
             _isTransitioning = false;
         }
 
+        private void ConsumePendingPopIfQueued()
+        {
+            if (!_pendingPopAfterTransition) return;
+            _pendingPopAfterTransition = false;
+            if (_screenStack.Count > 0)
+            {
+                _lastBackFrame = -100;
+                _lastBackTime = -10f;
+                PopScreenStack(fromCancelKey: true, sourceSelectable: null);
+            }
+        }
+
         // =====================================================================
-        // 6. Event-Driven Lobby Row Updates & Deterministic Vertical Layout
+        // 8. Event-Driven Lobby Row Updates
         // =====================================================================
 
-        private void RebuildLobbyRows()
+        private void RebuildLobbyRows(bool reselectIfHidden)
         {
             var rt = BridgeRuntime.Instance;
-            if (rt == null) return;
+            if (rt == null || _coopContentColumn == null) return;
             var s = rt.Session;
             var cfg = rt.Config;
 
@@ -1071,13 +1406,13 @@ namespace BetterTogether.UI
                     NativeTextHelper.T("断开联机", "DISCONNECT"));
             }
 
-            SetActiveRowWrapper(_rowMode, _coopContentRoot, showMode);
-            SetActiveRowWrapper(_rowPrimary, _coopContentRoot, showPrimary);
-            SetActiveRowWrapper(_rowSecondary, _coopContentRoot, showSecondary);
-            SetActiveRowWrapper(_rowLanJoin, _coopContentRoot, showLan);
-            SetActiveRowWrapper(_rowWarpPeer, _coopContentRoot, showWarp);
-            SetActiveRowWrapper(_rowOpenSettings, _coopContentRoot, showSettings);
-            SetActiveRowWrapper(_rowDisconnect, _coopContentRoot, showDisconnect);
+            SetSlotActive(_slotMode, showMode);
+            SetSlotActive(_slotPrimary, showPrimary);
+            SetSlotActive(_slotSecondary, showSecondary);
+            SetSlotActive(_slotLanJoin, showLan);
+            SetSlotActive(_slotWarpPeer, showWarp);
+            SetSlotActive(_slotOpenSettings, showSettings);
+            SetSlotActive(_slotDisconnect, showDisconnect);
 
             _lobbyVisibleSelectables.Clear();
             if (showMode && _rowMode != null) _lobbyVisibleSelectables.Add(_rowMode);
@@ -1089,44 +1424,24 @@ namespace BetterTogether.UI
             if (showDisconnect && _rowDisconnect != null) _lobbyVisibleSelectables.Add(_rowDisconnect);
             if (_coopBackBtn != null) _lobbyVisibleSelectables.Add(_coopBackBtn);
 
-            LayoutRowsBetweenFleurAndBack(
-                _coopScreen,
-                _coopContentRoot,
-                _lobbyVisibleSelectables,
-                _coopBackBtn,
-                _lobbyTemplateLocalX,
-                preferredStep: 66f);
-
             LinkVerticalNavigationLoop(_lobbyVisibleSelectables);
-            SyncMenuButtonListEntries(_coopList, _lobbyVisibleSelectables);
-            if (_coopScreen != null && _lobbyVisibleSelectables.Count > 0)
-                _coopScreen.defaultHighlight = _lobbyVisibleSelectables[0];
+
+            if (_coopScreen != null && _coopScreen.gameObject.activeInHierarchy)
+                LayoutRebuilder.ForceRebuildLayoutImmediate(_coopContentColumn);
 
             RefreshBottomNoteTextOnly();
 
-            if (_view == ActiveCoopView.Lobby && !_isTransitioning)
+            if (reselectIfHidden && !_isTransitioning && _screenStack.Count > 0 && _screenStack.Peek() == CoopScreenId.Lobby)
             {
-                if (prevSelected != null && prevSelected.gameObject.activeInHierarchy && _lobbyVisibleSelectables.Contains(prevSelected))
+                if (prevSelected == null || !prevSelected.gameObject.activeInHierarchy || !_lobbyVisibleSelectables.Contains(prevSelected))
                 {
-                    _lastValidLobbySelection = prevSelected;
-                }
-                else if (_lobbyVisibleSelectables.Count > 0)
-                {
-                    _lastValidLobbySelection = _lobbyVisibleSelectables[0];
-                    SelectSelectableWithCursors(_lobbyVisibleSelectables[0]);
+                    if (_lobbyVisibleSelectables.Count > 0)
+                    {
+                        _lastValidLobbySelection = _lobbyVisibleSelectables[0];
+                        UIManager.HighlightSelectableNoSound(_lobbyVisibleSelectables[0]);
+                    }
                 }
             }
-        }
-
-        private void AnchorBottomNoteAboveBack()
-        {
-            if (_bottomNoteText == null || _coopScreen == null || _coopBackBtn == null) return;
-            Vector3 backInScreen = _coopScreen.transform.InverseTransformPoint(_coopBackBtn.transform.position);
-            var rt = _bottomNoteText.rectTransform;
-            rt.anchorMin = new Vector2(0.5f, 0.5f);
-            rt.anchorMax = new Vector2(0.5f, 0.5f);
-            rt.pivot = new Vector2(0.5f, 0.5f);
-            rt.localPosition = new Vector3(backInScreen.x, backInScreen.y + 58f, 0f);
         }
 
         private void RefreshBottomNoteTextOnly()
@@ -1165,7 +1480,7 @@ namespace BetterTogether.UI
         }
 
         // =====================================================================
-        // 7. Lobby Button Handlers
+        // 9. Lobby Button Actions
         // =====================================================================
 
         private void OnToggleModeClicked()
@@ -1177,7 +1492,7 @@ namespace BetterTogether.UI
                     ? TransportBackend.SteamSockets
                     : TransportBackend.IrohP2p;
             rt.SetNotice(string.Empty);
-            RebuildLobbyRows();
+            RebuildLobbyRows(reselectIfHidden: true);
         }
 
         private void OnPrimaryClicked()
@@ -1219,7 +1534,7 @@ namespace BetterTogether.UI
                 rt.WorldSaveSync.RequestHostSave(HostSaveSyncMode.FullHostSave);
             }
 
-            RebuildLobbyRows();
+            RebuildLobbyRows(reselectIfHidden: true);
         }
 
         private void OnSecondaryClicked()
@@ -1240,7 +1555,7 @@ namespace BetterTogether.UI
                 rt.WorldSaveSync.RequestHostSave(HostSaveSyncMode.HostWorldOnly);
             }
 
-            RebuildLobbyRows();
+            RebuildLobbyRows(reselectIfHidden: true);
         }
 
         private void OnLanJoinClicked()
@@ -1249,7 +1564,7 @@ namespace BetterTogether.UI
             if (rt == null || rt.Session.DiscoveredLanRooms.Count == 0) return;
             var lan = rt.Session.DiscoveredLanRooms[_selectedLanIdx % rt.Session.DiscoveredLanRooms.Count];
             rt.JoinIrohRoom(lan.Ticket, rt.Config.DefaultRoomPin.Value, rt.Config.PlayerName.Value);
-            RebuildLobbyRows();
+            RebuildLobbyRows(reselectIfHidden: true);
         }
 
         private void OnWarpPeerClicked()
@@ -1260,13 +1575,12 @@ namespace BetterTogether.UI
             if (peer == null) return;
             rt.WorldSaveSync.RequestTeleportTo(peer.PlayerId);
             _selectedPeerIdx++;
-            RebuildLobbyRows();
+            RebuildLobbyRows(reselectIfHidden: true);
         }
 
         private void OnOpenSettingsClicked()
         {
-            if (_isTransitioning || _view != ActiveCoopView.Lobby) return;
-            StartCoroutine(CoLobbyToSettings());
+            PushCoopSettings();
         }
 
         private void OnDisconnectClicked()
@@ -1275,17 +1589,21 @@ namespace BetterTogether.UI
             if (rt == null) return;
             rt.Disconnect("user disconnect");
             rt.SetNotice(string.Empty);
-            RebuildLobbyRows();
+            RebuildLobbyRows(reselectIfHidden: true);
         }
 
         // =====================================================================
-        // 8. Minimal Borderless In-Game HUD
+        // 10. Minimal Borderless In-Game HUD
         // =====================================================================
 
         private void BuildInGameHud(UIManager ui)
         {
             if (ui.UICanvas == null) return;
-            var go = new GameObject("BT_InGameHud", typeof(RectTransform));
+            Transform? existing = ui.UICanvas.transform.Find("BT_InGameHud");
+            GameObject go = existing != null
+                ? existing.gameObject
+                : new GameObject("BT_InGameHud", typeof(RectTransform));
+
             go.transform.SetParent(ui.UICanvas.transform, false);
 
             var rt = go.GetComponent<RectTransform>();
@@ -1295,7 +1613,7 @@ namespace BetterTogether.UI
             rt.anchoredPosition = new Vector2(28f, -20f);
             rt.sizeDelta = new Vector2(520f, 40f);
 
-            var txt = go.AddComponent<Text>();
+            var txt = go.GetComponent<Text>() ?? go.AddComponent<Text>();
             txt.font = _nativeFont;
             txt.fontSize = 22;
             txt.alignment = TextAnchor.UpperLeft;
@@ -1304,7 +1622,7 @@ namespace BetterTogether.UI
             txt.verticalOverflow = VerticalWrapMode.Overflow;
             txt.raycastTarget = false;
 
-            var outline = go.AddComponent<Outline>();
+            var outline = go.GetComponent<Outline>() ?? go.AddComponent<Outline>();
             outline.effectColor = new Color(0f, 0f, 0f, 0.85f);
             outline.effectDistance = new Vector2(1.5f, -1.5f);
 
@@ -1317,7 +1635,7 @@ namespace BetterTogether.UI
             if (_inGameHudText == null) return;
             var rt = BridgeRuntime.Instance;
             bool inMenu = GameManager.instance != null && GameManager.instance.IsMenuScene();
-            bool show = rt != null && rt.Session.IsActive && !inMenu && _view == ActiveCoopView.None;
+            bool show = rt != null && rt.Session.IsActive && !inMenu && _screenStack.Count == 0 && !_isTransitioning;
             if (_inGameHudText.gameObject.activeSelf != show)
                 _inGameHudText.gameObject.SetActive(show);
 
@@ -1329,58 +1647,18 @@ namespace BetterTogether.UI
         }
 
         // =====================================================================
-        // Shared Native UI & Deterministic Layout Utilities
+        // Shared Utilities
         // =====================================================================
 
-        /// <summary>
-        /// Computes the Lowest Common Ancestor container of a set of menu items so per-row wrapper
-        /// GameObjects (such as LanguageOptionWrapper -> MenuOptionHorizontal) are preserved intact.
-        /// </summary>
-        private static RectTransform FindLowestCommonContainer(List<Transform> items, Transform fallbackScreenRoot)
+        private static Transform GetDirectChildUnder(Transform leaf, Transform container)
         {
-            if (items.Count == 0)
-                return (RectTransform)fallbackScreenRoot;
-            if (items.Count == 1)
-                return (items[0].parent as RectTransform) ?? (RectTransform)fallbackScreenRoot;
-
-            var chain = new List<Transform>(16);
-            Transform? cur = items[0].parent;
-            while (cur != null)
-            {
-                chain.Add(cur);
-                if (cur == fallbackScreenRoot) break;
-                cur = cur.parent;
-            }
-
-            for (int c = 0; c < chain.Count; c++)
-            {
-                Transform candidate = chain[c];
-                bool allUnder = true;
-                for (int i = 1; i < items.Count; i++)
-                {
-                    if (!items[i].IsChildOf(candidate))
-                    {
-                        allUnder = false;
-                        break;
-                    }
-                }
-                if (allUnder && candidate is RectTransform rt)
-                    return rt;
-            }
-
-            return (items[0].parent as RectTransform) ?? (RectTransform)fallbackScreenRoot;
-        }
-
-        private static Transform GetDirectChildUnderContainer(Transform leaf, RectTransform? container)
-        {
-            if (container == null) return leaf;
             Transform t = leaf;
             while (t.parent != null && t.parent != container)
                 t = t.parent;
             return t;
         }
 
-        private static void DisableConflictingAutoLayouts(RectTransform? container)
+        private static void DisableAutoLayoutsOnTransform(Transform? container)
         {
             if (container == null) return;
             foreach (var lg in container.GetComponents<LayoutGroup>())
@@ -1398,119 +1676,10 @@ namespace BetterTogether.UI
             }
         }
 
-        private static void NormalizeRowVerticalAnchor(RectTransform? rt, float fallbackHeight)
+        private static void SetSlotActive(RectTransform? slot, bool active)
         {
-            if (rt == null) return;
-            rt.localScale = Vector3.one;
-            if (Mathf.Abs(rt.anchorMin.y - rt.anchorMax.y) > 0.01f)
-            {
-                float h = rt.rect.height > 10f ? rt.rect.height : fallbackHeight;
-                rt.anchorMin = new Vector2(rt.anchorMin.x, 0.5f);
-                rt.anchorMax = new Vector2(rt.anchorMax.x, 0.5f);
-                rt.pivot = new Vector2(rt.pivot.x, 0.5f);
-                rt.sizeDelta = new Vector2(rt.sizeDelta.x, h);
-            }
-        }
-
-        private static void CleanContainerRows(RectTransform? container, MenuScreen screen, MenuButton? backBtn)
-        {
-            if (container == null) return;
-            Transform? title = FindChildContains(screen.transform, "Title");
-            for (int i = container.childCount - 1; i >= 0; i--)
-            {
-                Transform child = container.GetChild(i);
-                if (backBtn != null && (child == backBtn.transform || backBtn.transform.IsChildOf(child))) continue;
-                if (screen.topFleur != null && (child == screen.topFleur.transform || screen.topFleur.transform.IsChildOf(child))) continue;
-                if (screen.bottomFleur != null && (child == screen.bottomFleur.transform || screen.bottomFleur.transform.IsChildOf(child))) continue;
-                if (title != null && (child == title || title.IsChildOf(child))) continue;
-                DestroyImmediate(child.gameObject);
-            }
-        }
-
-        /// <summary>
-        /// Deterministically spaces all visible content rows inside `container` between `screen.topFleur`
-        /// and `backBtn` using `InverseTransformPoint`, guaranteeing zero overlap regardless of container
-        /// pivot/anchors or resolution scaling while preserving each row's horizontal layout.
-        /// </summary>
-        private static void LayoutRowsBetweenFleurAndBack(
-            MenuScreen? screen,
-            RectTransform? container,
-            List<Selectable> visibleSelectables,
-            MenuButton? backBtn,
-            float rowLocalX,
-            float preferredStep)
-        {
-            if (screen == null || container == null) return;
-
-            var rows = new List<Transform>(visibleSelectables.Count);
-            for (int i = 0; i < visibleSelectables.Count; i++)
-            {
-                Selectable sel = visibleSelectables[i];
-                if (sel == null || sel == backBtn) continue;
-                Transform rowRoot = GetDirectChildUnderContainer(sel.transform, container);
-                if (rowRoot.parent == container && !rows.Contains(rowRoot))
-                    rows.Add(rowRoot);
-            }
-
-            int count = rows.Count;
-            if (count == 0) return;
-
-            float fleurY = 135f;
-            if (screen.topFleur != null)
-            {
-                fleurY = container.InverseTransformPoint(screen.topFleur.transform.position).y;
-            }
-            else
-            {
-                Transform? title = FindChildContains(screen.transform, "Title");
-                if (title != null)
-                    fleurY = container.InverseTransformPoint(title.position).y - 80f;
-            }
-
-            float backY = -350f;
-            if (backBtn != null)
-            {
-                backY = container.InverseTransformPoint(backBtn.transform.position).y;
-            }
-
-            // Fallback if RectTransforms have not been laid out yet prior to first activation
-            if (fleurY - backY < 180f)
-            {
-                fleurY = 135f;
-                backY = -350f;
-            }
-
-            float span = fleurY - backY;
-            float topClearance = Mathf.Max(68f, span * 0.14f);
-            float bottomClearance = Mathf.Max(96f, span * 0.20f);
-
-            float maxTopY = fleurY - topClearance;
-            float minBotY = backY + bottomClearance;
-            float usableHeight = Mathf.Max(160f, maxTopY - minBotY);
-
-            float step = count > 1
-                ? Mathf.Min(preferredStep, usableHeight / (count - 1))
-                : preferredStep;
-
-            // Start right in Silksong's native top-row band below topFleur (nudged slightly down when <= 3 rows)
-            float startY = count <= 3 ? maxTopY - 12f : maxTopY;
-
-            for (int i = 0; i < count; i++)
-            {
-                Transform row = rows[i];
-                row.localScale = Vector3.one;
-                row.localPosition = new Vector3(rowLocalX, startY - i * step, 0f);
-            }
-        }
-
-        private static void SetActiveRowWrapper(Component? comp, RectTransform? container, bool active)
-        {
-            if (comp == null) return;
-            Transform wrapper = GetDirectChildUnderContainer(comp.transform, container);
-            if (wrapper.gameObject.activeSelf != active)
-                wrapper.gameObject.SetActive(active);
-            if (comp.gameObject.activeSelf != active)
-                comp.gameObject.SetActive(active);
+            if (slot != null && slot.gameObject.activeSelf != active)
+                slot.gameObject.SetActive(active);
         }
 
         private static void BindMenuButton(MenuButton btn, string label, Action onClick, bool isProceed)
@@ -1612,20 +1781,6 @@ namespace BetterTogether.UI
                 updated.SetValue(newEntry, dst);
 
             EntriesField.SetValue(list, updated);
-        }
-
-        private static void SyncMenuButtonListEntries(MenuButtonList? list, List<Selectable> items)
-        {
-            if (list == null || EntriesField == null || EntryType == null || EntrySelectableField == null) return;
-            Array arr = Array.CreateInstance(EntryType, items.Count);
-            for (int i = 0; i < items.Count; i++)
-            {
-                object entry = Activator.CreateInstance(EntryType)!;
-                EntrySelectableField.SetValue(entry, items[i]);
-                arr.SetValue(entry, i);
-            }
-            EntriesField.SetValue(list, arr);
-            list.ClearLastSelected();
         }
 
         private static PauseMenuButton? FindPauseOptionsButton(Transform pauseRoot)

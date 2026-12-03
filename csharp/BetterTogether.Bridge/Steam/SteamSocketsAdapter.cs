@@ -88,7 +88,7 @@ namespace BetterTogether.Bridge.Steam
             ProbeSteamAvailability();
             if (!IsSteamAvailable)
             {
-                _runtime.SetNotice("Steam is not active in this process.");
+                _runtime.SetNotice("当前未检测到运行中的 Steam 客户端");
                 return false;
             }
 
@@ -98,7 +98,7 @@ namespace BetterTogether.Bridge.Steam
             _isHostLobby = true;
 
             SteamMatchmaking.CreateLobby(ELobbyType.k_ELobbyTypeFriendsOnly, 4);
-            _runtime.SetNotice("Creating Steam Friends lobby...");
+            _runtime.SetNotice("正在创建 Steam 好友房间...");
             return true;
         }
 
@@ -243,7 +243,8 @@ namespace BetterTogether.Bridge.Steam
             {
                 if (res.m_eResult != EResult.k_EResultOK)
                 {
-                    _runtime.SetNotice($"Steam lobby creation failed: {res.m_eResult}");
+                    _runtime.Session.ConnectionState = ConnectionState.Idle;
+                    _runtime.SetNotice($"Steam 房间创建失败: {res.m_eResult}");
                     return;
                 }
 
@@ -260,7 +261,7 @@ namespace BetterTogether.Bridge.Steam
             _cbJoinRequested = Callback<GameLobbyJoinRequested_t>.Create(req =>
             {
                 _isHostLobby = false;
-                _runtime.SetNotice("Joining Steam friend's lobby...");
+                _runtime.SetNotice("正在加入 Steam 好友房间...");
                 SteamMatchmaking.JoinLobby(req.m_steamIDLobby);
             });
 

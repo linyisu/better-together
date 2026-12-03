@@ -116,7 +116,13 @@ namespace BetterTogether.Bridge
         public bool HostSteamRoom(string roomName, string roomPin)
         {
             Disconnect("starting steam host");
-            return SteamAdapter.HostSteamLobby(roomName, roomPin);
+            Session.ActiveBackend = TransportBackend.SteamSockets;
+            Session.ConnectionState = ConnectionState.Connecting;
+            bool ok = SteamAdapter.HostSteamLobby(roomName, roomPin);
+            if (!ok)
+                Session.ConnectionState = ConnectionState.Idle;
+            OnSessionChanged?.Invoke();
+            return ok;
         }
 
         internal void CompleteSteamHostStart(string roomName, string roomPin, string hostName)
@@ -249,9 +255,14 @@ namespace BetterTogether.Bridge
                 _inboundCommands.Clear();
             }
 
-            // 5. Update cached lightweight status snapshot
+            // 5. Update cached lightweight status snapshot (preserve pending Steam lobby creation state)
             EngineStatus st = Engine.GetStatus();
-            Session.ConnectionState = st.State;
+            if (!(Session.ActiveBackend == TransportBackend.SteamSockets
+                  && Session.ConnectionState == ConnectionState.Connecting
+                  && st.State == ConnectionState.Idle))
+            {
+                Session.ConnectionState = st.State;
+            }
             Session.PathKind = st.PathKind;
             if (st.LocalPlayerId != 0) Session.LocalPlayerId = st.LocalPlayerId;
             if (st.HostPlayerId != 0) Session.HostPlayerId = st.HostPlayerId;
