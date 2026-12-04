@@ -1,34 +1,45 @@
 using System;
 using System.Collections.Generic;
-using System.Runtime.InteropServices;
 using BetterTogether.Native;
 using Steamworks;
+using UnityEngine;
 
 namespace BetterTogether.Bridge.Steam
 {
     /// <summary>
     /// Bridges Silksong's process-owned Steamworks.NET (`SteamNetworkingMessages` / Valve SDR +
-    /// `SteamMatchmaking` Lobbies + `SteamFriends` invite overlay) directly into Rust's
+    /// `SteamMatchmaking` Lobbies + `SteamFriends` invite overlay & Rich Presence) directly into Rust's
     /// `SteamBridgeTransport`, avoiding duplicate `SteamAPI_Init` calls.
     /// </summary>
     public sealed class SteamSocketsAdapter : IDisposable
     {
         private const int SteamChannelReliable = 0;
         private const int SteamChannelUnreliable = 1;
-        // Valve steamnetworkingtypes.h send flags (k_nSteamNetworkingSend_Reliable = 8, UnreliableNoDelay = 4)
-        private const int SendFlagReliable = 8;
-        private const int SendFlagUnreliableNoDelay = 4;
+
+        // Valve steamnetworkingtypes.h send flags:
+        // k_nSteamNetworkingSend_Unreliable = 0, NoNagle = 1, NoDelay = 4, Reliable = 8, AutoRestartBrokenSession = 32
+        private const int SendFlagReliable = 8 | 32;
+        private const int SendFlagUnreliableNoDelay = 4 | 1 | 32;
+
         private const string MetaPinKey = "bt_pin";
         private const string MetaRoomKey = "bt_room";
+        private const string MetaHostIdKey = "bt_host";
 
         private readonly BridgeRuntime _runtime;
         private readonly List<SteamOutboundFrame> _outboundScratch = new List<SteamOutboundFrame>(32);
         private readonly IntPtr[] _recvPtrs = new IntPtr[32];
         private readonly HashSet<ulong> _connectedSteamPeers = new HashSet<ulong>();
+        private readonly List<SteamFriendLobbyInfo> _friendLobbyScratch = new List<SteamFriendLobbyInfo>(8);
 
         private bool _callbacksRegistered;
+        private bool _checkedCommandLine;
+        private float _nextProbeTime;
+        private float _nextFriendScanTime;
+        private float _lastSendWarnTime = -10f;
+
         private CSteamID _currentLobby = CSteamID.Nil;
         private bool _isHostLobby;
+        private ulong _activeHostSteamId;
         private string _pendingHostRoomName = "Pharloom";
         private string _pendingHostPin = string.Empty;
 
@@ -67,6 +78,7 @@ namespace BetterTogether.Bridge.Steam
                     return;
                 }
 
+                bool wasAvailable = IsSteamAvailable;
                 LocalSteamId = self.m_SteamID;
                 LocalPersonaName = SteamFriends.GetPersonaName() ?? string.Empty;
                 IsSteamAvailable = true;
@@ -75,6 +87,19 @@ namespace BetterTogether.Bridge.Steam
                 {
                     RegisterCallbacks();
                     SteamNetworkingUtils.InitRelayNetworkAccess();
+                }
+
+                if (!wasAvailable)
+                {
+                    uint appId = SteamUtils.GetAppID().m_AppId;
+                    _runtime.Log.LogInfo(
+                        $"Steamworks.NET ready as '{LocalPersonaName}' ({LocalSteamId}), AppID={appId}");
+                }
+
+                if (!_checkedCommandLine)
+                {
+                    _checkedCommandLine = true;
+                    CheckCommandLineLobbyJoin();
                 }
             }
             catch
@@ -88,7 +113,7 @@ namespace BetterTogether.Bridge.Steam
             ProbeSteamAvailability();
             if (!IsSteamAvailable)
             {
-                _runtime.SetNotice("当前未检测到运行中的 Steam 客户端");
+                _runtime.SetNotice("当前未检测到已初始化的 Steam 客户端");
                 return false;
             }
 
@@ -96,9 +121,41 @@ namespace BetterTogether.Bridge.Steam
             _pendingHostRoomName = roomName;
             _pendingHostPin = roomPin;
             _isHostLobby = true;
+            _activeHostSteamId = LocalSteamId;
 
             SteamMatchmaking.CreateLobby(ELobbyType.k_ELobbyTypeFriendsOnly, 4);
             _runtime.SetNotice("正在创建 Steam 好友房间...");
+            return true;
+        }
+
+        public bool JoinSteamLobby(CSteamID lobbyId)
+        {
+            ProbeSteamAvailability();
+            if (!IsSteamAvailable)
+            {
+                _runtime.SetNotice("当前未检测到已初始化的 Steam 客户端");
+                return false;
+            }
+
+            if (!lobbyId.IsValid() || lobbyId == CSteamID.Nil || lobbyId.m_SteamID == 0)
+            {
+                _runtime.SetNotice("无效的 Steam 房间 ID");
+                return false;
+            }
+
+            if (HasActiveLobby
+                && _currentLobby == lobbyId
+                && (_runtime.Session.IsActive || _runtime.Session.ConnectionState == ConnectionState.Connecting))
+            {
+                return true;
+            }
+
+            _runtime.Log.LogInfo($"Joining Steam lobby {lobbyId.m_SteamID}...");
+            _runtime.PrepareForSteamLobbyJoin();
+            _isHostLobby = false;
+            _activeHostSteamId = 0;
+
+            SteamMatchmaking.JoinLobby(lobbyId);
             return true;
         }
 
@@ -123,11 +180,18 @@ namespace BetterTogether.Bridge.Steam
             if (!IsSteamAvailable) return;
             try
             {
+                try
+                {
+                    SteamFriends.SetRichPresence("connect", string.Empty);
+                }
+                catch { }
+
                 if (HasActiveLobby)
                 {
                     SteamMatchmaking.LeaveLobby(_currentLobby);
                     _currentLobby = CSteamID.Nil;
                 }
+
                 foreach (ulong peer in _connectedSteamPeers)
                 {
                     var id = new SteamNetworkingIdentity();
@@ -135,27 +199,51 @@ namespace BetterTogether.Bridge.Steam
                     SteamNetworkingMessages.CloseSessionWithUser(ref id);
                 }
                 _connectedSteamPeers.Clear();
+                _activeHostSteamId = 0;
+                _isHostLobby = false;
             }
             catch { }
         }
 
         public void Tick(NativeEngine? engine)
         {
-            if (!IsSteamAvailable || engine == null) return;
+            // 1. Deferred Steam initialization check (Silksong calls SteamAPI.Init after BepInEx Awake!)
+            if (!IsSteamAvailable)
+            {
+                if (Time.unscaledTime >= _nextProbeTime)
+                {
+                    _nextProbeTime = Time.unscaledTime + 1.0f;
+                    ProbeSteamAvailability();
+                }
+                if (!IsSteamAvailable)
+                    return;
+            }
+
+            // 2. Discover active Silksong Steam lobbies hosted by Steam friends when idle
+            if (!_runtime.Session.IsActive
+                && _runtime.Session.ConnectionState != ConnectionState.Connecting
+                && Time.unscaledTime >= _nextFriendScanTime)
+            {
+                _nextFriendScanTime = Time.unscaledTime + 2.0f;
+                RefreshFriendLobbies();
+            }
+
+            if (engine == null || engine.IsDisposed) return;
             if (_runtime.Session.ActiveBackend != TransportBackend.SteamSockets) return;
 
             try
             {
-                // 1. Drain inbound SteamNetworkingMessages -> Rust SteamBridgeTransport
+                // 3. Drain inbound SteamNetworkingMessages -> Rust SteamBridgeTransport
                 DrainChannel(engine, SteamChannelReliable, reliable: true);
                 DrainChannel(engine, SteamChannelUnreliable, reliable: false);
 
-                // 2. Drain outbound Rust frames -> SteamNetworkingMessages.SendMessageToUser
+                // 4. Drain outbound Rust frames -> SteamNetworkingMessages.SendMessageToUser
                 engine.SteamPollOutbound(_outboundScratch);
                 for (int i = 0; i < _outboundScratch.Count; i++)
                 {
                     SteamOutboundFrame frame = _outboundScratch[i];
-                    if (frame.Payload == null || frame.Payload.Length == 0) continue;
+                    if (frame.Payload == null || frame.Payload.Length == 0 || frame.PeerSteamId == 0)
+                        continue;
 
                     var identity = new SteamNetworkingIdentity();
                     identity.SetSteamID64(frame.PeerSteamId);
@@ -164,17 +252,27 @@ namespace BetterTogether.Bridge.Steam
                         : SendFlagUnreliableNoDelay;
                     int channel = frame.Reliable ? SteamChannelReliable : SteamChannelUnreliable;
 
+                    EResult sendRes;
                     unsafe
                     {
                         fixed (byte* ptr = frame.Payload)
                         {
-                            SteamNetworkingMessages.SendMessageToUser(
+                            sendRes = SteamNetworkingMessages.SendMessageToUser(
                                 ref identity,
                                 (IntPtr)ptr,
                                 (uint)frame.Payload.Length,
                                 sendFlags,
                                 channel);
                         }
+                    }
+
+                    if (sendRes != EResult.k_EResultOK
+                        && frame.Reliable
+                        && Time.unscaledTime - _lastSendWarnTime >= 2.0f)
+                    {
+                        _lastSendWarnTime = Time.unscaledTime;
+                        _runtime.Log.LogWarning(
+                            $"SendMessageToUser({frame.PeerSteamId}, len={frame.Payload.Length}) returned {sendRes}");
                     }
                 }
             }
@@ -194,7 +292,7 @@ namespace BetterTogether.Bridge.Steam
 
                 try
                 {
-                    SteamNetworkingMessage_t msg = Marshal.PtrToStructure<SteamNetworkingMessage_t>(msgPtr);
+                    SteamNetworkingMessage_t msg = SteamNetworkingMessage_t.FromIntPtr(msgPtr);
                     ulong senderSteamId = msg.m_identityPeer.GetSteamID64();
                     if (senderSteamId != 0 && msg.m_cbSize > 0 && msg.m_pData != IntPtr.Zero)
                     {
@@ -215,6 +313,87 @@ namespace BetterTogether.Bridge.Steam
             }
         }
 
+        private void CheckCommandLineLobbyJoin()
+        {
+            try
+            {
+                string[] args = Environment.GetCommandLineArgs();
+                for (int i = 0; i < args.Length - 1; i++)
+                {
+                    if (string.Equals(args[i], "+connect_lobby", StringComparison.OrdinalIgnoreCase)
+                        && ulong.TryParse(args[i + 1], out ulong lobbyId)
+                        && lobbyId != 0)
+                    {
+                        _runtime.Log.LogInfo($"Detected +connect_lobby {lobbyId} on launch command line");
+                        JoinSteamLobby(new CSteamID(lobbyId));
+                        return;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _runtime.Log.LogWarning($"Failed checking +connect_lobby args: {ex.Message}");
+            }
+        }
+
+        private void RefreshFriendLobbies()
+        {
+            try
+            {
+                _friendLobbyScratch.Clear();
+                AppId_t myAppId = SteamUtils.GetAppID();
+                int friendCount = SteamFriends.GetFriendCount(EFriendFlags.k_EFriendFlagImmediate);
+
+                for (int i = 0; i < friendCount; i++)
+                {
+                    CSteamID friendId = SteamFriends.GetFriendByIndex(i, EFriendFlags.k_EFriendFlagImmediate);
+                    if (!friendId.IsValid() || friendId.m_SteamID == LocalSteamId)
+                        continue;
+
+                    if (SteamFriends.GetFriendGamePlayed(friendId, out FriendGameInfo_t gameInfo)
+                        && gameInfo.m_gameID.AppID() == myAppId
+                        && gameInfo.m_steamIDLobby.IsValid()
+                        && gameInfo.m_steamIDLobby.m_SteamID != 0)
+                    {
+                        string friendName = SteamFriends.GetFriendPersonaName(friendId);
+                        if (string.IsNullOrWhiteSpace(friendName))
+                            friendName = friendId.m_SteamID.ToString();
+
+                        _friendLobbyScratch.Add(new SteamFriendLobbyInfo
+                        {
+                            LobbyId = gameInfo.m_steamIDLobby.m_SteamID,
+                            FriendSteamId = friendId.m_SteamID,
+                            FriendName = friendName,
+                        });
+                    }
+                }
+
+                var target = _runtime.Session.DiscoveredSteamLobbies;
+                bool changed = target.Count != _friendLobbyScratch.Count;
+                if (!changed)
+                {
+                    for (int i = 0; i < target.Count; i++)
+                    {
+                        if (target[i].LobbyId != _friendLobbyScratch[i].LobbyId
+                            || target[i].FriendSteamId != _friendLobbyScratch[i].FriendSteamId
+                            || !string.Equals(target[i].FriendName, _friendLobbyScratch[i].FriendName, StringComparison.Ordinal))
+                        {
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (changed)
+                {
+                    target.Clear();
+                    target.AddRange(_friendLobbyScratch);
+                    _runtime.NotifySessionChanged();
+                }
+            }
+            catch { }
+        }
+
         private void RegisterCallbacks()
         {
             _callbacksRegistered = true;
@@ -227,7 +406,10 @@ namespace BetterTogether.Bridge.Steam
                     SteamNetworkingMessages.AcceptSessionWithUser(ref id);
                     ulong peerId = id.GetSteamID64();
                     if (peerId != 0 && _connectedSteamPeers.Add(peerId))
+                    {
+                        _runtime.Log.LogInfo($"Accepted Steam SDR session request from {peerId}");
                         _runtime.Engine?.SteamOnPeerConnected(peerId);
+                    }
                 }
                 catch { }
             });
@@ -235,63 +417,143 @@ namespace BetterTogether.Bridge.Steam
             _cbSessionFailed = Callback<SteamNetworkingMessagesSessionFailed_t>.Create(fail =>
             {
                 ulong peerId = fail.m_info.m_identityRemote.GetSteamID64();
+                _runtime.Log.LogWarning(
+                    $"Steam SDR session failed with {peerId}: reason={fail.m_info.m_eEndReason} ({fail.m_info.m_szEndDebug})");
                 if (peerId != 0 && _connectedSteamPeers.Remove(peerId))
+                {
+                    var id = fail.m_info.m_identityRemote;
+                    SteamNetworkingMessages.CloseSessionWithUser(ref id);
                     _runtime.Engine?.SteamOnPeerDisconnected(peerId, "steam session failed");
+                }
             });
 
             _cbLobbyCreated = Callback<LobbyCreated_t>.Create(res =>
             {
                 if (res.m_eResult != EResult.k_EResultOK)
                 {
+                    _isHostLobby = false;
                     _runtime.Session.ConnectionState = ConnectionState.Idle;
                     _runtime.SetNotice($"Steam 房间创建失败: {res.m_eResult}");
                     return;
                 }
 
                 _currentLobby = new CSteamID(res.m_ulSteamIDLobby);
+                _activeHostSteamId = LocalSteamId;
                 SteamMatchmaking.SetLobbyData(_currentLobby, MetaRoomKey, _pendingHostRoomName);
                 SteamMatchmaking.SetLobbyData(_currentLobby, MetaPinKey, _pendingHostPin);
+                SteamMatchmaking.SetLobbyData(_currentLobby, MetaHostIdKey, LocalSteamId.ToString());
+
+                try
+                {
+                    SteamFriends.SetRichPresence("connect", $"+connect_lobby {_currentLobby.m_SteamID}");
+                }
+                catch { }
 
                 string playerName = string.IsNullOrEmpty(LocalPersonaName)
                     ? _runtime.Config.PlayerName.Value
                     : LocalPersonaName;
+                _runtime.Log.LogInfo($"Created Steam lobby {_currentLobby.m_SteamID}");
                 _runtime.CompleteSteamHostStart(_pendingHostRoomName, _pendingHostPin, playerName);
             });
 
             _cbJoinRequested = Callback<GameLobbyJoinRequested_t>.Create(req =>
             {
-                _isHostLobby = false;
-                _runtime.SetNotice("正在加入 Steam 好友房间...");
-                SteamMatchmaking.JoinLobby(req.m_steamIDLobby);
+                _runtime.Log.LogInfo(
+                    $"Received Steam invite join request for lobby {req.m_steamIDLobby.m_SteamID} from friend {req.m_steamIDFriend.m_SteamID}");
+                JoinSteamLobby(req.m_steamIDLobby);
             });
 
             _cbLobbyEntered = Callback<LobbyEnter_t>.Create(res =>
             {
+                // EChatRoomEnterResponse: 1 == k_EChatRoomEnterResponseSuccess
+                if (res.m_EChatRoomEnterResponse != 1)
+                {
+                    _currentLobby = CSteamID.Nil;
+                    _runtime.Session.ConnectionState = ConnectionState.Idle;
+                    _runtime.SetNotice($"无法进入 Steam 房间 (代码 {res.m_EChatRoomEnterResponse})");
+                    _runtime.Log.LogWarning(
+                        $"LobbyEnter failed for {res.m_ulSteamIDLobby}: response={res.m_EChatRoomEnterResponse}");
+                    return;
+                }
+
                 _currentLobby = new CSteamID(res.m_ulSteamIDLobby);
                 if (_isHostLobby) return;
 
                 CSteamID owner = SteamMatchmaking.GetLobbyOwner(_currentLobby);
-                if (!owner.IsValid() || owner.m_SteamID == LocalSteamId) return;
+                ulong hostSteamId = owner.IsValid() ? owner.m_SteamID : 0;
+                if (hostSteamId == 0)
+                {
+                    string metaHost = SteamMatchmaking.GetLobbyData(_currentLobby, MetaHostIdKey) ?? string.Empty;
+                    ulong.TryParse(metaHost, out hostSteamId);
+                }
+
+                if (hostSteamId == 0 || hostSteamId == LocalSteamId)
+                {
+                    _runtime.Log.LogWarning(
+                        $"Entered Steam lobby {_currentLobby.m_SteamID}, but owner ({hostSteamId}) is invalid or local self ({LocalSteamId}).");
+                    LeaveLobbyIfAny();
+                    _runtime.Session.ConnectionState = ConnectionState.Idle;
+                    _runtime.SetNotice("目标 Steam 房间已失效或房主已离开");
+                    return;
+                }
+
+                _activeHostSteamId = hostSteamId;
+                try
+                {
+                    SteamFriends.SetRichPresence("connect", $"+connect_lobby {_currentLobby.m_SteamID}");
+                }
+                catch { }
+
+                var hostIdentity = new SteamNetworkingIdentity();
+                hostIdentity.SetSteamID64(hostSteamId);
+                SteamNetworkingMessages.AcceptSessionWithUser(ref hostIdentity);
+                _connectedSteamPeers.Add(hostSteamId);
 
                 string pin = SteamMatchmaking.GetLobbyData(_currentLobby, MetaPinKey) ?? string.Empty;
                 string playerName = string.IsNullOrEmpty(LocalPersonaName)
                     ? _runtime.Config.PlayerName.Value
                     : LocalPersonaName;
 
-                _connectedSteamPeers.Add(owner.m_SteamID);
-                _runtime.CompleteSteamJoinStart(owner.m_SteamID, pin, playerName);
+                _runtime.Log.LogInfo(
+                    $"Entered Steam lobby {_currentLobby.m_SteamID} (host={hostSteamId}, hasPin={!string.IsNullOrEmpty(pin)})");
+                _runtime.CompleteSteamJoinStart(hostSteamId, pin, playerName);
             });
 
             _cbLobbyChatUpdate = Callback<LobbyChatUpdate_t>.Create(upd =>
             {
+                ulong changedUser = upd.m_ulSteamIDUserChanged;
+                if (changedUser == 0 || changedUser == LocalSteamId)
+                    return;
+
                 uint stateChange = upd.m_rgfChatMemberStateChange;
+                bool entered = (stateChange & (uint)EChatMemberStateChange.k_EChatMemberStateChangeEntered) != 0;
+                if (entered)
+                {
+                    var peerIdentity = new SteamNetworkingIdentity();
+                    peerIdentity.SetSteamID64(changedUser);
+                    SteamNetworkingMessages.AcceptSessionWithUser(ref peerIdentity);
+                    _connectedSteamPeers.Add(changedUser);
+                    _runtime.Engine?.SteamOnPeerConnected(changedUser);
+                    _runtime.Log.LogInfo($"Steam peer {changedUser} entered lobby {_currentLobby.m_SteamID}");
+                }
+
                 bool left = (stateChange & (uint)(EChatMemberStateChange.k_EChatMemberStateChangeLeft
                     | EChatMemberStateChange.k_EChatMemberStateChangeDisconnected
-                    | EChatMemberStateChange.k_EChatMemberStateChangeKicked)) != 0;
-                if (left && upd.m_ulSteamIDUserChanged != 0)
+                    | EChatMemberStateChange.k_EChatMemberStateChangeKicked
+                    | EChatMemberStateChange.k_EChatMemberStateChangeBanned)) != 0;
+                if (left)
                 {
-                    _connectedSteamPeers.Remove(upd.m_ulSteamIDUserChanged);
-                    _runtime.Engine?.SteamOnPeerDisconnected(upd.m_ulSteamIDUserChanged, "left steam lobby");
+                    _connectedSteamPeers.Remove(changedUser);
+                    var peerIdentity = new SteamNetworkingIdentity();
+                    peerIdentity.SetSteamID64(changedUser);
+                    SteamNetworkingMessages.CloseSessionWithUser(ref peerIdentity);
+                    _runtime.Engine?.SteamOnPeerDisconnected(changedUser, "left steam lobby");
+
+                    if (!_isHostLobby && _activeHostSteamId != 0 && changedUser == _activeHostSteamId)
+                    {
+                        _runtime.Disconnect("房主已关闭 Steam 房间");
+                        _runtime.SetNotice("房主已离开 Steam 房间");
+                    }
                 }
             });
         }

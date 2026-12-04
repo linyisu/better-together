@@ -336,3 +336,93 @@ fn repeated_host_disconnect_shutdown_lifecycle_is_clean() {
     }
     engine.shutdown();
 }
+
+#[test]
+fn steam_bridge_handshake_retries_when_initial_hello_is_dropped() {
+    let steam_cfg = EngineConfig {
+        backend: TransportBackendKind::SteamSockets,
+        use_relay: false,
+        enable_lan_discovery: false,
+        auto_reconnect: false,
+        peer_timeout_ms: 15_000,
+        interpolation_delay_ms: 20,
+        max_players: 4,
+    };
+
+    let host_steam_id = 76561198000000001u64;
+    let guest_steam_id = 76561198000000002u64;
+
+    let mut host = CoopEngine::new(steam_cfg.clone()).unwrap();
+    let mut guest = CoopEngine::new(steam_cfg).unwrap();
+
+    host.host_room("SteamRoom".into(), "1234".into(), "HostHornet".into())
+        .unwrap();
+    guest
+        .join_room(
+            &format!("STEAM:{host_steam_id}"),
+            Some("1234".into()),
+            "GuestHornet".into(),
+        )
+        .unwrap();
+
+    // Simulate Valve SDR relay circuit still warming up: drop the initial Hello packet!
+    let dropped = guest.steam_poll_outbound();
+    assert_eq!(dropped.frames.len(), 1, "initial Hello should be queued");
+    let _ = guest.tick(100);
+    assert_eq!(guest.status().state, ConnectionState::Connecting);
+
+    // Advance guest past HELLO_RETRY_INTERVAL_MS (1000ms) -> guest automatically re-sends Hello!
+    let _ = guest.tick(1_150);
+    let retry_batch = guest.steam_poll_outbound();
+    assert_eq!(
+        retry_batch.frames.len(),
+        1,
+        "guest should re-send Hello after 1000ms"
+    );
+
+    // Deliver retried Hello to host, and also deliver a duplicate Hello to verify host idempotency
+    host.steam_on_peer_connected(guest_steam_id);
+    for frame in &retry_batch.frames {
+        host.steam_on_packet(guest_steam_id, frame.reliable, &frame.payload)
+            .unwrap();
+        host.steam_on_packet(guest_steam_id, frame.reliable, &frame.payload)
+            .unwrap();
+    }
+
+    let host_cmds = host.tick(1_200);
+    let peer_joined_count = host_cmds
+        .commands
+        .iter()
+        .filter(|c| matches!(c, BridgeCommand::PeerJoined(_)))
+        .count();
+    assert_eq!(
+        peer_joined_count, 1,
+        "duplicate Hello must not register duplicate peers"
+    );
+    assert_eq!(host.status().peer_count, 2);
+
+    // Deliver Welcome responses back to guest and ensure Connected fires exactly once
+    let host_out = host.steam_poll_outbound();
+    assert!(!host_out.frames.is_empty());
+    guest.steam_on_peer_connected(host_steam_id);
+    for frame in &host_out.frames {
+        guest
+            .steam_on_packet(host_steam_id, frame.reliable, &frame.payload)
+            .unwrap();
+    }
+
+    let guest_cmds = guest.tick(1_250);
+    let connected_count = guest_cmds
+        .commands
+        .iter()
+        .filter(|c| matches!(c, BridgeCommand::Connected { .. }))
+        .count();
+    assert_eq!(
+        connected_count, 1,
+        "duplicate Welcome must emit Connected only once"
+    );
+    assert_eq!(guest.status().state, ConnectionState::Connected);
+
+    guest.shutdown();
+    host.shutdown();
+}

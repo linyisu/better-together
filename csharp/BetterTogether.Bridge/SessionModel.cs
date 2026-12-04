@@ -4,6 +4,13 @@ using BetterTogether.Bridge.Sync;
 
 namespace BetterTogether.Bridge
 {
+    public struct SteamFriendLobbyInfo
+    {
+        public ulong LobbyId;
+        public ulong FriendSteamId;
+        public string FriendName;
+    }
+
     public sealed class RemotePeerState
     {
         public uint PlayerId;
@@ -37,6 +44,7 @@ namespace BetterTogether.Bridge
         public Dictionary<uint, RemotePeerState> RemotePeers { get; } = new Dictionary<uint, RemotePeerState>();
         public Dictionary<uint, uint> SceneOwners { get; } = new Dictionary<uint, uint>();
         public List<LanAnnouncement> DiscoveredLanRooms { get; } = new List<LanAnnouncement>();
+        public List<SteamFriendLobbyInfo> DiscoveredSteamLobbies { get; } = new List<SteamFriendLobbyInfo>();
 
         public bool IsActive =>
             ConnectionState == ConnectionState.Hosting || ConnectionState == ConnectionState.Connected;

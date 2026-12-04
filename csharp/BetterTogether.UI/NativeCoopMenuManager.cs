@@ -142,6 +142,7 @@ namespace BetterTogether.UI
         private Selectable? _lastValidLobbySelection;
         private Selectable? _lastValidSettingsSelection;
         private int _selectedLanIdx;
+        private int _selectedSteamLobbyIdx;
         private int _selectedPeerIdx;
 
         // Minimal borderless in-game HUD
@@ -1377,7 +1378,19 @@ namespace BetterTogether.UI
                     ? NativeTextHelper.T("创建 Steam 房间", "CREATE STEAM LOBBY")
                     : NativeTextHelper.T("创建房间并复制房码", "HOST ROOM & COPY CODE"));
 
-                if (!isSteam)
+                if (isSteam)
+                {
+                    if (s.DiscoveredSteamLobbies.Count > 0)
+                    {
+                        _selectedSteamLobbyIdx %= s.DiscoveredSteamLobbies.Count;
+                        var friendLobby = s.DiscoveredSteamLobbies[_selectedSteamLobbyIdx];
+                        showSecondary = true;
+                        NativeTextHelper.SetLabel(_rowSecondary!.gameObject, NativeTextHelper.T(
+                            $"加入好友房间：{friendLobby.FriendName}",
+                            $"JOIN FRIEND: {friendLobby.FriendName}"));
+                    }
+                }
+                else
                 {
                     showSecondary = true;
                     NativeTextHelper.SetLabel(_rowSecondary!.gameObject,
@@ -1551,7 +1564,7 @@ namespace BetterTogether.UI
                 }
                 else if (rt.HostIrohRoom(room, pin, player))
                 {
-                    SetClipboardText(s.ActiveTicket);
+                    ClipboardHelper.SetText(s.ActiveTicket, _log);
                     rt.SetNotice(NativeTextHelper.T("房间码已复制到剪贴板", "Room code copied to clipboard"));
                 }
             }
@@ -1563,7 +1576,7 @@ namespace BetterTogether.UI
                 }
                 else if (!string.IsNullOrEmpty(s.ActiveTicket))
                 {
-                    SetClipboardText(s.ActiveTicket);
+                    ClipboardHelper.SetText(s.ActiveTicket, _log);
                     rt.SetNotice(NativeTextHelper.T("房间码已复制到剪贴板", "Room code copied to clipboard"));
                 }
             }
@@ -1582,11 +1595,24 @@ namespace BetterTogether.UI
 
             if (!rt.Session.IsActive)
             {
-                string clip = GetClipboardText().Trim();
-                if (string.IsNullOrEmpty(clip))
-                    rt.SetNotice(NativeTextHelper.T("剪贴板为空，请先复制 BT1-... 房码", "Clipboard empty"));
+                if (rt.Config.PreferredBackend.Value == TransportBackend.SteamSockets)
+                {
+                    if (rt.Session.DiscoveredSteamLobbies.Count > 0)
+                    {
+                        var friendLobby = rt.Session.DiscoveredSteamLobbies[
+                            _selectedSteamLobbyIdx % rt.Session.DiscoveredSteamLobbies.Count];
+                        _selectedSteamLobbyIdx++;
+                        rt.JoinSteamLobby(friendLobby.LobbyId);
+                    }
+                }
                 else
-                    rt.JoinIrohRoom(clip, rt.Config.DefaultRoomPin.Value, rt.Config.PlayerName.Value);
+                {
+                    string clip = ClipboardHelper.GetText(_log).Trim();
+                    if (string.IsNullOrEmpty(clip))
+                        rt.SetNotice(NativeTextHelper.T("剪贴板为空，请先复制 BT1-... 房码", "Clipboard empty"));
+                    else
+                        rt.JoinIrohRoom(clip, rt.Config.DefaultRoomPin.Value, rt.Config.PlayerName.Value);
+                }
             }
             else if (!rt.Session.IsHost)
             {
@@ -1897,21 +1923,6 @@ namespace BetterTogether.UI
                     return t;
             }
             return null;
-        }
-
-        private static readonly PropertyInfo? ClipboardProp =
-            Type.GetType("UnityEngine.GUIUtility, UnityEngine.IMGUIModule")?.GetProperty("systemCopyBuffer");
-
-        private static string GetClipboardText()
-        {
-            try { return ClipboardProp?.GetValue(null) as string ?? string.Empty; }
-            catch { return string.Empty; }
-        }
-
-        private static void SetClipboardText(string value)
-        {
-            try { ClipboardProp?.SetValue(null, value ?? string.Empty); }
-            catch { }
         }
     }
 }

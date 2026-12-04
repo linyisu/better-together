@@ -188,6 +188,13 @@ static class Program
         var hostCmds = new List<BridgeCommand>();
         var clientCmds = new List<BridgeCommand>();
 
+        // Simulate Valve SDR relay circuit still warming up: drop the initial Hello frame!
+        client.SteamPollOutbound(clientOut);
+        if (clientOut.Count != 1)
+            throw new Exception($"Expected 1 initial Steam Hello frame, got {clientOut.Count}");
+        clientOut.Clear();
+        client.Tick(0, clientCmds);
+
         void Pump(ulong nowMs)
         {
             client.SteamPollOutbound(clientOut);
@@ -203,9 +210,9 @@ static class Program
         }
 
         bool connected = false;
-        for (ulong step = 0; step < 12; step++)
+        for (ulong step = 1; step <= 16; step++)
         {
-            Pump(step * 16);
+            Pump(step * 150);
             if (clientCmds.Any(c => c.Kind == BridgeCommandKind.Connected))
             {
                 connected = true;
@@ -213,12 +220,12 @@ static class Program
             }
         }
         if (!connected)
-            throw new Exception("C# SteamSockets bridge failed to connect");
+            throw new Exception("C# SteamSockets bridge failed to connect after initial Hello drop");
 
         uint sceneId = NativeEngine.ComputeSceneId("BoneBottom_01");
         host.PushEvents(new[] { new BridgeEvent { Kind = BridgeEventKind.LocalSceneChanged, TextA = "BoneBottom_01" } });
         client.PushEvents(new[] { new BridgeEvent { Kind = BridgeEventKind.LocalSceneChanged, TextA = "BoneBottom_01" } });
-        Pump(240);
+        Pump(3000);
 
         client.PushEvents(new[]
         {
@@ -235,9 +242,9 @@ static class Program
         });
 
         bool gotSpar = false;
-        for (ulong step = 16; step < 24; step++)
+        for (ulong step = 21; step < 30; step++)
         {
-            Pump(step * 16);
+            Pump(step * 150);
             if (hostCmds.Any(c => c.Kind == BridgeCommandKind.RemotePlayerSparHit && c.SecondaryPlayerId == 1 && Math.Abs(c.FloatC - 270f) < 0.01f))
             {
                 gotSpar = true;

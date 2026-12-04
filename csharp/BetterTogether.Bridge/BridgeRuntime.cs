@@ -64,6 +64,11 @@ namespace BetterTogether.Bridge
             OnSessionChanged?.Invoke();
         }
 
+        internal void NotifySessionChanged()
+        {
+            OnSessionChanged?.Invoke();
+        }
+
         public bool HostIrohRoom(string roomName, string roomPin, string hostName)
         {
             try
@@ -148,17 +153,38 @@ namespace BetterTogether.Bridge
             }
         }
 
+        public bool JoinSteamLobby(ulong lobbyId)
+        {
+            return SteamAdapter.JoinSteamLobby(new Steamworks.CSteamID(lobbyId));
+        }
+
+        internal void PrepareForSteamLobbyJoin()
+        {
+            DisconnectEngineOnly("preparing steam lobby join");
+            SteamAdapter.LeaveLobbyIfAny();
+            Config.PreferredBackend.Value = TransportBackend.SteamSockets;
+            Session.ActiveBackend = TransportBackend.SteamSockets;
+            Session.ConnectionState = ConnectionState.Connecting;
+            Session.StatusNotice = "正在加入 Steam 好友房间...";
+            OnSessionChanged?.Invoke();
+        }
+
         internal void CompleteSteamJoinStart(ulong hostSteamId, string roomPin, string playerName)
         {
             try
             {
-                Disconnect("joining steam lobby");
+                // Critical: stop any previous Rust engine session WITHOUT calling SteamAdapter.LeaveLobbyIfAny(),
+                // because we have just entered `_currentLobby` via SteamMatchmaking!
+                DisconnectEngineOnly("joining steam lobby");
                 EnsureEngineCreated(TransportBackend.SteamSockets);
                 Session.ActiveBackend = TransportBackend.SteamSockets;
+                Session.ActiveRoomPin = roomPin;
                 Session.ConnectionState = ConnectionState.Connecting;
                 Engine!.JoinRoom($"STEAM:{hostSteamId}", roomPin, playerName);
-                Session.StatusNotice = "正在通过 Steam SDR 连接房主...";
+                Engine!.SteamOnPeerConnected(hostSteamId);
+                Session.StatusNotice = "正在通过 Steam SDR 握手连接房主...";
                 OnSessionChanged?.Invoke();
+                Log.LogInfo($"Started Steam SDR client handshake toward host SteamID {hostSteamId}");
             }
             catch (Exception ex)
             {
@@ -168,12 +194,29 @@ namespace BetterTogether.Bridge
             }
         }
 
-        public void Disconnect(string reason = "user disconnect")
+        private void DisconnectEngineOnly(string reason)
         {
-            Engine?.Disconnect(reason);
-            SteamAdapter.LeaveLobbyIfAny();
+            if (Engine != null && !Engine.IsDisposed)
+            {
+                Engine.Disconnect(reason);
+                // Immediately drain any Disconnected command emitted by tearing down the old session
+                // so it cannot clobber a newly started HostRoom / JoinRoom session on the next Update().
+                try
+                {
+                    Engine.Tick((ulong)_clock.ElapsedMilliseconds, _inboundCommands);
+                }
+                catch { }
+                _inboundCommands.Clear();
+            }
+            _outboundEvents.Clear();
             ResetAllSyncState();
             Session.ClearSession();
+        }
+
+        public void Disconnect(string reason = "user disconnect")
+        {
+            DisconnectEngineOnly(reason);
+            SteamAdapter.LeaveLobbyIfAny();
             OnSessionChanged?.Invoke();
         }
 
@@ -217,7 +260,11 @@ namespace BetterTogether.Bridge
 
         private void Update()
         {
-            if (Engine == null || Engine.IsDisposed) return;
+            if (Engine == null || Engine.IsDisposed)
+            {
+                SteamAdapter.Tick(null);
+                return;
+            }
 
             // 1. Collect local game events from thin C# bridge controllers
             PlayerSync.TickCollect();
@@ -329,6 +376,9 @@ namespace BetterTogether.Bridge
                     return true;
 
                 case BridgeCommandKind.Disconnected:
+                    // Ignore stale teardown notifications if a new session is already active or connecting
+                    if (Engine != null && !Engine.IsDisposed && Engine.GetStatus().State != ConnectionState.Idle)
+                        return false;
                     Session.StatusNotice = string.IsNullOrEmpty(cmd.TextA) ? "已断开连接" : cmd.TextA;
                     if (!Session.StatusNotice.Contains("reconnecting"))
                     {

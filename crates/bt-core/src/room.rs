@@ -136,16 +136,7 @@ impl RoomState {
         // 1. Send Welcome to the joining peer
         dispatches.push(RoomDispatch {
             targets: vec![assigned],
-            envelope: WireEnvelope {
-                sender: PlayerId::NONE,
-                packet: WirePacket::Welcome {
-                    assigned_player_id: assigned,
-                    host_player_id: self.host_player_id,
-                    server_tick_ms,
-                    peers: self.peers.values().cloned().collect(),
-                    scene_owners: self.all_scene_owners(),
-                },
-            },
+            envelope: self.build_welcome(assigned, server_tick_ms),
         });
 
         // 2. Notify all existing peers (including host if needed via local handler)
@@ -166,6 +157,20 @@ impl RoomState {
         }
 
         Ok((assigned, dispatches))
+    }
+
+    /// Build an idempotent `Welcome` snapshot for an already-accepted peer (e.g. if `Hello` was retried).
+    pub fn build_welcome(&self, assigned: PlayerId, server_tick_ms: u64) -> WireEnvelope {
+        WireEnvelope {
+            sender: PlayerId::NONE,
+            packet: WirePacket::Welcome {
+                assigned_player_id: assigned,
+                host_player_id: self.host_player_id,
+                server_tick_ms,
+                peers: self.peers.values().cloned().collect(),
+                scene_owners: self.all_scene_owners(),
+            },
+        }
     }
 
     /// Remove a disconnected player and hand over any scenes they owned.

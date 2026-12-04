@@ -24,6 +24,7 @@ use crate::transport::{
 };
 
 const PING_INTERVAL_MS: u64 = 2_000;
+const HELLO_RETRY_INTERVAL_MS: u64 = 1_000;
 const LAN_SCAN_EMIT_INTERVAL_MS: u64 = 1_500;
 const RECONNECT_BASE_DELAY_MS: u64 = 1_000;
 const RECONNECT_MAX_DELAY_MS: u64 = 15_000;
@@ -104,6 +105,7 @@ enum SessionRole {
         peers: HashMap<PlayerId, PeerSummary>,
         scene_owners: HashMap<SceneId, PlayerId>,
         local_scene_id: SceneId,
+        last_hello_ms: Option<u64>,
         last_ping_ms: u64,
         ping_seq: u32,
         rtt_ms: u32,
@@ -315,6 +317,7 @@ impl CoopEngine {
                     peers: HashMap::new(),
                     scene_owners: HashMap::new(),
                     local_scene_id: SceneId::NONE,
+                    last_hello_ms: None,
                     last_ping_ms: 0,
                     ping_seq: 0,
                     rtt_ms: 0,
@@ -362,6 +365,7 @@ impl CoopEngine {
                     peers: HashMap::new(),
                     scene_owners: HashMap::new(),
                     local_scene_id: SceneId::NONE,
+                    last_hello_ms: None,
                     last_ping_ms: 0,
                     ping_seq: 0,
                     rtt_ms: 0,
@@ -469,17 +473,36 @@ impl CoopEngine {
         // 1c. Client non-blocking auto-reconnect state machine
         self.tick_reconnect(now_ms);
 
-        // 2. Client periodic RTT ping
+        // 2. Client periodic Hello retry (while SDR/P2P circuit is warming up) & RTT ping
         if let SessionRole::Client {
             transport,
+            join_target,
             local_player_id,
             welcomed,
+            last_hello_ms,
             last_ping_ms,
             ping_seq,
             ..
         } = &mut self.role
         {
-            if *welcomed && now_ms.saturating_sub(*last_ping_ms) >= PING_INTERVAL_MS {
+            if !*welcomed {
+                match *last_hello_ms {
+                    None => *last_hello_ms = Some(now_ms),
+                    Some(prev) if now_ms.saturating_sub(prev) >= HELLO_RETRY_INTERVAL_MS => {
+                        *last_hello_ms = Some(now_ms);
+                        let hello = WireEnvelope {
+                            sender: PlayerId::NONE,
+                            packet: WirePacket::Hello {
+                                protocol_version: PROTOCOL_VERSION,
+                                room_pin: join_target.effective_pin.clone(),
+                                player_name: join_target.player_name.clone(),
+                            },
+                        };
+                        let _ = transport.send_to(PeerHandle::HOST_LINK, ChannelKind::Reliable, &hello);
+                    }
+                    _ => {}
+                }
+            } else if now_ms.saturating_sub(*last_ping_ms) >= PING_INTERVAL_MS {
                 *last_ping_ms = now_ms;
                 *ping_seq = ping_seq.wrapping_add(1);
                 let env = WireEnvelope {
@@ -839,6 +862,7 @@ impl CoopEngine {
                     peers: HashMap::new(),
                     scene_owners: HashMap::new(),
                     local_scene_id,
+                    last_hello_ms: Some(now_ms),
                     last_ping_ms: now_ms,
                     ping_seq: 0,
                     rtt_ms: 0,
@@ -893,31 +917,36 @@ impl CoopEngine {
                         player_name,
                     } = envelope.packet
                     {
-                        match room.accept_hello(protocol_version, &room_pin, player_name, now_ms) {
-                            Ok((assigned, dispatches)) => {
-                                handle_to_player.insert(from, assigned);
-                                player_to_handle.insert(assigned, from);
-                                if let Some(b) = broadcaster {
-                                    b.update_player_count(
-                                        room.player_count().min(u8::MAX as usize) as u8,
-                                    );
+                        if let Some(&existing_pid) = handle_to_player.get(&from) {
+                            let welcome = room.build_welcome(existing_pid, now_ms);
+                            let _ = transport.send_to(from, ChannelKind::Reliable, &welcome);
+                        } else {
+                            match room.accept_hello(protocol_version, &room_pin, player_name, now_ms) {
+                                Ok((assigned, dispatches)) => {
+                                    handle_to_player.insert(from, assigned);
+                                    player_to_handle.insert(assigned, from);
+                                    if let Some(b) = broadcaster {
+                                        b.update_player_count(
+                                            room.player_count().min(u8::MAX as usize) as u8,
+                                        );
+                                    }
+                                    local_deliveries.extend(execute_host_dispatches(
+                                        dispatches,
+                                        transport.as_ref(),
+                                        player_to_handle,
+                                    ));
                                 }
-                                local_deliveries.extend(execute_host_dispatches(
-                                    dispatches,
-                                    transport.as_ref(),
-                                    player_to_handle,
-                                ));
-                            }
-                            Err(reason) => {
-                                peer_last_seen_ms.remove(&from);
-                                let rej = WireEnvelope {
-                                    sender: PlayerId::NONE,
-                                    packet: WirePacket::Rejected {
-                                        reason: reason.clone(),
-                                    },
-                                };
-                                let _ = transport.send_to(from, ChannelKind::Reliable, &rej);
-                                transport.disconnect_peer(from, &reason);
+                                Err(reason) => {
+                                    peer_last_seen_ms.remove(&from);
+                                    let rej = WireEnvelope {
+                                        sender: PlayerId::NONE,
+                                        packet: WirePacket::Rejected {
+                                            reason: reason.clone(),
+                                        },
+                                    };
+                                    let _ = transport.send_to(from, ChannelKind::Reliable, &rej);
+                                    transport.disconnect_peer(from, &reason);
+                                }
                             }
                         }
                     } else if let Some(&sender_id) = handle_to_player.get(&from) {
@@ -989,6 +1018,7 @@ impl CoopEngine {
                 scene_owners,
                 ..
             } => {
+                let mut first_welcome = false;
                 if let SessionRole::Client {
                     transport,
                     join_target,
@@ -1000,6 +1030,7 @@ impl CoopEngine {
                     ..
                 } = &mut self.role
                 {
+                    first_welcome = !*welcomed;
                     *local_player_id = assigned_player_id;
                     *host_ref = host_player_id;
                     *welcomed = true;
@@ -1011,7 +1042,7 @@ impl CoopEngine {
                     for &(sid, oid) in &scene_owners {
                         owner_map.insert(sid, oid);
                     }
-                    if !join_target.last_scene_name.is_empty() {
+                    if first_welcome && !join_target.last_scene_name.is_empty() {
                         let scene_name = join_target.last_scene_name.clone();
                         let scene_id = SceneId::from_name(&scene_name);
                         let env = WireEnvelope {
@@ -1024,12 +1055,14 @@ impl CoopEngine {
                         let _ = transport.send_to(PeerHandle::HOST_LINK, ChannelKind::Reliable, &env);
                     }
                 }
-                self.pending_commands.push(BridgeCommand::Connected {
-                    local_player_id: assigned_player_id,
-                    host_player_id,
-                    peers,
-                    scene_owners,
-                });
+                if first_welcome {
+                    self.pending_commands.push(BridgeCommand::Connected {
+                        local_player_id: assigned_player_id,
+                        host_player_id,
+                        peers,
+                        scene_owners,
+                    });
+                }
             }
             WirePacket::Rejected { reason } => {
                 self.pending_commands.push(BridgeCommand::ErrorNotice {
