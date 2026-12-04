@@ -75,32 +75,48 @@ namespace BetterTogether.UI
             opt.applySettingOn = MenuOptionHorizontal.ApplyOnType.Scroll;
             HasApplyButtonField?.SetValue(opt, false);
 
-            // Search rowRoot for the left-side title label (any Text/TMP_Text that is NOT opt.optionText)
+            // Destroy any inherited description subtitle (e.g. "调整HUD缩放比例...") so it NEVER pops up on focus!
+            if (opt.descriptionText != null)
+            {
+                UnityEngine.Object.DestroyImmediate(opt.descriptionText.gameObject);
+                opt.descriptionText = null;
+            }
+
+            // Search rowRoot for the single left-side title label, and remove any stray secondary subtitle Texts!
             GameObject searchRoot = rowRoot != null ? rowRoot : opt.gameObject;
-            bool titleSet = false;
+            Text? titleText = null;
             var texts = searchRoot.GetComponentsInChildren<Text>(true);
             for (int i = 0; i < texts.Length; i++)
             {
                 var t = texts[i];
                 if (t == null || t == opt.optionText) continue;
-                t.horizontalOverflow = HorizontalWrapMode.Overflow;
-                t.verticalOverflow = VerticalWrapMode.Overflow;
-                t.text = leftTitle;
-                titleSet = true;
-                break;
+                if (titleText == null)
+                {
+                    titleText = t;
+                    t.horizontalOverflow = HorizontalWrapMode.Overflow;
+                    t.verticalOverflow = VerticalWrapMode.Overflow;
+                    t.text = leftTitle;
+                }
+                else
+                {
+                    UnityEngine.Object.DestroyImmediate(t.gameObject);
+                }
             }
 
-            if (!titleSet)
+            var tmps = searchRoot.GetComponentsInChildren<TMP_Text>(true);
+            for (int i = 0; i < tmps.Length; i++)
             {
-                var tmps = searchRoot.GetComponentsInChildren<TMP_Text>(true);
-                for (int i = 0; i < tmps.Length; i++)
+                var tmp = tmps[i];
+                if (tmp == null) continue;
+                if (titleText == null && i == 0)
                 {
-                    var tmp = tmps[i];
-                    if (tmp == null) continue;
                     tmp.textWrappingMode = TextWrappingModes.NoWrap;
                     tmp.overflowMode = TextOverflowModes.Overflow;
                     tmp.text = leftTitle;
-                    break;
+                }
+                else
+                {
+                    UnityEngine.Object.DestroyImmediate(tmp.gameObject);
                 }
             }
 

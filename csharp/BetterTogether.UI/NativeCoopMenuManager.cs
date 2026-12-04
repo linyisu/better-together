@@ -88,10 +88,11 @@ namespace BetterTogether.UI
         private MenuButtonList? _pauseMenuList;
         private float _pauseNativeStepY;
 
-        // Shared Templates & Native Font
+        // Shared Templates & Native Font (UICanvas reference resolution is 2732x1536, ~0.703x on 1080p)
         private GameObject? _buttonTemplate;
         private GameObject? _horizOptionTemplate;
         private Font? _nativeFont;
+        private int _nativeButtonFontSize = 48;
 
         // Screen 1: Coop Lobby Screen
         private MenuScreen? _coopScreen;
@@ -325,8 +326,15 @@ namespace BetterTogether.UI
                     if (b == null || (backBtn != null && b == backBtn)) continue;
 
                     Text? txt = b.GetComponentInChildren<Text>(true);
-                    if (_nativeFont == null && txt != null && txt.font != null)
-                        _nativeFont = txt.font;
+                    if (txt != null)
+                    {
+                        if (_nativeFont == null && txt.font != null)
+                            _nativeFont = txt.font;
+                        float scaleY = Mathf.Abs(txt.transform.localScale.y) > 0.1f ? Mathf.Abs(txt.transform.localScale.y) : 1f;
+                        int eff = Mathf.RoundToInt(txt.fontSize * scaleY);
+                        if (eff >= 32)
+                            _nativeButtonFontSize = eff;
+                    }
 
                     if (_buttonTemplate == null)
                     {
@@ -380,19 +388,19 @@ namespace BetterTogether.UI
                     isProceed: false);
             }
 
-            // Create mathematically pure centered VerticalLayoutGroup column
+            // Top-aligned (UpperCenter, pivot.y = 1.0) just like Silksong's native Options & Game Settings screens!
             var colGo = new GameObject("BT_ContentColumn", typeof(RectTransform), typeof(VerticalLayoutGroup));
             colGo.transform.SetParent(cloned.transform, false);
 
             var colRt = colGo.GetComponent<RectTransform>();
             colRt.anchorMin = new Vector2(0.5f, 0.5f);
             colRt.anchorMax = new Vector2(0.5f, 0.5f);
-            colRt.pivot = new Vector2(0.5f, 0.5f);
-            colRt.anchoredPosition = new Vector2(0f, -24f);
-            colRt.sizeDelta = new Vector2(1000f, 520f);
+            colRt.pivot = new Vector2(0.5f, 1.0f);
+            colRt.anchoredPosition = new Vector2(0f, 380f);
+            colRt.sizeDelta = new Vector2(1000f, 760f);
 
             var vlg = colGo.GetComponent<VerticalLayoutGroup>();
-            vlg.childAlignment = TextAnchor.MiddleCenter;
+            vlg.childAlignment = TextAnchor.UpperCenter;
             vlg.spacing = rowSpacing;
             vlg.childControlWidth = false;
             vlg.childControlHeight = false;
@@ -414,7 +422,7 @@ namespace BetterTogether.UI
                 "BetterTogether_CoopScreen",
                 "联机",
                 "MULTIPLAYER",
-                rowSpacing: 20f, // 66px button + 20px spacing = 86px native Silksong Options pitch!
+                rowSpacing: 30f, // 74f slot + 30f spacing = 104f Canvas units = exact 73.1px native 1080p pitch!
                 out _coopScreen,
                 out _coopContentColumn,
                 out _coopBackBtn);
@@ -441,7 +449,7 @@ namespace BetterTogether.UI
             slotRt.anchorMin = new Vector2(0.5f, 0.5f);
             slotRt.anchorMax = new Vector2(0.5f, 0.5f);
             slotRt.pivot = new Vector2(0.5f, 0.5f);
-            slotRt.sizeDelta = new Vector2(640f, 66f);
+            slotRt.sizeDelta = new Vector2(680f, 74f);
 
             GameObject btnGo = Instantiate(_buttonTemplate!, slotGo.transform, false);
             btnGo.name = name;
@@ -475,23 +483,28 @@ namespace BetterTogether.UI
             rt.anchorMin = new Vector2(0.5f, 0.5f);
             rt.anchorMax = new Vector2(0.5f, 0.5f);
             rt.pivot = new Vector2(0.5f, 0.5f);
-            rt.anchoredPosition = new Vector2(0f, -315f);
-            rt.sizeDelta = new Vector2(1200f, 34f);
+            rt.anchoredPosition = new Vector2(0f, -445f);
+            rt.sizeDelta = new Vector2(1600f, 56f);
 
             var txt = go.AddComponent<Text>();
             txt.font = _nativeFont;
-            txt.fontSize = 21;
+            // UICanvas is 1536p reference (~0.703x on 1080p); ~78% of native button height (~38-42pt -> crisp ~27-29px on 1080p)
+            txt.fontSize = Mathf.Clamp(Mathf.RoundToInt(_nativeButtonFontSize * 0.78f), 36, 42);
             txt.alignment = TextAnchor.MiddleCenter;
-            txt.color = new Color(0.88f, 0.89f, 0.92f, 0.82f);
+            txt.color = new Color(0.94f, 0.95f, 0.97f, 0.92f);
             txt.horizontalOverflow = HorizontalWrapMode.Overflow;
             txt.verticalOverflow = VerticalWrapMode.Overflow;
             txt.raycastTarget = false;
+
+            var outline = go.AddComponent<Outline>();
+            outline.effectColor = new Color(0f, 0f, 0f, 0.82f);
+            outline.effectDistance = new Vector2(1.5f, -1.5f);
 
             _bottomNoteText = txt;
         }
 
         // =====================================================================
-        // 4. Build Coop Settings Screen ("联机设置") — Centered 72px Pitch
+        // 4. Build Coop Settings Screen ("联机设置") — Top-Aligned Native Pitch
         // =====================================================================
 
         private void BuildCoopSettingsScreen(UIManager ui)
@@ -501,7 +514,7 @@ namespace BetterTogether.UI
                 "BetterTogether_CoopSettingsScreen",
                 "联机设置",
                 "COOP SETTINGS",
-                rowSpacing: 14f, // 58px option + 14px spacing = 72px generous Silksong Settings pitch!
+                rowSpacing: 24f, // 68f slot + 24f spacing = 92f Canvas units = 64.7px clean 1080p pitch!
                 out _settingsScreen,
                 out _settingsContentColumn,
                 out _settingsBackBtn);
@@ -616,6 +629,11 @@ namespace BetterTogether.UI
             var tplOpt = _horizOptionTemplate.GetComponentInChildren<MenuOptionHorizontal>(true);
             if (tplOpt != null)
             {
+                if (tplOpt.descriptionText != null)
+                {
+                    DestroyImmediate(tplOpt.descriptionText.gameObject);
+                    tplOpt.descriptionText = null;
+                }
                 tplOpt.localizeText = false;
                 tplOpt.menuSetting = null;
                 tplOpt.applyButton = null;
@@ -652,7 +670,7 @@ namespace BetterTogether.UI
             slotRt.anchorMin = new Vector2(0.5f, 0.5f);
             slotRt.anchorMax = new Vector2(0.5f, 0.5f);
             slotRt.pivot = new Vector2(0.5f, 0.5f);
-            slotRt.sizeDelta = new Vector2(900f, 58f);
+            slotRt.sizeDelta = new Vector2(900f, 68f);
 
             GameObject innerGo = Instantiate(_horizOptionTemplate!, slotGo.transform, false);
             innerGo.name = name;
@@ -763,8 +781,9 @@ namespace BetterTogether.UI
         }
 
         /// <summary>
-        /// Places `columnRoot` vertically at the exact visual midpoint between `screen.topFleur` and `backBtn`
-        /// once `screen` is active on `UICanvas`.
+        /// Anchors the top edge of `columnRoot` (`pivot.y = 1.0`, `UpperCenter`) at Silksong's exact native
+        /// Row-0 distance below `screen.topFleur` (`0.133 * (topFleurY - backBtnY)` = 98px on 1080p, matching
+        /// native `optionsMenuScreen` to 0.0px!), and places `_bottomNoteText` cleanly above `backBtn`.
         /// </summary>
         private void CenterColumnBetweenFleurAndBack(MenuScreen? screen, RectTransform? columnRoot, MenuButton? backBtn)
         {
@@ -772,28 +791,35 @@ namespace BetterTogether.UI
 
             Canvas.ForceUpdateCanvases();
 
-            float topY = 285f;
+            float topY = 480f;
             if (screen.topFleur != null)
                 topY = screen.transform.InverseTransformPoint(screen.topFleur.transform.position).y;
 
-            float backY = -385f;
+            float backY = -565f;
             if (backBtn != null)
                 backY = screen.transform.InverseTransformPoint(backBtn.transform.position).y;
 
-            if (topY - backY > 240f)
+            float span = topY - backY;
+            if (span > 240f)
             {
-                float topSafe = topY - 78f;
-                float botSafe = backY + 86f;
-                float midY = (topSafe + botSafe) * 0.5f + 8f;
-                columnRoot.localPosition = new Vector3(0f, midY, 0f);
-                columnRoot.sizeDelta = new Vector2(1000f, Mathf.Max(360f, topSafe - botSafe));
+                float firstSlotHeight = screen == _settingsScreen ? 68f : 74f;
+                // Native Silksong Row 0 center sits at topY - 0.133 * span (measured: 199.5 -> 297.5px on 1080p!)
+                float row0CenterY = topY - span * 0.133f;
+                float colTopY = row0CenterY + firstSlotHeight * 0.5f;
+                float botSafe = backY + span * 0.14f;
+
+                columnRoot.pivot = new Vector2(0.5f, 1.0f);
+                columnRoot.localPosition = new Vector3(0f, colTopY, 0f);
+                columnRoot.sizeDelta = new Vector2(1000f, Mathf.Max(420f, colTopY - botSafe));
             }
 
             LayoutRebuilder.ForceRebuildLayoutImmediate(columnRoot);
 
             if (screen == _coopScreen && _bottomNoteText != null && backBtn != null)
             {
-                _bottomNoteText.rectTransform.localPosition = new Vector3(0f, backY + 58f, 0f);
+                // Place status note ~115 Canvas units (~81px on 1080p) cleanly above "返回"
+                float noteOffset = span > 240f ? span * 0.11f : 115f;
+                _bottomNoteText.rectTransform.localPosition = new Vector3(0f, backY + noteOffset, 0f);
             }
         }
 
@@ -1615,9 +1641,9 @@ namespace BetterTogether.UI
 
             var txt = go.GetComponent<Text>() ?? go.AddComponent<Text>();
             txt.font = _nativeFont;
-            txt.fontSize = 22;
+            txt.fontSize = Mathf.Max(34, Mathf.RoundToInt(_nativeButtonFontSize * 0.76f));
             txt.alignment = TextAnchor.UpperLeft;
-            txt.color = new Color(0.92f, 0.93f, 0.95f, 0.78f);
+            txt.color = new Color(0.94f, 0.95f, 0.97f, 0.88f);
             txt.horizontalOverflow = HorizontalWrapMode.Overflow;
             txt.verticalOverflow = VerticalWrapMode.Overflow;
             txt.raycastTarget = false;
@@ -1711,6 +1737,11 @@ namespace BetterTogether.UI
             foreach (var sel in go.GetComponentsInChildren<MenuSelectable>(true))
             {
                 if (sel == null) continue;
+                if (sel.descriptionText != null)
+                {
+                    DestroyImmediate(sel.descriptionText.gameObject);
+                    sel.descriptionText = null;
+                }
                 MenuSelectableEventTriggerField?.SetValue(sel, null);
                 MenuSelectableHasCancelField?.SetValue(sel, false);
             }
