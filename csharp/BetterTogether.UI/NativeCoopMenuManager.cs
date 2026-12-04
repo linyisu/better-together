@@ -864,9 +864,15 @@ namespace BetterTogether.UI
             mb.cancelAction = optBtn.cancelAction;
 
             _mainMenuEntry = mb;
-            _mainMenuList = optBtn.GetComponentInParent<MenuButtonList>();
+            _mainMenuList = (ui.mainMenuScreen != null ? ui.mainMenuScreen.GetComponentInChildren<MenuButtonList>(true) : null)
+                ?? optBtn.GetComponentInParent<MenuButtonList>(true);
+
             if (_mainMenuList != null)
+            {
                 InsertEntryIntoList(_mainMenuList, optBtn, mb);
+                MenuButtonList capturedList = _mainMenuList;
+                mb.OnSelected += sel => LastSelectedField?.SetValue(capturedList, sel);
+            }
 
             if (parent is RectTransform prt)
                 LayoutRebuilder.ForceRebuildLayoutImmediate(prt);
@@ -905,9 +911,14 @@ namespace BetterTogether.UI
             NativeTextHelper.SetLabel(clone, NativeTextHelper.T("联机", "MULTIPLAYER"));
 
             _pauseMenuEntry = pmb;
-            _pauseMenuList = ui.pauseMenuScreen.GetComponentInChildren<MenuButtonList>(true);
+            _pauseMenuList = ui.pauseMenuScreen.GetComponentInChildren<MenuButtonList>(true)
+                ?? optPmb.GetComponentInParent<MenuButtonList>(true);
             if (_pauseMenuList != null)
+            {
                 InsertEntryIntoList(_pauseMenuList, optPmb, pmb);
+                MenuButtonList capturedPauseList = _pauseMenuList;
+                pmb.OnSelected += sel => LastSelectedField?.SetValue(capturedPauseList, sel);
+            }
 
             ApplyPauseContainerSpacing(pauseContainer);
             RepairPauseMenuNavigation();
@@ -1187,7 +1198,7 @@ namespace BetterTogether.UI
                 {
                     ui.mainMenuScreen.interactable = false;
                     ui.mainMenuScreen.blocksRaycasts = false;
-                    yield return StartCoroutine(ui.FadeOutCanvasGroup(ui.mainMenuScreen));
+                    yield return StartCoroutine(ui.FadeOutCanvasGroup(ui.mainMenuScreen, true));
                 }
             }
             else if (ui.pauseMenuScreen != null)
@@ -1298,7 +1309,8 @@ namespace BetterTogether.UI
 
             if (_openedFromPause)
             {
-                // Set PauseMenu's lastSelected to _pauseMenuEntry BEFORE GoToPauseMenu so DoSelect highlights "联机" directly!
+                if (_pauseMenuList == null && ui.pauseMenuScreen != null)
+                    _pauseMenuList = ui.pauseMenuScreen.GetComponentInChildren<MenuButtonList>(true);
                 if (_pauseMenuList != null && _pauseMenuEntry != null)
                     LastSelectedField?.SetValue(_pauseMenuList, _pauseMenuEntry);
 
@@ -1307,8 +1319,8 @@ namespace BetterTogether.UI
             }
             else
             {
-                // Set MainMenuList's lastSelected to _mainMenuEntry BEFORE GoToMainMenu so MenuButtonList.DoSelect
-                // highlights "联机" immediately on frame 0 (zero jump from "开始游戏" to "联机"!)
+                if (_mainMenuList == null && ui.mainMenuScreen != null)
+                    _mainMenuList = ui.mainMenuScreen.GetComponentInChildren<MenuButtonList>(true);
                 if (_mainMenuList != null && _mainMenuEntry != null)
                     LastSelectedField?.SetValue(_mainMenuList, _mainMenuEntry);
 
