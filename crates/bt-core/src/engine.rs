@@ -1832,6 +1832,18 @@ impl CoopEngine {
                         cloak_hue_shift,
                     });
             }
+            WirePacket::SceneObjectTrigger {
+                scene_id,
+                object_key,
+                action,
+            } => {
+                self.pending_commands
+                    .push(BridgeCommand::RemoteSceneObjectTrigger {
+                        scene_id,
+                        object_key,
+                        action,
+                    });
+            }
             WirePacket::Hello { .. } | WirePacket::Ping { .. } => {}
         }
     }
@@ -2108,6 +2120,15 @@ fn bridge_event_to_packet(event: BridgeEvent, host_id: PlayerId) -> Option<WireP
         BridgeEvent::SetLocalAppearance { cloak_hue_shift } => {
             WirePacket::PlayerAppearance { cloak_hue_shift }
         }
+        BridgeEvent::LocalSceneObjectTrigger {
+            scene_id,
+            object_key,
+            action,
+        } => WirePacket::SceneObjectTrigger {
+            scene_id,
+            object_key,
+            action,
+        },
     })
 }
 

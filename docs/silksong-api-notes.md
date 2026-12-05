@@ -77,7 +77,8 @@
 | 目标类 | 方法 / 字段 | 所在 DLL | 说明 |
 |---|---|---|---|
 | `FsmState` | `ActivateActions(int)` | `PlayMaker.dll` | 同步 SceneOwner FSM 状态切换 |
-| `HealthManager` | `TakeDamage(HitInstance)`、`Die(8参重载)` | `Assembly-CSharp.dll` | 伤害权威与多人血量缩放 |
+| `HealthManager` | `Awake()`、`OnEnable()`、`Start()`、`TakeDamage(HitInstance)`、`Die(8参重载)`、`SendDeathEvent()`、字段 `evasionByHitRemaining` / `sendDamageTo` | `Assembly-CSharp.dll` | 伤害权威与多人血量缩放；`Awake()` 捕获不可变初始出生坐标 + 层级路径以保证跨机 `EntityId` 一致；Non-Owner 利用原版 `HitInstance.NonLethal = true` + 临时托底血量保留本地受击/回丝/下劈弹跳手感且防止提前假死；SceneOwner 收到远程伤害时重置 `evasionByHitRemaining = -1f` 防同帧吞刀、以攻击者替身为 `Source` 修正方向格挡、并必须广播 `LocalEnemyDie` |
+| `HeroController` | `NailHitEnemy(HealthManager, HitInstance)`、`SilkGain(HitInstance)` | `Assembly-CSharp.dll` | SceneOwner 代执行客机转发的远程伤害时屏蔽这两处，防止房主获得幽灵回丝/后坐力 |
 | `BattleScene` | `StartBattle()`、`WaveEnd()`、字段 `started` / `completed` | `Assembly-CSharp.dll` | 车轮战波次同步 |
 | `AlertRange` | `IsHeroInRange()` | `Assembly-CSharp.dll` | 允许远程替身触发警戒 |
 | `LineOfSightDetector` | `get_CanSeeHero()` | `Assembly-CSharp.dll` | 允许远程替身触发视线 |
@@ -110,6 +111,11 @@
 - **音效**：`AudioSource.PlayOneShot(AudioClip, float)`（`UnityEngine.AudioModule.dll`）
 - **原版 UI 菜单**：`UIManager.Start/SceneInit/UIGoBack/UILeaveOptionsMenu/ContinueGame`、`MainMenuOptions.ConfigureNavigation`、`MenuButtonList.SetupActive`（字段 `entries`、`lastSelected`）、`PauseMenuButton.OnSubmit`（字段 `flashEffect`）、`MenuOptionHorizontal.UpdateSetting`、`MenuSelectable.OnCancel/ForceDeselect/PlaySubmitSound/PlayCancelSound`（字段 `eventTrigger`、`hasCancelEventTrigger`）、`MenuPreventDeselect.OnCancel`。
   - 注意：原版菜单文字大多使用 `UnityEngine.UI.Text`（`UnityEngine.Font`），游戏内早期可能没有带有效材质的 `TMP_FontAsset`，世界空间文本（如队友头顶名牌）应先查 `TMP_Text.fontSharedMaterial ?? font.material`，再回退到 `UIManager` 的本地化 `Font` + `TextMesh`。
+- **世界机关、藤蔓门与可破坏物 (`PersistentItem.cs`、`Breakable.cs`、`Lever.cs`、`Lever_tk2d.cs`、`Gate.cs`、`UnlockablePropBase.cs`、`VariableExtensionsGeneric.cs`)**：
+  - **延迟落盘机制**：`PersistentItem<T>` 在 `Awake()` 订阅 `GameManager.SavePersistentObjects += SaveState`。绝大多数机关与可破坏门（`Breakable`、`Lever`、`Lever_tk2d`、`Gate`、`PersistentActivator`、`BellBench` 等 50+ 类）在被破坏或激活瞬间仅修改内存字段（`isBroken` / `activated`），直到切房调用 `SaveLevelState()` 才写入 `SceneData.PersistentBools`。因此联机触发瞬间需主动调用 `persistent.SaveState()` 立即广播。
+  - **接收端活体刷新**：`PersistentItem<T>` 仅在进房 `Start()` 读取一次 `SceneData`；收到远程 `PersistentBool` / `PersistentInt` 后，需对当前房间内匹配 `ItemData.ID` 的活体 `PersistentBoolItem` / `PersistentIntItem` 调用公开方法 `PreSetup()`（重跑 `Start()` 触发全部 `OnSetSaveState` 与 `SetValueOnFSM` 回调）。
+  - **绕过 `PlayerData.SetBool` 的反射写入**：`Lever.Hit` 与 `PersistentPressurePlate.Activate` 通过 `GenericVariableExtension.VariableExtensionsGeneric.SetVariable(object, string, object, Type)` 直接反射改写 `PlayerData` 字段，必须补 Hook 该方法才能即时同步。
+  - **非持久化同房机关同步（Protocol v4 `SceneObjectTrigger`）**：序章藤蔓门等未挂载 `PersistentBoolItem` 的 `Breakable` / `BreakableObject` / `BreakableInfectedVine` / `BreakablePole` / `Gate` 通过「层级名路径 + 0.5 单位量化坐标」生成稳定 `object_key`，由房主 `RoomState::SceneAuthority.triggered_objects` 转发同房并重放给后进房玩家（房间清空时自动清除，完美匹配原版重置语义）。
 
 ---
 

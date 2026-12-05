@@ -82,6 +82,7 @@ namespace BetterTogether.Bridge
         public VfxSyncBridge VfxSync { get; private set; } = null!;
         public EnemySyncBridge EnemySync { get; private set; } = null!;
         public WorldSaveSyncBridge WorldSaveSync { get; private set; } = null!;
+        public WorldContraptionBridge Contraptions { get; private set; } = null!;
         public AudioAndMapBridge AudioAndMap { get; private set; } = null!;
         public OffscreenIndicatorOverlay OffscreenIndicators { get; private set; } = null!;
 
@@ -152,6 +153,7 @@ namespace BetterTogether.Bridge
             VfxSync = new VfxSyncBridge(this);
             EnemySync = new EnemySyncBridge(this);
             WorldSaveSync = new WorldSaveSyncBridge(this);
+            Contraptions = new WorldContraptionBridge(this);
             AudioAndMap = new AudioAndMapBridge(this);
             OffscreenIndicators = new OffscreenIndicatorOverlay(this);
 
@@ -475,6 +477,7 @@ namespace BetterTogether.Bridge
             VfxSync.Reset();
             EnemySync.Reset();
             WorldSaveSync.ResetSessionOnly();
+            Contraptions.Reset();
             AudioAndMap.Reset();
             OffscreenIndicators.Reset();
         }
@@ -890,7 +893,7 @@ namespace BetterTogether.Bridge
                     return false;
 
                 case BridgeCommandKind.ApplyEnemyDamage:
-                    EnemySync.HandleRemoteDamage(cmd.Damage);
+                    EnemySync.HandleRemoteDamage(cmd.PlayerId, cmd.Damage);
                     return false;
 
                 case BridgeCommandKind.RemoteEnemyHp:
@@ -954,6 +957,10 @@ namespace BetterTogether.Bridge
 
                 case BridgeCommandKind.PeerAppearanceUpdated:
                     PlayerSync.HandleRemoteAppearance(cmd.PlayerId, cmd.FloatA);
+                    return false;
+
+                case BridgeCommandKind.RemoteSceneObjectTrigger:
+                    Contraptions.HandleRemoteSceneObjectTrigger(cmd.SceneId, cmd.TextA, cmd.ByteA);
                     return false;
 
                 default:

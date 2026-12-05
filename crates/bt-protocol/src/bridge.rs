@@ -159,6 +159,12 @@ pub enum BridgeEvent {
     SetLocalAppearance {
         cloak_hue_shift: f32,
     },
+    /// Local contraption / breakable triggered in the current scene (vine doors, levers, gates).
+    LocalSceneObjectTrigger {
+        scene_id: SceneId,
+        object_key: String,
+        action: u8,
+    },
 }
 
 /// Interpolated 2D pose output calculated in Rust for a remote player or enemy.
@@ -375,6 +381,12 @@ pub enum BridgeCommand {
     PeerAppearanceUpdated {
         player_id: PlayerId,
         cloak_hue_shift: f32,
+    },
+    /// Apply a remote contraption / breakable trigger in the current scene.
+    RemoteSceneObjectTrigger {
+        scene_id: SceneId,
+        object_key: String,
+        action: u8,
     },
 }
 

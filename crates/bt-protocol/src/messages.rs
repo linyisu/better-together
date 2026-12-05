@@ -7,7 +7,8 @@ use crate::ids::{NetEntityId, PlayerId, SceneId, VfxInstanceId};
 /// by the receiver); small unreliable packets are coalesced into `WirePacket::Batch` datagrams.
 /// v3: Adds `PeerIdentity` (stable `player_key` + `mod_version`), `RoomRulesSync` (host gameplay
 /// rules), and `UploadPlayerProfile` (zstd-compressed per-player persistent save delta).
-pub const PROTOCOL_VERSION: u16 = 3;
+/// v4: Adds `SceneObjectTrigger` for real-time contraption/breakable sync with late-entry replay.
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// ALPN identifier negotiated over QUIC / iroh.
 pub const ALPN: &[u8] = b"better-together/silksong/1";
@@ -366,6 +367,13 @@ pub enum WirePacket {
     PlayerAppearance {
         cloak_hue_shift: f32,
     },
+    /// Reliable same-scene contraption / breakable trigger (vine doors, breakable walls,
+    /// levers, gates, pressure plates) with Host replay for late scene entrants.
+    SceneObjectTrigger {
+        scene_id: SceneId,
+        object_key: String,
+        action: u8,
+    },
 }
 
 impl WirePacket {
@@ -411,7 +419,8 @@ impl WirePacket {
             | Self::EnemyDie { scene_id, .. }
             | Self::BattleWave { scene_id, .. }
             | Self::PlayerSparHit { scene_id, .. }
-            | Self::PlayerAudio { scene_id, .. } => {
+            | Self::PlayerAudio { scene_id, .. }
+            | Self::SceneObjectTrigger { scene_id, .. } => {
                 let effective = if *scene_id == SceneId::NONE {
                     sender_scene
                 } else {

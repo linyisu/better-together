@@ -518,6 +518,9 @@ namespace BetterTogether.Bridge.Sync
                             PlayerData.instance.SetInt(flag.Key, flag.IntValue);
                         break;
                 }
+
+                // Immediately refresh live doors/vines/levers/gates already loaded in the current scene!
+                _runtime.Contraptions.ApplyRemoteWorldFlag(flag);
             }
             catch { }
             finally

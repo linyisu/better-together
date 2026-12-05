@@ -162,6 +162,7 @@ namespace BetterTogether.Native
         SyncRoomRules = 25,
         UploadPlayerProfile = 26,
         SetLocalAppearance = 27,
+        LocalSceneObjectTrigger = 28,
     }
 
     /// <summary>
@@ -205,6 +206,7 @@ namespace BetterTogether.Native
         ApplyRoomRules = 33,
         SaveGuestProfile = 34,
         PeerAppearanceUpdated = 35,
+        RemoteSceneObjectTrigger = 36,
     }
 
     public struct SteamOutboundFrame
@@ -236,6 +238,7 @@ namespace BetterTogether.Native
         public float FloatD;
         public float FloatE;
         public bool BoolA;
+        public byte ByteA;
         public byte[]? Bytes;
     }
 
@@ -269,6 +272,7 @@ namespace BetterTogether.Native
         public float FloatD;
         public float FloatE;
         public bool BoolA;
+        public byte ByteA;
         public byte[]? Bytes;
     }
 
@@ -443,6 +447,11 @@ namespace BetterTogether.Native
                     break;
                 case BridgeEventKind.SetLocalAppearance:
                     w.WriteF32(ev.FloatA);
+                    break;
+                case BridgeEventKind.LocalSceneObjectTrigger:
+                    w.WriteVarUInt32(ev.SceneId);
+                    w.WriteString(ev.TextA);
+                    w.WriteU8(ev.ByteA);
                     break;
                 default:
                     throw new InvalidDataException($"Unknown BridgeEventKind: {ev.Kind}");
@@ -687,6 +696,11 @@ namespace BetterTogether.Native
                 case BridgeCommandKind.PeerAppearanceUpdated:
                     cmd.PlayerId = r.ReadVarUInt32();
                     cmd.FloatA = r.ReadF32();
+                    break;
+                case BridgeCommandKind.RemoteSceneObjectTrigger:
+                    cmd.SceneId = r.ReadVarUInt32();
+                    cmd.TextA = r.ReadString();
+                    cmd.ByteA = r.ReadU8();
                     break;
                 default:
                     throw new InvalidDataException($"Unknown BridgeCommandKind: {kind}");

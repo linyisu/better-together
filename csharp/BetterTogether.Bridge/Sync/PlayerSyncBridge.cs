@@ -89,6 +89,7 @@ namespace BetterTogether.Bridge.Sync
                 _lastSceneName = sceneName;
                 _runtime.Session.CurrentSceneName = sceneName;
                 _runtime.Session.CurrentSceneId = NativeEngine.ComputeSceneId(sceneName);
+                _runtime.Contraptions.OnLocalSceneChanged(_runtime.Session.CurrentSceneId);
                 RefreshHeroCache();
                 RefreshAvatarVisibilities();
 

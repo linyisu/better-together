@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq.Expressions;
 using System.Reflection;
+using BetterTogether.Bridge.Sync;
 using GlobalEnums;
 using HarmonyLib;
 using HutongGames.PlayMaker;
@@ -20,13 +21,30 @@ namespace BetterTogether.Bridge.Patches
         }
     }
 
+    /// <summary>
+    /// Always captures every HealthManager's immutable spawn position and hierarchy path at Awake()
+    /// (even before a co-op session begins), so Host and Guest always compute identical EntityIds
+    /// regardless of enemy movement or room entry order.
+    /// </summary>
+    [HarmonyPatch(typeof(HealthManager), "Awake")]
+    internal static class EnemyAwakeCapturePatch
+    {
+        private static void Postfix(HealthManager __instance)
+        {
+            if (__instance == null) return;
+            EnemySyncBridge.CaptureSpawnInfo(__instance);
+        }
+    }
+
     [HarmonyPatch(typeof(HealthManager), "OnEnable")]
     internal static class EnemyOnEnableRegisterPatch
     {
         private static void Postfix(HealthManager __instance)
         {
+            if (__instance == null) return;
+            EnemySyncBridge.CaptureSpawnInfo(__instance);
             var rt = BridgeRuntime.Instance;
-            if (rt == null || !rt.Session.IsActive || __instance == null) return;
+            if (rt == null || !rt.Session.IsActive) return;
             rt.EnemySync.RegisterEnemy(__instance);
         }
     }
@@ -36,8 +54,10 @@ namespace BetterTogether.Bridge.Patches
     {
         private static void Postfix(HealthManager __instance)
         {
+            if (__instance == null) return;
+            EnemySyncBridge.CaptureSpawnInfo(__instance);
             var rt = BridgeRuntime.Instance;
-            if (rt == null || !rt.Session.IsActive || __instance == null) return;
+            if (rt == null || !rt.Session.IsActive) return;
             rt.EnemySync.RegisterEnemy(__instance);
         }
     }
@@ -45,18 +65,43 @@ namespace BetterTogether.Bridge.Patches
     [HarmonyPatch(typeof(HealthManager), "TakeDamage")]
     internal static class EnemyTakeDamagePatch
     {
-        private static bool Prefix(HealthManager __instance, ref HitInstance hitInstance)
+        private static bool Prefix(HealthManager __instance, ref HitInstance hitInstance, out EnemyTakeDamageState __state)
         {
+            __state = default;
             var rt = BridgeRuntime.Instance;
             if (rt == null || !rt.Session.IsActive) return true;
-            return rt.EnemySync.ShouldAllowLocalDamageAndScale(__instance, ref hitInstance);
+            return rt.EnemySync.OnBeforeTakeDamage(__instance, ref hitInstance, out __state);
         }
 
-        private static void Postfix(HealthManager __instance)
+        private static void Postfix(HealthManager __instance, EnemyTakeDamageState __state)
         {
             var rt = BridgeRuntime.Instance;
             if (rt == null || !rt.Session.IsActive) return;
-            rt.EnemySync.OnOwnerHealthChanged(__instance);
+            rt.EnemySync.OnAfterTakeDamage(__instance, __state);
+        }
+    }
+
+    /// <summary>
+    /// Prevents SceneOwner's local Hornet from receiving phantom silk, recoil, or pogo bounce
+    /// when applying a remote teammate's forwarded hit to an enemy.
+    /// </summary>
+    [HarmonyPatch(typeof(HeroController), nameof(HeroController.NailHitEnemy),
+        new[] { typeof(HealthManager), typeof(HitInstance) })]
+    internal static class SuppressRemoteHitNailFeedbackPatch
+    {
+        private static bool Prefix()
+        {
+            return !EnemySyncBridge.IsApplyingRemoteDamage;
+        }
+    }
+
+    [HarmonyPatch(typeof(HeroController), nameof(HeroController.SilkGain),
+        new[] { typeof(HitInstance) })]
+    internal static class SuppressRemoteHitSilkGainPatch
+    {
+        private static bool Prefix()
+        {
+            return !EnemySyncBridge.IsApplyingRemoteDamage;
         }
     }
 
@@ -72,6 +117,17 @@ namespace BetterTogether.Bridge.Patches
         typeof(bool),
     })]
     internal static class EnemyDiePatch
+    {
+        private static void Postfix(HealthManager __instance)
+        {
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.EnemySync.OnLocalEnemyDied(__instance);
+        }
+    }
+
+    [HarmonyPatch(typeof(HealthManager), nameof(HealthManager.SendDeathEvent))]
+    internal static class EnemySendDeathEventPatch
     {
         private static void Postfix(HealthManager __instance)
         {

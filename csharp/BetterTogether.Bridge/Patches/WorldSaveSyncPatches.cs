@@ -138,4 +138,30 @@ namespace BetterTogether.Bridge.Patches
             rt.WorldSaveSync.EmitPlayerDataInt(intName, value);
         }
     }
+
+    /// <summary>
+    /// Catches Silksong contraptions (e.g. `Lever.Hit`, `PersistentPressurePlate.Activate`) that
+    /// mutate `PlayerData` via `VariableExtensionsGeneric.SetVariable(fieldName, value)` instead of
+    /// `PlayerData.SetBool` / `PlayerData.SetInt`.
+    /// </summary>
+    [HarmonyPatch(typeof(GenericVariableExtension.VariableExtensionsGeneric),
+        nameof(GenericVariableExtension.VariableExtensionsGeneric.SetVariable),
+        new[] { typeof(object), typeof(string), typeof(object), typeof(Type) })]
+    internal static class PlayerDataSetVariablePatch
+    {
+        private static void Postfix(object obj, string fieldName, object value)
+        {
+            if (obj == null || string.IsNullOrEmpty(fieldName)) return;
+            var pd = PlayerData.instance;
+            if (pd == null || !ReferenceEquals(obj, pd)) return;
+
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+
+            if (value is bool b)
+                rt.WorldSaveSync.EmitPlayerDataBool(fieldName, b);
+            else if (value is int n)
+                rt.WorldSaveSync.EmitPlayerDataInt(fieldName, n);
+        }
+    }
 }

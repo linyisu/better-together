@@ -11,6 +11,9 @@ pub struct SceneAuthority {
     pub owner_id: PlayerId,
     pub dead_entities: HashSet<NetEntityId>,
     pub battle_waves: HashMap<String, i32>,
+    /// Triggered contraptions / breakables in this active scene (replayed to late entrants,
+    /// cleared when the scene empties to match Silksong's non-persistent reset behavior).
+    pub triggered_objects: BTreeMap<String, u8>,
 }
 
 /// Outbound packet produced by `RoomState` to be sent to specific peers.
@@ -276,6 +279,11 @@ impl RoomState {
             } else {
                 // Send current owner + dead enemies + battle waves to the newly entered peer
                 let packet = build_scene_owner_packet(scene_id, entry);
+                let replay_triggers: Vec<(String, u8)> = entry
+                    .triggered_objects
+                    .iter()
+                    .map(|(k, &a)| (k.clone(), a))
+                    .collect();
                 dispatches.push(RoomDispatch {
                     targets: vec![player_id],
                     envelope: WireEnvelope {
@@ -283,6 +291,19 @@ impl RoomState {
                         packet,
                     },
                 });
+                for (object_key, action) in replay_triggers {
+                    dispatches.push(RoomDispatch {
+                        targets: vec![player_id],
+                        envelope: WireEnvelope {
+                            sender: PlayerId::NONE,
+                            packet: WirePacket::SceneObjectTrigger {
+                                scene_id,
+                                object_key,
+                                action,
+                            },
+                        },
+                    });
+                }
             }
         }
 
@@ -342,6 +363,24 @@ impl RoomState {
                         .or_default()
                         .battle_waves
                         .insert(battle_object_name.clone(), stored);
+                }
+            }
+            WirePacket::SceneObjectTrigger {
+                scene_id,
+                ref object_key,
+                action,
+            } => {
+                let eff = if scene_id == SceneId::NONE {
+                    self.peer_scene(sender)
+                } else {
+                    scene_id
+                };
+                if eff != SceneId::NONE && !object_key.is_empty() {
+                    self.scenes
+                        .entry(eff)
+                        .or_default()
+                        .triggered_objects
+                        .insert(object_key.clone(), action);
                 }
             }
             _ => {}
@@ -418,9 +457,10 @@ impl RoomState {
         entry.owner_id = next_owner;
 
         if !next_owner.is_valid() {
-            // Scene is now empty; clear transient dead-enemy/wave records
+            // Scene is now empty; clear transient dead-enemy/wave/contraption records
             entry.dead_entities.clear();
             entry.battle_waves.clear();
+            entry.triggered_objects.clear();
             return None;
         }
 
@@ -549,5 +589,62 @@ mod tests {
         assert!(room
             .accept_hello(PROTOCOL_VERSION, "1234", "B".into(), 0)
             .is_err());
+    }
+
+    #[test]
+    fn scene_object_trigger_replays_to_late_entrants_and_clears_when_empty() {
+        let mut room = RoomState::new("Test", "", "Host", 4);
+        let (p2, _) = room
+            .accept_hello(PROTOCOL_VERSION, "", "Guest".into(), 100)
+            .unwrap();
+        let scene = SceneId::from_name("Tut_01");
+        let other = SceneId::from_name("Tut_02");
+
+        // Host enters Tut_01 and breaks a vine door
+        let _ = room.handle_scene_change(PlayerId::HOST, "Tut_01".into(), scene);
+        let d_break = room.route_packet(
+            PlayerId::HOST,
+            WirePacket::SceneObjectTrigger {
+                scene_id: scene,
+                object_key: "Doors/Vine_Door@24,8".into(),
+                action: 0,
+            },
+            150,
+        );
+        // Nobody else in scene yet -> no live dispatch, but recorded in SceneAuthority
+        assert!(d_break.is_empty());
+
+        // Guest enters Tut_01 -> receives SceneOwnerChanged AND replayed SceneObjectTrigger!
+        let d_join = room.handle_scene_change(p2, "Tut_01".into(), scene);
+        assert!(d_join.iter().any(|d| d.targets == vec![p2]
+            && matches!(
+                &d.envelope.packet,
+                WirePacket::SceneObjectTrigger { scene_id, object_key, action }
+                    if *scene_id == scene && object_key == "Doors/Vine_Door@24,8" && *action == 0
+            )));
+
+        // Guest pulls a lever while both are in Tut_01 -> forwarded live to Host
+        let d_lever = room.route_packet(
+            p2,
+            WirePacket::SceneObjectTrigger {
+                scene_id: scene,
+                object_key: "Gates/Lever_01@60,12".into(),
+                action: 1,
+            },
+            200,
+        );
+        assert_eq!(d_lever.len(), 1);
+        assert_eq!(d_lever[0].targets, vec![PlayerId::HOST]);
+
+        // Both leave Tut_01 -> transient triggered_objects cleared
+        let _ = room.handle_scene_change(PlayerId::HOST, "Tut_02".into(), other);
+        let _ = room.handle_scene_change(p2, "Tut_02".into(), other);
+
+        // Re-entering Tut_01 -> no stale replay
+        let d_reenter = room.handle_scene_change(p2, "Tut_01".into(), scene);
+        assert!(!d_reenter.iter().any(|d| matches!(
+            d.envelope.packet,
+            WirePacket::SceneObjectTrigger { .. }
+        )));
     }
 }

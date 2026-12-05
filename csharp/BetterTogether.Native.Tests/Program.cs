@@ -442,6 +442,50 @@ static class Program
         if (!gotIdentity || !gotProfile || !gotRules || !gotAppearance)
             throw new Exception($"Protocol v3 roundtrip failed: id={gotIdentity} profile={gotProfile} rules={gotRules} appearance={gotAppearance}");
 
-        Console.WriteLine("[PASS] Live DirectLan TCP PeerNotice + HostSaveData + Protocol v3 Identity/Rules/Profile roundtrip");
+        // 4. Protocol v4: SceneObjectTrigger (Host breaks vine door before Guest enters -> replayed on Guest entry!)
+        uint tutScene = NativeEngine.ComputeSceneId("Tut_01");
+        host.PushEvents(new[]
+        {
+            new BridgeEvent { Kind = BridgeEventKind.LocalSceneChanged, TextA = "Tut_01" },
+            new BridgeEvent
+            {
+                Kind = BridgeEventKind.LocalSceneObjectTrigger,
+                SceneId = tutScene,
+                TextA = "Doors/Vine_Door@24,8",
+                ByteA = 0,
+            },
+        });
+        for (ulong step = 260; step < 275; step++)
+        {
+            ulong now = step * 16;
+            host.Tick(now, hostCmds);
+            client.Tick(now, clientCmds);
+            Thread.Sleep(5);
+        }
+
+        client.PushEvents(new[] { new BridgeEvent { Kind = BridgeEventKind.LocalSceneChanged, TextA = "Tut_01" } });
+        bool gotReplayedVineBreak = false;
+        for (ulong step = 275; step < 330; step++)
+        {
+            ulong now = step * 16;
+            host.Tick(now, hostCmds);
+            client.Tick(now, clientCmds);
+            foreach (var c in clientCmds)
+            {
+                if (c.Kind == BridgeCommandKind.RemoteSceneObjectTrigger &&
+                    c.SceneId == tutScene &&
+                    c.TextA == "Doors/Vine_Door@24,8" &&
+                    c.ByteA == 0)
+                {
+                    gotReplayedVineBreak = true;
+                }
+            }
+            if (gotReplayedVineBreak) break;
+            Thread.Sleep(5);
+        }
+        if (!gotReplayedVineBreak)
+            throw new Exception("Protocol v4 SceneObjectTrigger late-entry replay failed");
+
+        Console.WriteLine("[PASS] Live DirectLan TCP PeerNotice + HostSaveData + Protocol v4 Identity/Rules/Profile/Contraptions roundtrip");
     }
 }
