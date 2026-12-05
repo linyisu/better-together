@@ -120,9 +120,9 @@ sprite.SetFloat(PoisonTintBase.HueShiftPropId, hueShift); // "_HueShift", 范围
 
 ---
 
-## 五、推荐落地顺序
+## 五、落地进度
 
-1. **阶段 1（基线整理 + P0）**：清理合并当前 Rust `BatchingTransport` 改动，验证名牌字体回退修复与启动版本日志。
-2. **阶段 2（核心开荒闭环）**：落地 Protocol v3（`PeerIdentity`、`RoomRulesSync`、`UploadPlayerProfile`）+ MC 式房主侧车持久化档案。
-3. **阶段 3（视觉辨识与导航）**：落地大地图/快捷地图免指南针实时队友标记 + 程序化大黄蜂斗篷换色 + 同图边缘方向箭头。
-4. **阶段 4（长时联机韧性）**：后台无感断线重连 + 队友动态轻提示与一键跟进热键。
+1. **阶段 1（基线整理 + P0）— ✅ 已完成**：修复多发送者 `Batch` 串号、旧动画重发覆盖、1200B 预算前置校验与 FFI clamp 安全，落地名牌原生字体回退与启动版本日志。
+2. **阶段 2（核心开荒闭环）— ✅ 已完成**：落地 Protocol v3（`PeerIdentity`、`RoomRulesSync`、`UploadPlayerProfile`）+ MC 式房主侧车持久化档案（`better_together/slot_<N>/players/<player_key>.json`，坐长椅/每 30 秒/断连自动增量保存，再进房克隆合并）。
+3. **阶段 3（视觉辨识与导航）— ✅ 已完成**：落地免指南针大地图/快捷地图实时队友标记（配色图标 + 名字）、原生 `CAN_HUESHIFT` 程序化 8 色斗篷换色（全房间实时同步 + 原版设置页切换）、同图屏幕边缘方向箭头与距离提示。
+4. **阶段 4（长时联机韧性）— 待开发**：后台无感断线重连 + 队友动态轻提示与一键跟进热键。
