@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using BetterTogether.Native;
 using GlobalEnums;
 using TMPro;
@@ -69,6 +70,12 @@ namespace BetterTogether.Bridge.Sync
         private static readonly Dictionary<ToolCrestId, ToolCrest> CrestCache =
             new Dictionary<ToolCrestId, ToolCrest>();
         private static readonly List<ToolCrest> AllDiscoveredCrests = new List<ToolCrest>(12);
+        private static readonly Dictionary<string, tk2dSpriteAnimationClip?> FallbackClipCache =
+            new Dictionary<string, tk2dSpriteAnimationClip?>(64);
+        private static readonly HashSet<string> LoggedMissingClips = new HashSet<string>(16);
+        private static readonly FieldInfo? WindyAnimLibField =
+            typeof(HeroAnimationController).GetField("windyAnimLib", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static tk2dSpriteAnimation? _cachedWindyAnimLib;
         private static TMP_FontAsset? _cachedGameTmpFont;
         private static AudioClip? _cachedClashClip;
         private static Material? _cachedSparkMat;
@@ -133,6 +140,9 @@ namespace BetterTogether.Bridge.Sync
             {
                 _sprite = gameObject.AddComponent<tk2dSprite>();
                 _sprite.SetSprite(heroSprite.Collection, heroSprite.spriteId);
+                _sprite.scale = heroSprite.scale;
+                _sprite.FlipX = heroSprite.FlipX;
+                _sprite.FlipY = heroSprite.FlipY;
                 _sprite.color = _baseSpriteColor;
                 _sprite.SortingOrder = heroSprite.SortingOrder;
             }
@@ -166,7 +176,7 @@ namespace BetterTogether.Bridge.Sync
                 1f);
             transform.localScale = _baseScale;
 
-            CacheCrestLibraries();
+            CacheCrestLibraries(templateHero);
             CloneVisualSubtree(templateHero.transform);
             BuildSparringHitbox(templateHero);
             BuildNativeTmpNameplate(templateHero);
@@ -212,6 +222,31 @@ namespace BetterTogether.Bridge.Sync
         {
             if (_animator == null || string.IsNullOrEmpty(clipName)) return;
 
+            tk2dSpriteAnimationClip? clip = ResolveHeroClip(clipName, crest);
+            if (clip == null)
+            {
+                if (LoggedMissingClips.Add(clipName))
+                {
+                    BridgeRuntime.Instance?.Log?.LogWarning(
+                        $"RemotePlayerAvatar #{PlayerId}: could not resolve animation clip '{clipName}' (crest={crest})");
+                }
+                return;
+            }
+
+            float effectiveFps = fps > 0.01f ? fps : Mathf.Max(1f, clip.fps);
+            // Match tk2dSpriteAnimator.PlayFromFrame's +0.001f epsilon so IEEE float rounding never drops a frame.
+            float startTime = startFrame > 0 ? (startFrame + 0.001f) / effectiveFps : 0f;
+            float overrideFps = fps > 0.01f ? fps : tk2dSpriteAnimator.DefaultFps;
+
+            // Stop first so genuine restarts (e.g. consecutive needle slashes) replay cleanly from frame 0.
+            // (Redundant EveryFrame no-op calls are already filtered at the source by HeroAnimatorPatch.Prefix.)
+            if (_animator.CurrentClip == clip)
+                _animator.Stop();
+            _animator.Play(clip, startTime, overrideFps);
+        }
+
+        private tk2dSpriteAnimationClip? ResolveHeroClip(string clipName, ToolCrestId crest)
+        {
             tk2dSpriteAnimationClip? clip = null;
             if (crest != ToolCrestId.Unknown && CrestCache.TryGetValue(crest, out ToolCrest? toolCrest) &&
                 toolCrest != null && toolCrest.HeroConfig != null)
@@ -219,11 +254,14 @@ namespace BetterTogether.Bridge.Sync
                 clip = toolCrest.HeroConfig.GetAnimationClip(clipName);
             }
 
-            if (clip == null)
+            if (clip == null && _animator != null)
                 clip = _animator.GetClipByName(clipName);
+
+            if (clip == null && _cachedWindyAnimLib != null)
+                clip = _cachedWindyAnimLib.GetClipByName(clipName);
+
             if (clip == null)
             {
-                // Fallback: search dynamically discovered Silksong crests (handles Hunter v1/v2/Cursed/DLC crests)
                 for (int i = 0; i < AllDiscoveredCrests.Count; i++)
                 {
                     var c = AllDiscoveredCrests[i];
@@ -234,15 +272,32 @@ namespace BetterTogether.Bridge.Sync
                     }
                 }
             }
-            if (clip == null) return;
 
-            float effectiveFps = fps > 0.01f ? fps : Mathf.Max(1f, clip.fps);
-            float startTime = startFrame > 0 ? startFrame / effectiveFps : 0f;
-            float overrideFps = fps > 0.01f ? fps : tk2dSpriteAnimator.DefaultFps;
-            // Stop first so repeated identical clips (e.g. consecutive needle slashes) restart cleanly.
-            if (_animator.CurrentClip == clip)
-                _animator.Stop();
-            _animator.Play(clip, startTime, overrideFps);
+            if (clip == null)
+            {
+                if (FallbackClipCache.TryGetValue(clipName, out var cached))
+                    return cached;
+
+                try
+                {
+                    var libs = Resources.FindObjectsOfTypeAll<tk2dSpriteAnimation>();
+                    for (int i = 0; i < libs.Length; i++)
+                    {
+                        var lib = libs[i];
+                        if (lib == null) continue;
+                        var candidate = lib.GetClipByName(clipName);
+                        if (candidate != null)
+                        {
+                            clip = candidate;
+                            break;
+                        }
+                    }
+                }
+                catch { }
+                FallbackClipCache[clipName] = clip;
+            }
+
+            return clip;
         }
 
         public void ApplySubAnim(string relativePath, string clipName, bool visible, float durationSec)
@@ -267,6 +322,7 @@ namespace BetterTogether.Bridge.Sync
             }
 
             if (entry.Renderer != null) entry.Renderer.enabled = true;
+            entry.Animator.Stop();
             entry.Animator.PlayFromFrame(clip, 0);
             bool isLooping = clip.wrapMode == tk2dSpriteAnimationClip.WrapMode.Loop ||
                              clip.wrapMode == tk2dSpriteAnimationClip.WrapMode.LoopSection ||
@@ -529,6 +585,9 @@ namespace BetterTogether.Bridge.Sync
                 {
                     var sp = mirror.AddComponent<tk2dSprite>();
                     sp.SetSprite(srcSprite.Collection, srcSprite.spriteId);
+                    sp.scale = srcSprite.scale;
+                    sp.FlipX = srcSprite.FlipX;
+                    sp.FlipY = srcSprite.FlipY;
                     sp.color = srcSprite.color;
                     sp.SortingOrder = srcSprite.SortingOrder;
                 }
@@ -642,8 +701,19 @@ namespace BetterTogether.Bridge.Sync
             }
         }
 
-        private static void CacheCrestLibraries()
+        private static void CacheCrestLibraries(HeroController templateHero)
         {
+            if (_cachedWindyAnimLib == null && templateHero != null && WindyAnimLibField != null)
+            {
+                try
+                {
+                    var heroAnimCtrl = templateHero.GetComponent<HeroAnimationController>();
+                    if (heroAnimCtrl != null)
+                        _cachedWindyAnimLib = WindyAnimLibField.GetValue(heroAnimCtrl) as tk2dSpriteAnimation;
+                }
+                catch { }
+            }
+
             if (AllDiscoveredCrests.Count > 0) return;
             try
             {

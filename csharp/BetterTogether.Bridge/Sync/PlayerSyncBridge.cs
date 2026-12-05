@@ -31,6 +31,14 @@ namespace BetterTogether.Bridge.Sync
         private readonly List<(ParticleSystem ps, string path)> _trackedParticleList = new List<(ParticleSystem, string)>(16);
         private readonly Dictionary<uint, float> _avatarRetryAfter = new Dictionary<uint, float>(8);
 
+        // Same-frame deduplication for PlayMaker actions like Tk2dPlayAnimationWait (Play + PlayFromFrame(0))
+        private int _lastMainAnimFrameCount = -1;
+        private string _lastMainAnimClip = string.Empty;
+        private int _lastMainAnimStartFrame = -1;
+        private float _lastMainAnimFps;
+        private int _lastSubAnimFrameCount = -1;
+        private string _lastSubAnimKey = string.Empty;
+
         public HeroController? LocalHero => _cachedHero;
 
         public PlayerSyncBridge(BridgeRuntime runtime)
@@ -49,6 +57,12 @@ namespace BetterTogether.Bridge.Sync
             _trackedParticles.Clear();
             _trackedParticleList.Clear();
             _avatarRetryAfter.Clear();
+            _lastMainAnimFrameCount = -1;
+            _lastMainAnimClip = string.Empty;
+            _lastMainAnimStartFrame = -1;
+            _lastMainAnimFps = 0f;
+            _lastSubAnimFrameCount = -1;
+            _lastSubAnimKey = string.Empty;
         }
 
         public void ForceSendCurrentScene()
@@ -165,6 +179,51 @@ namespace BetterTogether.Bridge.Sync
         public void OnLocalMainAnimPlayed(string clipName, int startFrame, float fps)
         {
             if (!_runtime.Session.IsActive || string.IsNullOrEmpty(clipName)) return;
+
+            int fc = Time.frameCount;
+            if (fc == _lastMainAnimFrameCount &&
+                clipName == _lastMainAnimClip &&
+                startFrame == _lastMainAnimStartFrame &&
+                Mathf.Approximately(fps, _lastMainAnimFps))
+            {
+                return;
+            }
+            _lastMainAnimFrameCount = fc;
+            _lastMainAnimClip = clipName;
+            _lastMainAnimStartFrame = startFrame;
+            _lastMainAnimFps = fps;
+
+            // Flush facing/position immediately when a burst animation (Dash, Harpoon, Slash) begins
+            // after a direction flip so the remote avatar faces the right way on frame 0 of the clip!
+            if (_cachedHero != null)
+            {
+                float scaleX = _cachedHero.transform.localScale.x < 0f ? -1f : 1f;
+                if (scaleX != _lastSentScaleX)
+                {
+                    Vector3 pos = _cachedHero.transform.position;
+                    Vector2 vel = _cachedRb != null ? _cachedRb.linearVelocity : Vector2.zero;
+                    _lastSentPos = new Vector2(pos.x, pos.y);
+                    _lastSentScaleX = scaleX;
+                    _lastMotionSentTime = Time.unscaledTime;
+                    _lastMotionForceTime = _lastMotionSentTime;
+                    _runtime.EnqueueEvent(new BridgeEvent
+                    {
+                        Kind = BridgeEventKind.LocalPlayerMotion,
+                        SceneId = _runtime.Session.CurrentSceneId,
+                        Snapshot = new MotionSnapshot
+                        {
+                            Seq = ++_motionSeq,
+                            TimestampMs = (uint)(Time.unscaledTime * 1000f),
+                            X = pos.x,
+                            Y = pos.y,
+                            Vx = vel.x,
+                            Vy = vel.y,
+                            ScaleX = scaleX,
+                        },
+                    });
+                }
+            }
+
             ToolCrestId crest = DetectCurrentCrest();
 
             _runtime.EnqueueEvent(new BridgeEvent
@@ -183,6 +242,13 @@ namespace BetterTogether.Bridge.Sync
             if (!_runtime.Session.IsActive || _cachedHero == null || string.IsNullOrEmpty(clipName)) return;
             string relPath = RemotePlayerAvatar.GetRelativePath(_cachedHero.transform, animTransform);
             if (string.IsNullOrEmpty(relPath)) return;
+
+            int fc = Time.frameCount;
+            string dedupeKey = relPath + "|" + clipName;
+            if (fc == _lastSubAnimFrameCount && dedupeKey == _lastSubAnimKey)
+                return;
+            _lastSubAnimFrameCount = fc;
+            _lastSubAnimKey = dedupeKey;
 
             _runtime.EnqueueEvent(new BridgeEvent
             {
@@ -337,7 +403,7 @@ namespace BetterTogether.Bridge.Sync
                 string id = PlayerData.instance != null ? PlayerData.instance.CurrentCrestID : string.Empty;
                 return id switch
                 {
-                    "Hunter_v3" or "Hunter" => ToolCrestId.HunterV3,
+                    "Hunter_v3" or "Hunter_v2" or "Hunter" => ToolCrestId.HunterV3,
                     "Reaper" => ToolCrestId.Reaper,
                     "Wanderer" => ToolCrestId.Wanderer,
                     "Warrior" => ToolCrestId.Warrior,
