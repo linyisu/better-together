@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bt_protocol::{ChannelKind, WireEnvelope, WirePacket};
+use bt_protocol::{ChannelKind, PlayerId, WireEnvelope, WirePacket};
 
 use super::{ConnectionPathKind, PeerHandle, Transport, TransportEvent};
 use crate::error::CoreError;
@@ -33,7 +33,9 @@ struct Repeat {
 
 #[derive(Default)]
 struct Outbox {
-    per_peer: HashMap<PeerHandle, Pending>,
+    /// Keyed by `(destination_peer, original_sender)` so Host relaying 3+ players to the same
+    /// destination NEVER merges packets from different senders into one `WireEnvelope.sender`!
+    per_peer: HashMap<(PeerHandle, PlayerId), Pending>,
     repeats: Vec<Repeat>,
     /// Datagrams actually sent on the wire (batches count as one).
     datagrams_sent: u64,
@@ -85,16 +87,20 @@ impl BatchingTransport {
 
         let per_peer = std::mem::take(&mut ob.per_peer);
         let mut sent = 0usize;
-        for (handle, pending) in per_peer {
+        for ((handle, _sender), pending) in per_peer {
             let mut batch: Vec<WireEnvelope> = Vec::with_capacity(pending.items.len());
             let mut bytes = 0usize;
             for (env, len) in pending.items {
-                batch.push(env);
-                bytes += len;
-                if batch.len() >= MAX_BATCH_ITEMS || bytes >= MAX_BATCH_BYTES {
+                // Flush BEFORE pushing if adding this packet would exceed budget or item cap,
+                // guaranteeing every emitted datagram stays safely below MAX_DATAGRAM_BYTES (1200B).
+                if !batch.is_empty()
+                    && (batch.len() >= MAX_BATCH_ITEMS || bytes + len > MAX_BATCH_BYTES)
+                {
                     sent += emit(&*self.inner, &mut ob, handle, &mut batch);
                     bytes = 0;
                 }
+                batch.push(env);
+                bytes += len;
             }
             sent += emit(&*self.inner, &mut ob, handle, &mut batch);
         }
@@ -110,7 +116,8 @@ impl BatchingTransport {
 
 fn queue(ob: &mut Outbox, handle: PeerHandle, env: WireEnvelope) {
     let len = bt_protocol::encode_raw(&env.packet).map(|v| v.len()).unwrap_or(0);
-    let pending = ob.per_peer.entry(handle).or_insert_with(|| Pending {
+    let key = (handle, env.sender);
+    let pending = ob.per_peer.entry(key).or_insert_with(|| Pending {
         items: Vec::new(),
         bytes: 0,
     });
@@ -177,6 +184,10 @@ impl Transport for BatchingTransport {
         let mut ob = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
         queue(&mut ob, handle, envelope.clone());
         if let WirePacket::PlayerAnim { .. } = envelope.packet {
+            // Supersede any older animation repeat for the same (destination, sender) so rapid
+            // combos only repeat the latest animation instead of wasting datagram budget.
+            ob.repeats
+                .retain(|r| !(r.handle == handle && r.envelope.sender == envelope.sender));
             let now = Instant::now();
             ob.repeats.push(Repeat {
                 handle,
@@ -191,7 +202,7 @@ impl Transport for BatchingTransport {
     fn disconnect_peer(&self, handle: PeerHandle, reason: &str) {
         {
             let mut ob = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
-            ob.per_peer.remove(&handle);
+            ob.per_peer.retain(|&(h, _), _| h != handle);
             ob.repeats.retain(|r| r.handle != handle);
         }
         self.inner.disconnect_peer(handle, reason);
@@ -368,5 +379,53 @@ mod tests {
         // After the window expires the repeats stop.
         std::thread::sleep(Duration::from_millis(260));
         assert_eq!(t.flush(), 0);
+    }
+
+    #[test]
+    fn multi_sender_batches_never_misattribute_sender() {
+        let t = BatchingTransport::new(Box::new(RecordingTransport::default()));
+        let dest = PeerHandle(4);
+        let p2 = WireEnvelope {
+            sender: PlayerId(2),
+            packet: motion(10),
+        };
+        let p3 = WireEnvelope {
+            sender: PlayerId(3),
+            packet: motion(20),
+        };
+        t.send_to(dest, ChannelKind::Unreliable, &p2).unwrap();
+        t.send_to(dest, ChannelKind::Unreliable, &p3).unwrap();
+        assert_eq!(t.flush(), 2, "distinct senders to the same peer must not share one envelope sender");
+
+        let rec = recorded(&t);
+        let senders: std::collections::HashSet<PlayerId> = rec.iter().map(|(_, _, e)| e.sender).collect();
+        assert!(senders.contains(&PlayerId(2)));
+        assert!(senders.contains(&PlayerId(3)));
+    }
+
+    #[test]
+    fn newer_anim_supersedes_older_repeat_for_same_sender() {
+        let t = BatchingTransport::new(Box::new(RecordingTransport::default()));
+        let h = PeerHandle::HOST_LINK;
+        for (seq, name) in [(1, "Run"), (2, "Jump"), (3, "Slash"), (4, "Dash")] {
+            let anim = WirePacket::PlayerAnim {
+                scene_id: bt_protocol::SceneId(1),
+                seq,
+                clip_name: name.into(),
+                crest: Default::default(),
+                start_frame: 0,
+                fps: 0.0,
+            };
+            t.send_to(h, ChannelKind::Unreliable, &env(anim)).unwrap();
+        }
+        assert_eq!(t.flush(), 1);
+        std::thread::sleep(Duration::from_millis(45));
+        assert_eq!(t.flush(), 1);
+        let rec = recorded(&t);
+        let last_pkt = &rec.last().unwrap().2.packet;
+        assert!(
+            matches!(last_pkt, WirePacket::PlayerAnim { seq: 4, .. }),
+            "only the newest anim (seq=4) should be repeated, got {last_pkt:?}"
+        );
     }
 }

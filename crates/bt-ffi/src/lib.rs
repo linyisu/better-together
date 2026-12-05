@@ -231,6 +231,21 @@ pub extern "C" fn bt_engine_create(config: BtEngineConfig) -> *mut BtEngine {
             _ => TransportBackendKind::IrohP2p,
         };
         let defaults = EngineConfig::default();
+        let base_delay = if config.interpolation_delay_ms == 0 {
+            defaults.interpolation_delay_ms
+        } else {
+            config.interpolation_delay_ms.clamp(20, 500)
+        };
+        let max_delay = if config.interpolation_delay_max_ms == 0 {
+            defaults.interpolation_delay_max_ms.max(base_delay)
+        } else {
+            config.interpolation_delay_max_ms.clamp(base_delay, 600)
+        };
+        let max_extrap = if config.max_extrapolation_ms == 0 {
+            defaults.max_extrapolation_ms
+        } else {
+            config.max_extrapolation_ms.clamp(20, 1000)
+        };
         let cfg = EngineConfig {
             backend,
             use_relay: config.use_relay,
@@ -241,12 +256,10 @@ pub extern "C" fn bt_engine_create(config: BtEngineConfig) -> *mut BtEngine {
             } else {
                 u64::from(config.peer_timeout_ms.clamp(3_000, 120_000))
             },
-            interpolation_delay_ms: config.interpolation_delay_ms.clamp(20, 500),
+            interpolation_delay_ms: base_delay,
             adaptive_interpolation: config.adaptive_interpolation,
-            interpolation_delay_max_ms: config
-                .interpolation_delay_max_ms
-                .clamp(config.interpolation_delay_ms, 600),
-            max_extrapolation_ms: config.max_extrapolation_ms.clamp(20, 1000),
+            interpolation_delay_max_ms: max_delay,
+            max_extrapolation_ms: max_extrap,
             teleport_distance: defaults.teleport_distance,
             max_players: config.max_players.clamp(2, 16),
             direct_lan_port: if config.direct_lan_port == 0 {

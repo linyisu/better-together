@@ -18,7 +18,7 @@ const DELAY_JITTER_GAIN: f64 = 1.5;
 /// Once jitter subsides the delay shrinks by at most this many seconds per second.
 const DELAY_FALL_RATE_SEC: f64 = 0.020;
 /// Time constant of the output position smoothing that hides extrapolation corrections.
-const OUTPUT_SMOOTH_TAU_SEC: f64 = 0.05;
+const OUTPUT_SMOOTH_TAU_SEC: f64 = 0.025;
 /// Lateness samples are clamped to this magnitude before entering the jitter window.
 const MAX_LATENESS_SEC: f32 = 1.0;
 
@@ -592,10 +592,9 @@ mod tests {
         // 3 s of clean packets: the jitter window drains and the delay must fall, but no faster
         // than 20 ms/s.
         let d0 = interp.interpolation_delay_sec;
-        let mut now = t + 0.005;
         for i in 90..180u32 {
             let remote = i as f64 * 0.033;
-            now = remote + 0.005;
+            let now = remote + 0.005;
             interp.push(snap(i + 1, (remote * 1000.0) as u32, (remote * 10.0) as f32, 10.0), now);
             interp.sample(now);
         }
