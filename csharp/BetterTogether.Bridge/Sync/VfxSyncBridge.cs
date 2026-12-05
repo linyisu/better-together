@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using BetterTogether.Bridge.Patches;
 using BetterTogether.Native;
 using UnityEngine;
@@ -7,31 +8,53 @@ using UnityEngine;
 namespace BetterTogether.Bridge.Sync
 {
     /// <summary>
-    /// Synchronizes detached ObjectPool-spawned Hornet skills, tools, silk projectiles, and impact VFX
+    /// Synchronizes ObjectPool-spawned Hornet skills, tools, silk projectiles, and impact VFX
     /// as pure-visual stripped ghosts (all damage/physics/FSM scripts removed on remote clients).
+    ///
+    /// Key design details:
+    /// - Filters out audio-only prefabs (e.g. AudioEvent.SpawnAndPlayOneShot) that have no Renderer/ParticleSystem
+    ///   so they never waste bandwidth, stall remote Instantiate, or consume VFX throttle budgets.
+    /// - Defers LocalVfxSpawn emission to TickCollect() so callers (HeroController.Dash / ThrowTool / PlayMaker)
+    ///   finish flipping `localScale.x`, rotating, and activating child sprites BEFORE we capture the initial pose.
+    /// - Resolves unknown remote prefab names from Silksong's ObjectPool even if the local player hasn't cast that
+    ///   skill/tool yet during this session.
     /// </summary>
     public sealed class VfxSyncBridge
     {
-        private const int MaxLocalTracked = 24;
-        private const int MaxRemoteGhosts = 24;
-        private const float MinSpawnIntervalSec = 0.05f;
+        private const int MaxLocalTracked = 32;
+        private const int MaxRemoteGhosts = 32;
+        private const float PerPrefabThrottleSec = 0.04f;
+
+        private static readonly FieldInfo? PooledObjectsField =
+            typeof(ObjectPool).GetField("pooledObjects", BindingFlags.Instance | BindingFlags.NonPublic);
 
         private readonly BridgeRuntime _runtime;
         private uint _nextInstanceId = 1;
         private float _lastTrackTime;
-        private float _lastLocalSpawnEmitTime;
 
-        private readonly Dictionary<string, GameObject> _prefabCache = new Dictionary<string, GameObject>(64);
+        private readonly Dictionary<string, GameObject?> _prefabCache = new Dictionary<string, GameObject?>(64);
+        private readonly Dictionary<string, bool> _prefabIsVisual = new Dictionary<string, bool>(64);
+        private readonly Dictionary<string, float> _lastSpawnByPrefab = new Dictionary<string, float>(32);
+        private readonly List<PendingLocalSpawn> _pendingLocalSpawns = new List<PendingLocalSpawn>(16);
         private readonly List<TrackedLocalVfx> _localActive = new List<TrackedLocalVfx>(32);
         private readonly Dictionary<(uint playerId, uint instanceId), RemoteGhostVfx> _remoteGhosts =
             new Dictionary<(uint, uint), RemoteGhostVfx>(32);
         private readonly List<(uint, uint)> _expiredKeys = new List<(uint, uint)>(16);
+
+        private struct PendingLocalSpawn
+        {
+            public string PrefabName;
+            public GameObject Go;
+            public float QueuedTime;
+        }
 
         private sealed class TrackedLocalVfx
         {
             public uint InstanceId;
             public GameObject Go = null!;
             public Vector3 LastPos;
+            public float LastRotZ;
+            public float LastScaleX;
             public float SpawnTime;
         }
 
@@ -48,7 +71,9 @@ namespace BetterTogether.Bridge.Sync
 
         public void Reset()
         {
+            _pendingLocalSpawns.Clear();
             _localActive.Clear();
+            _lastSpawnByPrefab.Clear();
             foreach (var kv in _remoteGhosts)
             {
                 if (kv.Value.Go != null) UnityEngine.Object.Destroy(kv.Value.Go);
@@ -56,7 +81,7 @@ namespace BetterTogether.Bridge.Sync
             _remoteGhosts.Clear();
         }
 
-        public void OnLocalPoolSpawn(GameObject prefab, GameObject spawned, Vector3 position, Quaternion rotation)
+        public void OnLocalPoolSpawn(GameObject prefab, GameObject spawned, Vector3 worldPosition, Quaternion worldRotation)
         {
             if (!_runtime.Session.IsActive || prefab == null || spawned == null) return;
             var hero = _runtime.PlayerSync.LocalHero;
@@ -64,40 +89,31 @@ namespace BetterTogether.Bridge.Sync
 
             string prefabName = prefab.name;
             if (string.IsNullOrEmpty(prefabName)) return;
-            if (!_prefabCache.ContainsKey(prefabName))
+
+            if (!_prefabCache.TryGetValue(prefabName, out var cached) || cached == null)
                 _prefabCache[prefabName] = prefab;
 
-            // Only replicate VFX/projectiles originating close to local Hornet (tightened radius + rate cap
-            // so ambient biome particles/pollen/dust cannot flood TCP or trigger remote Instantiate storms).
-            if ((position - hero.transform.position).sqrMagnitude > 36f) return;
-            float now = Time.unscaledTime;
-            if (_localActive.Count >= MaxLocalTracked || (now - _lastLocalSpawnEmitTime) < MinSpawnIntervalSec)
+            // Skip pure-audio or non-visual pooled objects (AudioEvent.SpawnAndPlayOneShot, logic markers, etc.)
+            if (!IsVisualPrefab(prefabName, prefab))
                 return;
-            _lastLocalSpawnEmitTime = now;
 
-            uint id = _nextInstanceId++;
-            Vector3 sc = spawned.transform.localScale;
-            float rotZ = rotation.eulerAngles.z;
+            // Only replicate VFX/projectiles originating close to local Hornet.
+            if ((worldPosition - hero.transform.position).sqrMagnitude > 49f) return;
 
-            _localActive.Add(new TrackedLocalVfx
+            float now = Time.unscaledTime;
+            if (_localActive.Count + _pendingLocalSpawns.Count >= MaxLocalTracked)
+                return;
+            if (_lastSpawnByPrefab.TryGetValue(prefabName, out float lastAt) && (now - lastAt) < PerPrefabThrottleSec)
+                return;
+            _lastSpawnByPrefab[prefabName] = now;
+
+            // Defer capture to TickCollect so HeroController.Dash / ThrowTool / PlayMaker finishes
+            // flipping localScale.x and setting rotation after ObjectPool.Spawn returns.
+            _pendingLocalSpawns.Add(new PendingLocalSpawn
             {
-                InstanceId = id,
+                PrefabName = prefabName,
                 Go = spawned,
-                LastPos = position,
-                SpawnTime = now,
-            });
-
-            _runtime.EnqueueEvent(new BridgeEvent
-            {
-                Kind = BridgeEventKind.LocalVfxSpawn,
-                SceneId = _runtime.Session.CurrentSceneId,
-                InstanceId = id,
-                TextA = prefabName,
-                FloatA = position.x,
-                FloatB = position.y,
-                FloatC = rotZ,
-                FloatD = sc.x,
-                FloatE = sc.y,
+                QueuedTime = now,
             });
         }
 
@@ -105,7 +121,50 @@ namespace BetterTogether.Bridge.Sync
         {
             float now = Time.unscaledTime;
 
-            // Expire orphaned remote ghosts
+            // 1. Flush deferred spawns immediately with their final post-Spawn scale/rotation/position
+            if (_pendingLocalSpawns.Count > 0)
+            {
+                if (_runtime.Session.IsActive)
+                {
+                    for (int i = 0; i < _pendingLocalSpawns.Count; i++)
+                    {
+                        var p = _pendingLocalSpawns[i];
+                        if (p.Go == null || !p.Go.activeInHierarchy) continue;
+
+                        uint id = _nextInstanceId++;
+                        Transform tr = p.Go.transform;
+                        Vector3 pos = tr.position;
+                        Vector3 sc = tr.lossyScale;
+                        float rotZ = tr.eulerAngles.z;
+
+                        _localActive.Add(new TrackedLocalVfx
+                        {
+                            InstanceId = id,
+                            Go = p.Go,
+                            LastPos = pos,
+                            LastRotZ = rotZ,
+                            LastScaleX = sc.x,
+                            SpawnTime = p.QueuedTime,
+                        });
+
+                        _runtime.EnqueueEvent(new BridgeEvent
+                        {
+                            Kind = BridgeEventKind.LocalVfxSpawn,
+                            SceneId = _runtime.Session.CurrentSceneId,
+                            InstanceId = id,
+                            TextA = p.PrefabName,
+                            FloatA = pos.x,
+                            FloatB = pos.y,
+                            FloatC = rotZ,
+                            FloatD = sc.x,
+                            FloatE = sc.y,
+                        });
+                    }
+                }
+                _pendingLocalSpawns.Clear();
+            }
+
+            // 2. Expire orphaned remote ghosts
             _expiredKeys.Clear();
             foreach (var kv in _remoteGhosts)
             {
@@ -120,8 +179,9 @@ namespace BetterTogether.Bridge.Sync
                 _remoteGhosts.Remove(k);
             }
 
+            // 3. Stream movement/rotation/flip updates for live local projectiles & VFX at 25 Hz
             if (!_runtime.Session.IsActive || _localActive.Count == 0) return;
-            if (now - _lastTrackTime < 0.04f) return; // 25 Hz tracking
+            if (now - _lastTrackTime < 0.04f) return;
             _lastTrackTime = now;
 
             for (int i = _localActive.Count - 1; i >= 0; i--)
@@ -140,10 +200,18 @@ namespace BetterTogether.Bridge.Sync
                     continue;
                 }
 
-                Vector3 pos = entry.Go!.transform.position;
-                if ((pos - entry.LastPos).sqrMagnitude > 0.0025f)
+                Transform tr = entry.Go!.transform;
+                Vector3 pos = tr.position;
+                float rotZ = tr.eulerAngles.z;
+                float scaleX = tr.lossyScale.x;
+                bool changed = (pos - entry.LastPos).sqrMagnitude > 0.0025f
+                    || Mathf.Abs(Mathf.DeltaAngle(rotZ, entry.LastRotZ)) > 2.0f
+                    || Mathf.Abs(scaleX - entry.LastScaleX) > 0.05f;
+                if (changed)
                 {
                     entry.LastPos = pos;
+                    entry.LastRotZ = rotZ;
+                    entry.LastScaleX = scaleX;
                     _runtime.EnqueueEvent(new BridgeEvent
                     {
                         Kind = BridgeEventKind.LocalVfxMove,
@@ -151,8 +219,8 @@ namespace BetterTogether.Bridge.Sync
                         InstanceId = entry.InstanceId,
                         FloatA = pos.x,
                         FloatB = pos.y,
-                        FloatC = entry.Go.transform.eulerAngles.z,
-                        FloatD = entry.Go.transform.localScale.x,
+                        FloatC = rotZ,
+                        FloatD = scaleX,
                     });
                 }
             }
@@ -163,8 +231,9 @@ namespace BetterTogether.Bridge.Sync
         {
             if (sceneId != _runtime.Session.CurrentSceneId) return;
             if (_remoteGhosts.Count >= MaxRemoteGhosts) return;
-            if (!_prefabCache.TryGetValue(prefabName, out GameObject? prefab) || prefab == null)
-                return;
+
+            GameObject? prefab = ResolvePrefabByName(prefabName);
+            if (prefab == null) return;
 
             var key = (playerId, instanceId);
             if (_remoteGhosts.TryGetValue(key, out var existing) && existing.Go != null)
@@ -188,8 +257,12 @@ namespace BetterTogether.Bridge.Sync
                 ghost.transform.SetParent(null, false);
                 ghost.transform.position = new Vector3(x, y, z);
                 ghost.transform.rotation = Quaternion.Euler(0f, 0f, rotZ);
-                ghost.transform.localScale = new Vector3(scaleX, scaleY, 1f);
+                ghost.transform.localScale = new Vector3(
+                    Mathf.Abs(scaleX) > 0.001f ? scaleX : 1f,
+                    Mathf.Abs(scaleY) > 0.001f ? scaleY : 1f,
+                    1f);
                 ghost.SetActive(true);
+                EnsureGhostVisualsActive(ghost);
             }
             finally
             {
@@ -223,6 +296,130 @@ namespace BetterTogether.Bridge.Sync
             {
                 if (ghost.Go != null) UnityEngine.Object.Destroy(ghost.Go);
                 _remoteGhosts.Remove(key);
+            }
+        }
+
+        private bool IsVisualPrefab(string prefabName, GameObject prefab)
+        {
+            if (_prefabIsVisual.TryGetValue(prefabName, out bool isVisual))
+                return isVisual;
+
+            isVisual = prefab.GetComponentInChildren<Renderer>(true) != null
+                || prefab.GetComponentInChildren<ParticleSystem>(true) != null;
+            _prefabIsVisual[prefabName] = isVisual;
+            return isVisual;
+        }
+
+        private GameObject? ResolvePrefabByName(string prefabName)
+        {
+            if (string.IsNullOrEmpty(prefabName)) return null;
+            if (_prefabCache.TryGetValue(prefabName, out GameObject? cached))
+                return cached;
+
+            GameObject? found = null;
+            try
+            {
+                // 1. Search ObjectPool's startupPools & pooledObjects (already loaded in memory for hero skills/tools)
+                var pool = ObjectPool.instance;
+                if (pool != null)
+                {
+                    if (pool.startupPools != null)
+                    {
+                        for (int i = 0; i < pool.startupPools.Length; i++)
+                        {
+                            var p = pool.startupPools[i]?.prefab;
+                            if (p != null && p.name == prefabName)
+                            {
+                                found = p;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (found == null && PooledObjectsField != null &&
+                        PooledObjectsField.GetValue(pool) is Dictionary<GameObject, List<GameObject>> dict)
+                    {
+                        foreach (var key in dict.Keys)
+                        {
+                            if (key != null && key.name == prefabName)
+                            {
+                                found = key;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // 2. Fallback: loaded prefab GameObjects (only runs once per unseen prefab name)
+                if (found == null)
+                {
+                    var all = Resources.FindObjectsOfTypeAll<GameObject>();
+                    for (int i = 0; i < all.Length; i++)
+                    {
+                        var go = all[i];
+                        if (go == null || go.name != prefabName) continue;
+                        if (go.scene.IsValid()) continue; // prefer prefab asset over live scene instance
+                        found = go;
+                        break;
+                    }
+                }
+            }
+            catch { }
+
+            _prefabCache[prefabName] = found;
+            return found;
+        }
+
+        /// <summary>
+        /// Handles script-driven VFX prefabs like DashEffect whose children are all disabled by default
+        /// until their MonoBehaviour.Play() activates them (which was stripped on the ghost).
+        /// </summary>
+        private static void EnsureGhostVisualsActive(GameObject ghost)
+        {
+            var renderers = ghost.GetComponentsInChildren<Renderer>(false);
+            if (renderers.Length > 0) return;
+
+            var particles = ghost.GetComponentsInChildren<ParticleSystem>(false);
+            if (particles.Length > 0) return;
+
+            // Activate primary child tk2dSpriteAnimator(s) (e.g. DashEffect's heroDashPuff)
+            var anims = ghost.GetComponentsInChildren<tk2dSpriteAnimator>(true);
+            for (int i = 0; i < anims.Length; i++)
+            {
+                var anim = anims[i];
+                if (anim == null) continue;
+                ActivateChainToRoot(anim.transform, ghost.transform);
+                var clip = anim.DefaultClip ?? (anim.Library != null && anim.Library.clips != null && anim.Library.clips.Length > 0 ? anim.Library.clips[0] : null);
+                if (clip != null)
+                    anim.PlayFromFrame(clip, 0);
+            }
+
+            // Activate a primary non-biome-alternate ParticleSystem child if present (e.g. dashDust)
+            var allParticles = ghost.GetComponentsInChildren<ParticleSystem>(true);
+            for (int i = 0; i < allParticles.Length; i++)
+            {
+                var ps = allParticles[i];
+                if (ps == null) continue;
+                string n = ps.gameObject.name;
+                if (n.IndexOf("Grass", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Bone", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Water", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    continue;
+                }
+                ActivateChainToRoot(ps.transform, ghost.transform);
+                ps.Play(true);
+                break;
+            }
+        }
+
+        private static void ActivateChainToRoot(Transform leaf, Transform root)
+        {
+            Transform? cur = leaf;
+            while (cur != null && cur != root)
+            {
+                if (!cur.gameObject.activeSelf) cur.gameObject.SetActive(true);
+                cur = cur.parent;
             }
         }
 
