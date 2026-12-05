@@ -10,7 +10,7 @@ namespace BetterTogether.Bridge
     {
         public const string PluginGuid = "com.bettertogether.silksong";
         public const string PluginName = "Better-Together";
-        public const string PluginVersion = "0.1.0";
+        public const string PluginVersion = "0.2.0";
 
         private Harmony? _harmony;
         private BridgeRuntime? _runtime;
@@ -37,7 +37,7 @@ namespace BetterTogether.Bridge
                 Logger.LogError($"Harmony patch error: {ex}");
             }
 
-            Logger.LogInfo($"{PluginName} v{PluginVersion} loaded (Rust iroh QUIC + Steam Sockets dual backend, zero-PvP sparring enabled).");
+            Logger.LogInfo($"{PluginName} v{PluginVersion} (proto=v3) loaded (DirectLAN TCP+UDP, iroh QUIC, Steam SDR, persistent per-player co-op saves).");
         }
 
         private void OnDestroy()

@@ -5,6 +5,7 @@ using BetterTogether.Native;
 using GlobalEnums;
 using TMPro;
 using UnityEngine;
+using UnityEngine.UI;
 
 namespace BetterTogether.Bridge.Sync
 {
@@ -77,6 +78,8 @@ namespace BetterTogether.Bridge.Sync
             typeof(HeroAnimationController).GetField("windyAnimLib", BindingFlags.Instance | BindingFlags.NonPublic);
         private static tk2dSpriteAnimation? _cachedWindyAnimLib;
         private static TMP_FontAsset? _cachedGameTmpFont;
+        private static Material? _cachedGameTmpMat;
+        private static Font? _cachedGameUiFont;
         private static AudioClip? _cachedClashClip;
         private static Material? _cachedSparkMat;
 
@@ -94,7 +97,7 @@ namespace BetterTogether.Bridge.Sync
         private readonly List<SubAnimEntry> _subAnimList = new List<SubAnimEntry>(32);
 
         private GameObject? _sparHitboxGo;
-        private TextMeshPro? _nameplateTmp;
+        private GameObject? _nameplateGo;
         private Material? _nameplateMatInstance;
         private float _flashTimer;
         private Color _baseSpriteColor = new Color(0.95f, 0.97f, 1.0f, 0.96f);
@@ -207,14 +210,14 @@ namespace BetterTogether.Bridge.Sync
                     _sparHitboxGo.SetActive(sparEnabled);
             }
 
-            if (_nameplateTmp != null)
+            if (_nameplateGo != null)
             {
                 // Keep nameplate unflipped regardless of Hornet facing direction
-                var npScale = _nameplateTmp.transform.localScale;
-                _nameplateTmp.transform.localScale = new Vector3(Mathf.Abs(npScale.x) * sign, npScale.y, npScale.z);
+                var npScale = _nameplateGo.transform.localScale;
+                _nameplateGo.transform.localScale = new Vector3(Mathf.Abs(npScale.x) * sign, npScale.y, npScale.z);
                 bool show = rt == null || rt.Config.ShowNameplates.Value;
-                if (_nameplateTmp.gameObject.activeSelf != show)
-                    _nameplateTmp.gameObject.SetActive(show);
+                if (_nameplateGo.activeSelf != show)
+                    _nameplateGo.SetActive(show);
             }
         }
 
@@ -433,70 +436,78 @@ namespace BetterTogether.Bridge.Sync
         {
             try
             {
-                ResolveGameTmpFont();
-                if (_cachedGameTmpFont == null || _cachedGameTmpFont.material == null)
-                {
-                    BridgeRuntime.Instance?.Log?.LogWarning("No TMP_FontAsset with valid material found yet; skipping overhead nameplate.");
-                    return;
-                }
-
                 float nameplateY = 1.65f;
                 var heroBox = templateHero.GetComponent<BoxCollider2D>();
                 if (heroBox != null && heroBox.size.y > 0.2f)
                     nameplateY = heroBox.offset.y + heroBox.size.y * 0.5f + 0.85f;
 
-                var npGo = new GameObject("Nameplate_TMP");
-                npGo.transform.SetParent(transform, false);
-                npGo.transform.localPosition = new Vector3(0f, nameplateY, -0.2f);
-                npGo.transform.localScale = new Vector3(0.11f, 0.11f, 1f);
-
-                var tmp = npGo.AddComponent<TextMeshPro>();
-                tmp.font = _cachedGameTmpFont;
-
-                // Clone directly from TMP_FontAsset.material and assign via fontSharedMaterial
-                // (never call tmp.fontMaterial getter when m_sharedMaterial could be null, as TMP_Text.CreateMaterialInstance throws ArgumentNullException("source")!).
-                _nameplateMatInstance = new Material(_cachedGameTmpFont.material);
-                tmp.fontSharedMaterial = _nameplateMatInstance;
-
-                tmp.text = PlayerName;
-                tmp.fontSize = 32f;
-                tmp.alignment = TextAlignmentOptions.Center;
-                tmp.color = new Color(0.96f, 0.88f, 0.64f, 0.96f);
-                tmp.textWrappingMode = TextWrappingModes.NoWrap;
-
-                if (_nameplateMatInstance != null)
+                ResolveGameTmpFont();
+                if (_cachedGameTmpFont != null && _cachedGameTmpMat != null)
                 {
-                    if (_nameplateMatInstance.HasProperty(ShaderUtilities.ID_OutlineWidth))
-                        _nameplateMatInstance.SetFloat(ShaderUtilities.ID_OutlineWidth, 0.22f);
-                    if (_nameplateMatInstance.HasProperty(ShaderUtilities.ID_OutlineColor))
-                        _nameplateMatInstance.SetColor(ShaderUtilities.ID_OutlineColor, new Color32(0, 0, 0, 235));
+                    var npGo = new GameObject("Nameplate_TMP");
+                    npGo.transform.SetParent(transform, false);
+                    npGo.transform.localPosition = new Vector3(0f, nameplateY, -0.2f);
+                    npGo.transform.localScale = new Vector3(0.11f, 0.11f, 1f);
+
+                    var tmp = npGo.AddComponent<TextMeshPro>();
+                    tmp.font = _cachedGameTmpFont;
+
+                    // Clone directly from validated font material and assign via fontSharedMaterial
+                    // (never call tmp.fontMaterial getter when m_sharedMaterial could be null).
+                    _nameplateMatInstance = new Material(_cachedGameTmpMat);
+                    tmp.fontSharedMaterial = _nameplateMatInstance;
+
+                    tmp.text = PlayerName;
+                    tmp.fontSize = 32f;
+                    tmp.alignment = TextAlignmentOptions.Center;
+                    tmp.color = new Color(0.96f, 0.88f, 0.64f, 0.96f);
+                    tmp.textWrappingMode = TextWrappingModes.NoWrap;
+
+                    if (_nameplateMatInstance != null)
+                    {
+                        if (_nameplateMatInstance.HasProperty(ShaderUtilities.ID_OutlineWidth))
+                            _nameplateMatInstance.SetFloat(ShaderUtilities.ID_OutlineWidth, 0.22f);
+                        if (_nameplateMatInstance.HasProperty(ShaderUtilities.ID_OutlineColor))
+                            _nameplateMatInstance.SetColor(ShaderUtilities.ID_OutlineColor, new Color32(0, 0, 0, 235));
+                    }
+
+                    ApplyNameplateSorting(npGo.GetComponent<MeshRenderer>());
+                    _nameplateGo = npGo;
+                    return;
                 }
 
-                var mr = npGo.GetComponent<MeshRenderer>();
-                if (mr != null)
+                // Fallback: Silksong's UI uses localized UnityEngine.UI.Text (Font) which is ALWAYS loaded
+                // with CJK + Latin glyphs from frame 0, even when no TMP_FontAsset material is active yet.
+                ResolveGameUiFont();
+                if (_cachedGameUiFont != null)
                 {
-                    int hudLayer = SortingLayer.NameToID("HUD");
-                    if (hudLayer != 0)
+                    var npGo = new GameObject("Nameplate_TextMesh");
+                    npGo.transform.SetParent(transform, false);
+                    npGo.transform.localPosition = new Vector3(0f, nameplateY, -0.2f);
+                    npGo.transform.localScale = new Vector3(0.085f, 0.085f, 1f);
+
+                    var tm = npGo.AddComponent<TextMesh>();
+                    tm.font = _cachedGameUiFont;
+                    tm.text = PlayerName;
+                    tm.fontSize = 42;
+                    tm.characterSize = 1f;
+                    tm.anchor = TextAnchor.MiddleCenter;
+                    tm.alignment = TextAlignment.Center;
+                    tm.color = new Color(0.96f, 0.88f, 0.64f, 0.96f);
+
+                    var mr = npGo.GetComponent<MeshRenderer>();
+                    if (mr != null)
                     {
-                        mr.sortingLayerID = hudLayer;
-                        mr.sortingOrder = 100;
+                        if (_cachedGameUiFont.material != null)
+                            mr.sharedMaterial = _cachedGameUiFont.material;
+                        ApplyNameplateSorting(mr);
                     }
-                    else
-                    {
-                        var spriteMr = GetComponent<MeshRenderer>();
-                        if (spriteMr != null)
-                        {
-                            mr.sortingLayerID = spriteMr.sortingLayerID;
-                            mr.sortingOrder = spriteMr.sortingOrder + 50;
-                        }
-                        else
-                        {
-                            mr.sortingOrder = 500;
-                        }
-                    }
+
+                    _nameplateGo = npGo;
+                    return;
                 }
 
-                _nameplateTmp = tmp;
+                BridgeRuntime.Instance?.Log?.LogWarning("No TMP_FontAsset or UI Font found yet; skipping overhead nameplate.");
             }
             catch (Exception ex)
             {
@@ -504,32 +515,64 @@ namespace BetterTogether.Bridge.Sync
             }
         }
 
+        private void ApplyNameplateSorting(MeshRenderer? mr)
+        {
+            if (mr == null) return;
+            int hudLayer = SortingLayer.NameToID("HUD");
+            if (hudLayer != 0)
+            {
+                mr.sortingLayerID = hudLayer;
+                mr.sortingOrder = 100;
+                return;
+            }
+
+            var spriteMr = GetComponent<MeshRenderer>();
+            if (spriteMr != null)
+            {
+                mr.sortingLayerID = spriteMr.sortingLayerID;
+                mr.sortingOrder = spriteMr.sortingOrder + 50;
+            }
+            else
+            {
+                mr.sortingOrder = 500;
+            }
+        }
+
         private static void ResolveGameTmpFont()
         {
-            if (_cachedGameTmpFont != null && _cachedGameTmpFont.material != null) return;
+            if (_cachedGameTmpFont != null && _cachedGameTmpMat != null) return;
             _cachedGameTmpFont = null;
+            _cachedGameTmpMat = null;
             try
             {
-                // 1. Prefer a localized TMP_Text from Silksong's UIManager (even if menu is currently inactive during gameplay)
+                // 1. Prefer a localized TMP_Text from Silksong's UIManager (checking both fontSharedMaterial and font.material)
                 if (UIManager.instance != null)
                 {
                     var uiTexts = UIManager.instance.GetComponentsInChildren<TMP_Text>(true);
                     TMP_FontAsset? fallbackUiFont = null;
+                    Material? fallbackUiMat = null;
                     for (int i = 0; i < uiTexts.Length; i++)
                     {
                         var t = uiTexts[i];
-                        if (t == null || t.font == null || t.font.material == null) continue;
+                        if (t == null || t.font == null) continue;
+                        Material? mat = t.fontSharedMaterial != null ? t.fontSharedMaterial : t.font.material;
+                        if (mat == null) continue;
                         if (t.gameObject.activeInHierarchy)
                         {
                             _cachedGameTmpFont = t.font;
+                            _cachedGameTmpMat = mat;
                             return;
                         }
                         if (fallbackUiFont == null)
+                        {
                             fallbackUiFont = t.font;
+                            fallbackUiMat = mat;
+                        }
                     }
-                    if (fallbackUiFont != null)
+                    if (fallbackUiFont != null && fallbackUiMat != null)
                     {
                         _cachedGameTmpFont = fallbackUiFont;
+                        _cachedGameTmpMat = fallbackUiMat;
                         return;
                     }
                 }
@@ -539,7 +582,9 @@ namespace BetterTogether.Bridge.Sync
                 for (int i = 0; i < existingTexts.Length; i++)
                 {
                     var t = existingTexts[i];
-                    if (t == null || t.font == null || t.font.material == null) continue;
+                    if (t == null || t.font == null) continue;
+                    Material? mat = t.fontSharedMaterial != null ? t.fontSharedMaterial : t.font.material;
+                    if (mat == null) continue;
                     string n = t.font.name ?? string.Empty;
                     if (n.IndexOf("CJK", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         n.IndexOf("SC", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -547,6 +592,7 @@ namespace BetterTogether.Bridge.Sync
                         n.IndexOf("Noto", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         _cachedGameTmpFont = t.font;
+                        _cachedGameTmpMat = mat;
                         return;
                     }
                 }
@@ -558,6 +604,54 @@ namespace BetterTogether.Bridge.Sync
                     if (assets[i] != null && assets[i].material != null)
                     {
                         _cachedGameTmpFont = assets[i];
+                        _cachedGameTmpMat = assets[i].material;
+                        return;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void ResolveGameUiFont()
+        {
+            if (_cachedGameUiFont != null && _cachedGameUiFont.material != null) return;
+            _cachedGameUiFont = null;
+            try
+            {
+                if (UIManager.instance != null)
+                {
+                    var uiTexts = UIManager.instance.GetComponentsInChildren<Text>(true);
+                    for (int i = 0; i < uiTexts.Length; i++)
+                    {
+                        var t = uiTexts[i];
+                        if (t != null && t.font != null && t.font.material != null)
+                        {
+                            _cachedGameUiFont = t.font;
+                            return;
+                        }
+                    }
+                }
+
+                var allFonts = Resources.FindObjectsOfTypeAll<Font>();
+                for (int i = 0; i < allFonts.Length; i++)
+                {
+                    var f = allFonts[i];
+                    if (f == null || f.material == null) continue;
+                    string n = f.name ?? string.Empty;
+                    if (n.IndexOf("CJK", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        n.IndexOf("SC", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        n.IndexOf("Noto", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        n.IndexOf("Perpetua", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        _cachedGameUiFont = f;
+                        return;
+                    }
+                }
+                for (int i = 0; i < allFonts.Length; i++)
+                {
+                    if (allFonts[i] != null && allFonts[i].material != null)
+                    {
+                        _cachedGameUiFont = allFonts[i];
                         return;
                     }
                 }
