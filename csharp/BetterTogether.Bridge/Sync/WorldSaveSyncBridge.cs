@@ -45,6 +45,13 @@ namespace BetterTogether.Bridge.Sync
         private Vector2 _queuedTeleportPos;
         private float _queuedTeleportExpire;
 
+        // MC-style per-player profile upload state (Guest -> Host sidecar persistence)
+        private const float ProfilePeriodicIntervalSec = 30f;
+        private const float ProfileUploadDebounceSec = 1.5f;
+        private float _lastProfileUploadTime = -100f;
+        private float _nextPeriodicProfileCheckTime;
+        private string _lastUploadedProfileJson = string.Empty;
+
         public bool DiskSaveGuardActive { get; private set; }
         public bool IsAwaitingRemoteResponse => _awaitingHostSave || _awaitingTeleport;
 
@@ -62,6 +69,126 @@ namespace BetterTogether.Bridge.Sync
             _postMenuReadySince = -1f;
             _hasQueuedTeleport = false;
             _queuedTeleportScene = string.Empty;
+            _lastProfileUploadTime = -100f;
+            _nextPeriodicProfileCheckTime = 0f;
+            _lastUploadedProfileJson = string.Empty;
+        }
+
+        public string GetLocalPlayerKey()
+        {
+            if (_runtime.SteamAdapter != null && _runtime.SteamAdapter.IsSteamAvailable && _runtime.SteamAdapter.LocalSteamId != 0)
+                return $"steam_{_runtime.SteamAdapter.LocalSteamId}";
+            return $"lan_{_runtime.Config.PersistentPlayerUuid.Value}";
+        }
+
+        public void SendLocalIdentity()
+        {
+            if (!_runtime.Session.IsActive || _runtime.Session.IsHost) return;
+            string key = GetLocalPlayerKey();
+            _runtime.EnqueueEvent(new BridgeEvent
+            {
+                Kind = BridgeEventKind.SetLocalIdentity,
+                TextA = key,
+                TextB = Plugin.PluginVersion,
+            });
+            _runtime.Log.LogInfo($"Sent local co-op identity '{key}' (mod v{Plugin.PluginVersion}) to Host.");
+        }
+
+        public void HandlePeerIdentityUpdated(uint playerId, string playerKey, string modVersion)
+        {
+            if (!_runtime.Session.IsHost) return;
+            string sanitized = PlayerProfileStore.SanitizePlayerKey(playerKey);
+            if (_runtime.Session.RemotePeers.TryGetValue(playerId, out var peer))
+            {
+                peer.PlayerKey = sanitized;
+                peer.ModVersion = modVersion ?? string.Empty;
+            }
+            _runtime.Log.LogInfo($"Registered peer #{playerId} identity='{sanitized}' mod=v{modVersion}");
+
+            if (!string.IsNullOrEmpty(modVersion) &&
+                !string.Equals(modVersion, Plugin.PluginVersion, StringComparison.OrdinalIgnoreCase))
+            {
+                string warnMsg = $"版本提示: 房主 v{Plugin.PluginVersion}，客机 v{modVersion}，建议更新至同一版本";
+                _runtime.Log.LogWarning($"Mod version mismatch with peer #{playerId}: host=v{Plugin.PluginVersion}, guest=v{modVersion}");
+                SendPeerNotice(playerId, warnMsg);
+            }
+        }
+
+        public void HandleSaveGuestProfile(uint playerId, string playerKey, byte[]? rawJson)
+        {
+            if (!_runtime.Session.IsHost || !_runtime.Config.EnablePersistentPlayerProfiles.Value) return;
+            if (rawJson == null || rawJson.Length == 0) return;
+
+            var gm = GameManager.instance;
+            if (gm == null || gm.IsMenuScene() || gm.profileID <= 0) return;
+
+            string effectiveKey = PlayerProfileStore.SanitizePlayerKey(playerKey);
+            if (string.IsNullOrEmpty(effectiveKey) &&
+                _runtime.Session.RemotePeers.TryGetValue(playerId, out var peer) &&
+                !string.IsNullOrEmpty(peer.PlayerKey))
+            {
+                effectiveKey = peer.PlayerKey;
+            }
+            if (string.IsNullOrEmpty(effectiveKey)) return;
+
+            if (PlayerProfileStore.SaveProfileJsonAtomic(gm.profileID, effectiveKey, rawJson, _runtime.Log))
+            {
+                _runtime.Log.LogInfo($"Saved guest profile '{effectiveKey}' ({rawJson.Length}B) to slot_{gm.profileID}");
+            }
+        }
+
+        /// <summary>
+        /// Extracts Guest's personal loadout/currency/upgrades/bench state and uploads it to Host's
+        /// MC-style sidecar store (`better_together/slot_<N>/players/<key>.json`).
+        /// </summary>
+        public bool TriggerGuestProfileUpload(string reason, bool force = false)
+        {
+            if (!_runtime.Session.IsActive || _runtime.Session.IsHost) return false;
+            if (!DiskSaveGuardActive || !_runtime.Config.EnablePersistentPlayerProfiles.Value) return false;
+
+            var gm = GameManager.instance;
+            var pd = PlayerData.instance;
+            if (gm == null || pd == null || gm.IsMenuScene() || gm.IsNonGameplayScene()) return false;
+
+            float now = Time.unscaledTime;
+            if (!force && (now - _lastProfileUploadTime) < ProfileUploadDebounceSec)
+                return false;
+
+            try
+            {
+                string playerKey = GetLocalPlayerKey();
+                string playerName = _runtime.Config.PlayerName.Value;
+                var profile = PersonalPlayerProfile.ExtractFrom(pd, playerKey, playerName);
+
+                // Ignore SavedUnixMs when checking whether anything meaningful actually changed
+                profile.SavedUnixMs = 0;
+                string compareJson = SaveDataUtility.SerializeSaveData(profile);
+                if (string.IsNullOrEmpty(compareJson)) return false;
+                if (!force && compareJson == _lastUploadedProfileJson)
+                    return false;
+
+                profile.SavedUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                string finalJson = SaveDataUtility.SerializeSaveData(profile);
+                byte[] utf8 = Encoding.UTF8.GetBytes(finalJson);
+
+                _lastProfileUploadTime = now;
+                _lastUploadedProfileJson = compareJson;
+                _nextPeriodicProfileCheckTime = now + ProfilePeriodicIntervalSec;
+
+                _runtime.EnqueueEvent(new BridgeEvent
+                {
+                    Kind = BridgeEventKind.UploadPlayerProfile,
+                    TextA = playerKey,
+                    Bytes = utf8,
+                });
+                _runtime.Log.LogInfo($"Uploaded guest personal profile ({utf8.Length}B, reason='{reason}', crest='{profile.CurrentCrestID}', geo={profile.Geo})");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _runtime.Log.LogWarning($"TriggerGuestProfileUpload({reason}) failed: {ex.Message}");
+                return false;
+            }
         }
 
         public void OnRemoteErrorNotice(string notice)
@@ -105,6 +232,18 @@ namespace BetterTogether.Bridge.Sync
                 if (!gm.IsMenuScene())
                 {
                     _awaitingLeaveMenuForHostSave = false;
+                    // Periodic 30s dirty-checked personal profile backup to Host sidecar store
+                    if (_runtime.Session.IsActive && !_runtime.Session.IsHost &&
+                        !gm.IsNonGameplayScene() && gm.GameState == GameState.PLAYING)
+                    {
+                        if (_nextPeriodicProfileCheckTime <= 0f)
+                            _nextPeriodicProfileCheckTime = now + ProfilePeriodicIntervalSec;
+                        else if (now >= _nextPeriodicProfileCheckTime)
+                        {
+                            _nextPeriodicProfileCheckTime = now + ProfilePeriodicIntervalSec;
+                            TriggerGuestProfileUpload("periodic");
+                        }
+                    }
                 }
                 else if (!_awaitingLeaveMenuForHostSave)
                 {
@@ -226,6 +365,9 @@ namespace BetterTogether.Bridge.Sync
                 return false;
             }
 
+            // Ensure Host always knows our stable player_key before serving our merged co-op save!
+            SendLocalIdentity();
+
             _awaitingHostSave = true;
             _awaitingHostSaveExpire = Time.unscaledTime + 10f;
             _runtime.SetNotice("正在向房主请求存档数据...");
@@ -276,7 +418,7 @@ namespace BetterTogether.Bridge.Sync
 
         public void EmitPersistentBool(string sceneName, string id, bool val)
         {
-            if (_suppressFlagEmit || !_runtime.Session.IsActive || !_runtime.Config.SyncWorldProgress.Value) return;
+            if (_suppressFlagEmit || !_runtime.Session.IsActive || !_runtime.EffectiveSyncWorldProgress) return;
             _runtime.EnqueueEvent(new BridgeEvent
             {
                 Kind = BridgeEventKind.LocalWorldFlag,
@@ -292,7 +434,7 @@ namespace BetterTogether.Bridge.Sync
 
         public void EmitPersistentInt(string sceneName, string id, int val)
         {
-            if (_suppressFlagEmit || !_runtime.Session.IsActive || !_runtime.Config.SyncWorldProgress.Value) return;
+            if (_suppressFlagEmit || !_runtime.Session.IsActive || !_runtime.EffectiveSyncWorldProgress) return;
             _runtime.EnqueueEvent(new BridgeEvent
             {
                 Kind = BridgeEventKind.LocalWorldFlag,
@@ -308,7 +450,7 @@ namespace BetterTogether.Bridge.Sync
 
         public void EmitPlayerDataBool(string fieldName, bool val)
         {
-            if (_suppressFlagEmit || !_runtime.Session.IsActive || !_runtime.Config.SyncWorldProgress.Value) return;
+            if (_suppressFlagEmit || !_runtime.Session.IsActive || !_runtime.EffectiveSyncWorldProgress) return;
             _runtime.EnqueueEvent(new BridgeEvent
             {
                 Kind = BridgeEventKind.LocalWorldFlag,
@@ -323,7 +465,7 @@ namespace BetterTogether.Bridge.Sync
 
         public void EmitPlayerDataInt(string fieldName, int val)
         {
-            if (_suppressFlagEmit || !_runtime.Session.IsActive || !_runtime.Config.SyncWorldProgress.Value) return;
+            if (_suppressFlagEmit || !_runtime.Session.IsActive || !_runtime.EffectiveSyncWorldProgress) return;
             _runtime.EnqueueEvent(new BridgeEvent
             {
                 Kind = BridgeEventKind.LocalWorldFlag,
@@ -338,7 +480,7 @@ namespace BetterTogether.Bridge.Sync
 
         public void HandleRemoteWorldFlag(in WorldFlagValue flag)
         {
-            if (!_runtime.Config.SyncWorldProgress.Value) return;
+            if (!_runtime.EffectiveSyncWorldProgress) return;
             _suppressFlagEmit = true;
             try
             {
@@ -410,6 +552,55 @@ namespace BetterTogether.Bridge.Sync
                     return;
                 }
 
+                // MC-style per-player persistence (Scheme A):
+                // Overlay the returning Guest's persisted personal profile (crests, tool equips, currency,
+                // personal upgrades, bench, death cocoon) onto a FRESH CLONE of Host's world save so Host's
+                // live PlayerData is NEVER mutated and shared world progress stays 100% up-to-date.
+                bool mergedProfile = false;
+                if (mode == HostSaveSyncMode.FullHostSave &&
+                    _runtime.Config.EnablePersistentPlayerProfiles.Value &&
+                    gm.profileID > 0)
+                {
+                    string peerKey = string.Empty;
+                    string peerName = $"Player#{requesterId}";
+                    if (_runtime.Session.RemotePeers.TryGetValue(requesterId, out var peer))
+                    {
+                        peerKey = peer.PlayerKey;
+                        if (!string.IsNullOrEmpty(peer.Name)) peerName = peer.Name;
+                    }
+                    if (string.IsNullOrEmpty(peerKey))
+                        peerKey = PlayerProfileStore.SanitizePlayerKey("name_" + peerName);
+
+                    if (!string.IsNullOrEmpty(peerKey))
+                    {
+                        var existing = PlayerProfileStore.TryLoadProfile(gm.profileID, peerKey, _runtime.Log);
+                        if (existing != null)
+                        {
+                            SaveGameData? cloned = SaveDataUtility.DeserializeSaveData<SaveGameData>(json);
+                            if (cloned != null && cloned.playerData != null)
+                            {
+                                existing.ApplyTo(cloned.playerData);
+                                string mergedJson = SaveDataUtility.SerializeSaveData(cloned);
+                                if (!string.IsNullOrEmpty(mergedJson))
+                                {
+                                    json = mergedJson;
+                                    mergedProfile = true;
+                                    _runtime.Log.LogInfo(
+                                        $"Merged persisted profile '{peerKey}' (crest='{existing.CurrentCrestID}', geo={existing.Geo}, shards={existing.ShellShards}) into host save slot_{gm.profileID}");
+                                }
+                            }
+                        }
+                        else
+                        {
+                            var initial = PersonalPlayerProfile.ExtractFrom(pd, peerKey, peerName);
+                            if (PlayerProfileStore.SaveProfile(gm.profileID, initial, _runtime.Log))
+                            {
+                                _runtime.Log.LogInfo($"Created initial co-op profile for '{peerKey}' in host save slot_{gm.profileID}");
+                            }
+                        }
+                    }
+                }
+
                 byte[] utf8 = Encoding.UTF8.GetBytes(json);
                 Vector3 pos = hero.transform.position;
 
@@ -423,7 +614,7 @@ namespace BetterTogether.Bridge.Sync
                     FloatB = pos.y,
                     Bytes = utf8,
                 });
-                _runtime.Log.LogInfo($"Sent host save snapshot ({utf8.Length}B raw, scene='{scene}') to #{requesterId}");
+                _runtime.Log.LogInfo($"Sent host save snapshot ({utf8.Length}B raw, scene='{scene}', mergedProfile={mergedProfile}) to #{requesterId}");
             }
             catch (Exception ex)
             {

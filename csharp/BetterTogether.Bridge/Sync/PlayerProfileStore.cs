@@ -1,0 +1,317 @@
+using System;
+using System.IO;
+using System.Text;
+using BepInEx.Logging;
+using GlobalEnums;
+using UnityEngine;
+
+namespace BetterTogether.Bridge.Sync
+{
+    /// <summary>
+    /// Serializable per-player persistent profile stored on the Host under
+    /// `<SilksongSaveDir>/better_together/slot_<profileID>/players/<player_key>.json`
+    /// (Minecraft `world/playerdata/<uuid>` sidecar model — zero changes to vanilla `user*.dat`!).
+    ///
+    /// Implements Scheme A:
+    /// - Shared with Host world: `SceneData`, bosses/gates/story/map flags, core movement abilities.
+    /// - Persisted per player: equipped crest, tool loadouts, extra tool slots, owned tools/ammo,
+    ///   geo/rosaries, shell shards, personal health/silk/nail upgrades, respawn bench, death cocoon,
+    ///   and co-op cosmetic cloak hue preference.
+    /// </summary>
+    [Serializable]
+    public sealed class PersonalPlayerProfile
+    {
+        public int SchemaVersion = 1;
+        public string PlayerKey = string.Empty;
+        public string PlayerName = string.Empty;
+        public long SavedUnixMs;
+
+        // Crests & Tool Loadout
+        public string CurrentCrestID = string.Empty;
+        public string PreviousCrestID = string.Empty;
+        public ToolCrestsData? ToolEquips;
+        public FloatingCrestSlotsData? ExtraToolEquips;
+        public ToolItemsData? Tools;
+
+        // Currency & Live Vitals
+        public int Geo;
+        public int ShellShards;
+        public int Health;
+        public int HealthBlue;
+        public int Silk;
+
+        // Personal Progression (initialized from Host baseline on first join, then independent)
+        public int MaxHealth;
+        public int MaxHealthBase;
+        public int HeartPieces;
+        public int SilkMax;
+        public int SilkRegenMax;
+        public int SilkParts;
+        public int SilkSpoolParts;
+        public int NailUpgrades;
+        public int SilkSpecialLevel;
+
+        // Personal Respawn & Death Cocoon
+        public string RespawnScene = string.Empty;
+        public string RespawnMarkerName = string.Empty;
+        public int RespawnType;
+        public string HeroCorpseScene = string.Empty;
+        public byte[]? HeroCorpseMarkerGuid;
+        public HeroDeathCocoonTypes HeroCorpseType;
+        public int HeroCorpseMoneyPool;
+        public Vector3 HeroDeathScenePos;
+        public Vector2 HeroDeathSceneSize;
+        public bool IsSilkSpoolBroken;
+
+        // Future-ready co-op cosmetic preference (procedural HSV cloak hue shift)
+        public float CloakHueShift;
+
+        public static PersonalPlayerProfile ExtractFrom(PlayerData pd, string playerKey, string playerName)
+        {
+            return new PersonalPlayerProfile
+            {
+                SchemaVersion = 1,
+                PlayerKey = playerKey ?? string.Empty,
+                PlayerName = playerName ?? string.Empty,
+                SavedUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+
+                CurrentCrestID = pd.CurrentCrestID ?? string.Empty,
+                PreviousCrestID = pd.PreviousCrestID ?? string.Empty,
+                ToolEquips = pd.ToolEquips,
+                ExtraToolEquips = pd.ExtraToolEquips,
+                Tools = pd.Tools,
+
+                Geo = pd.geo,
+                ShellShards = pd.ShellShards,
+                Health = pd.health,
+                HealthBlue = pd.healthBlue,
+                Silk = pd.silk,
+
+                MaxHealth = pd.maxHealth,
+                MaxHealthBase = pd.maxHealthBase,
+                HeartPieces = pd.heartPieces,
+                SilkMax = pd.silkMax,
+                SilkRegenMax = pd.silkRegenMax,
+                SilkParts = pd.silkParts,
+                SilkSpoolParts = pd.silkSpoolParts,
+                NailUpgrades = pd.nailUpgrades,
+                SilkSpecialLevel = pd.silkSpecialLevel,
+
+                RespawnScene = pd.respawnScene ?? string.Empty,
+                RespawnMarkerName = pd.respawnMarkerName ?? string.Empty,
+                RespawnType = pd.respawnType,
+                HeroCorpseScene = pd.HeroCorpseScene ?? string.Empty,
+                HeroCorpseMarkerGuid = pd.HeroCorpseMarkerGuid,
+                HeroCorpseType = pd.HeroCorpseType,
+                HeroCorpseMoneyPool = pd.HeroCorpseMoneyPool,
+                HeroDeathScenePos = pd.HeroDeathScenePos,
+                HeroDeathSceneSize = pd.HeroDeathSceneSize,
+                IsSilkSpoolBroken = pd.IsSilkSpoolBroken,
+            };
+        }
+
+        /// <summary>
+        /// Overlays this persisted personal profile onto a cloned Host `PlayerData` snapshot,
+        /// preserving Host's latest world progress and movement abilities while restoring this
+        /// player's own crests, tool equips, currency, upgrades, bench, and death cocoon.
+        /// </summary>
+        public void ApplyTo(PlayerData targetPd)
+        {
+            if (targetPd == null) return;
+
+            if (!string.IsNullOrEmpty(CurrentCrestID))
+                targetPd.CurrentCrestID = CurrentCrestID;
+            if (!string.IsNullOrEmpty(PreviousCrestID))
+                targetPd.PreviousCrestID = PreviousCrestID;
+            if (ToolEquips != null)
+                targetPd.ToolEquips = ToolEquips;
+            if (ExtraToolEquips != null)
+                targetPd.ExtraToolEquips = ExtraToolEquips;
+            if (Tools != null)
+                targetPd.Tools = Tools;
+
+            targetPd.geo = Math.Max(0, Geo);
+            targetPd.ShellShards = Math.Max(0, ShellShards);
+
+            if (MaxHealthBase > 0) targetPd.maxHealthBase = MaxHealthBase;
+            if (MaxHealth > 0) targetPd.maxHealth = MaxHealth;
+            targetPd.heartPieces = Math.Max(0, HeartPieces);
+            targetPd.health = Mathf.Clamp(Health > 0 ? Health : targetPd.maxHealth, 1, Math.Max(1, targetPd.maxHealth));
+            targetPd.healthBlue = Math.Max(0, HealthBlue);
+
+            if (SilkMax > 0) targetPd.silkMax = SilkMax;
+            if (SilkRegenMax >= 0) targetPd.silkRegenMax = SilkRegenMax;
+            targetPd.silk = Mathf.Clamp(Silk, 0, Math.Max(0, targetPd.silkMax));
+            targetPd.silkParts = Math.Max(0, SilkParts);
+            targetPd.silkSpoolParts = Math.Max(0, SilkSpoolParts);
+            targetPd.nailUpgrades = Math.Max(0, NailUpgrades);
+            targetPd.silkSpecialLevel = Math.Max(0, SilkSpecialLevel);
+
+            if (!string.IsNullOrEmpty(RespawnScene))
+            {
+                targetPd.respawnScene = RespawnScene;
+                targetPd.respawnMarkerName = RespawnMarkerName ?? string.Empty;
+                targetPd.respawnType = RespawnType;
+            }
+
+            targetPd.HeroCorpseScene = HeroCorpseScene ?? string.Empty;
+            targetPd.HeroCorpseMarkerGuid = HeroCorpseMarkerGuid;
+            targetPd.HeroCorpseType = HeroCorpseType;
+            targetPd.HeroCorpseMoneyPool = Math.Max(0, HeroCorpseMoneyPool);
+            targetPd.HeroDeathScenePos = HeroDeathScenePos;
+            targetPd.HeroDeathSceneSize = HeroDeathSceneSize;
+            targetPd.IsSilkSpoolBroken = IsSilkSpoolBroken;
+        }
+    }
+
+    /// <summary>
+    /// Host-side atomic file store for MC-style per-player persistent profiles under
+    /// `<Application.persistentDataPath>/better_together/slot_<slot>/players/<sanitized_key>.json`.
+    /// Never touches Silksong's vanilla `user*.dat` save files.
+    /// </summary>
+    public static class PlayerProfileStore
+    {
+        private const int MaxProfileBytes = 2 * 1024 * 1024;
+
+        public static string SanitizePlayerKey(string rawKey)
+        {
+            if (string.IsNullOrWhiteSpace(rawKey)) return string.Empty;
+            var sb = new StringBuilder(Math.Min(rawKey.Length, 80));
+            for (int i = 0; i < rawKey.Length && sb.Length < 80; i++)
+            {
+                char c = rawKey[i];
+                if ((c >= 'a' && c <= 'z') ||
+                    (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') ||
+                    c == '_' || c == '-')
+                {
+                    sb.Append(c);
+                }
+                else if (c == ':' || c == '.')
+                {
+                    sb.Append('_');
+                }
+            }
+            return sb.ToString();
+        }
+
+        public static string GetSlotRootDir(int saveSlot)
+        {
+            int safeSlot = saveSlot > 0 ? saveSlot : 1;
+            return Path.Combine(Application.persistentDataPath, "better_together", $"slot_{safeSlot}");
+        }
+
+        public static string GetPlayerFilePath(int saveSlot, string playerKey)
+        {
+            string safeKey = SanitizePlayerKey(playerKey);
+            if (string.IsNullOrEmpty(safeKey)) return string.Empty;
+            return Path.Combine(GetSlotRootDir(saveSlot), "players", safeKey + ".json");
+        }
+
+        public static PersonalPlayerProfile? TryLoadProfile(int saveSlot, string playerKey, ManualLogSource? log)
+        {
+            string path = GetPlayerFilePath(saveSlot, playerKey);
+            if (string.IsNullOrEmpty(path)) return null;
+
+            PersonalPlayerProfile? loaded = TryLoadFile(path, log);
+            if (loaded != null) return loaded;
+
+            string bakPath = path + ".bak";
+            if (File.Exists(bakPath))
+            {
+                log?.LogWarning($"Primary player profile '{path}' unreadable; falling back to backup '{bakPath}'.");
+                return TryLoadFile(bakPath, log);
+            }
+            return null;
+        }
+
+        public static bool SaveProfile(int saveSlot, PersonalPlayerProfile profile, ManualLogSource? log)
+        {
+            if (profile == null || string.IsNullOrEmpty(profile.PlayerKey)) return false;
+            try
+            {
+                string json = SaveDataUtility.SerializeSaveData(profile);
+                if (string.IsNullOrEmpty(json)) return false;
+                return SaveProfileJsonAtomic(saveSlot, profile.PlayerKey, Encoding.UTF8.GetBytes(json), log);
+            }
+            catch (Exception ex)
+            {
+                log?.LogWarning($"SaveProfile serialize failed for '{profile.PlayerKey}': {ex.Message}");
+                return false;
+            }
+        }
+
+        public static bool SaveProfileJsonAtomic(int saveSlot, string playerKey, byte[] utf8Json, ManualLogSource? log)
+        {
+            if (utf8Json == null || utf8Json.Length == 0 || utf8Json.Length > MaxProfileBytes)
+                return false;
+
+            string path = GetPlayerFilePath(saveSlot, playerKey);
+            if (string.IsNullOrEmpty(path)) return false;
+
+            try
+            {
+                // Validate that the payload is genuinely a parseable PersonalPlayerProfile before touching disk.
+                string jsonStr = Encoding.UTF8.GetString(utf8Json);
+                PersonalPlayerProfile? parsed = SaveDataUtility.DeserializeSaveData<PersonalPlayerProfile>(jsonStr);
+                if (parsed == null)
+                {
+                    log?.LogWarning($"Rejected malformed player profile JSON for '{playerKey}'.");
+                    return false;
+                }
+
+                string dir = Path.GetDirectoryName(path)!;
+                Directory.CreateDirectory(dir);
+
+                string tmpPath = path + ".tmp";
+                string bakPath = path + ".bak";
+
+                File.WriteAllBytes(tmpPath, utf8Json);
+                if (File.Exists(path))
+                {
+                    try { File.Copy(path, bakPath, overwrite: true); } catch { }
+                    File.Delete(path);
+                }
+                File.Move(tmpPath, path);
+
+                WriteWorldMeta(saveSlot);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                log?.LogWarning($"SaveProfileJsonAtomic failed for '{playerKey}' in slot {saveSlot}: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static PersonalPlayerProfile? TryLoadFile(string path, ManualLogSource? log)
+        {
+            if (!File.Exists(path)) return null;
+            try
+            {
+                string json = File.ReadAllText(path, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(json)) return null;
+                return SaveDataUtility.DeserializeSaveData<PersonalPlayerProfile>(json);
+            }
+            catch (Exception ex)
+            {
+                log?.LogWarning($"Failed to parse player profile '{path}': {ex.Message}");
+                return null;
+            }
+        }
+
+        private static void WriteWorldMeta(int saveSlot)
+        {
+            try
+            {
+                string root = GetSlotRootDir(saveSlot);
+                Directory.CreateDirectory(root);
+                string metaPath = Path.Combine(root, "world_meta.json");
+                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                string json = $"{{\"schemaVersion\":1,\"saveSlot\":{(saveSlot > 0 ? saveSlot : 1)},\"modVersion\":\"{Plugin.PluginVersion}\",\"updatedUnixMs\":{nowMs}}}\n";
+                File.WriteAllText(metaPath, json, Encoding.UTF8);
+            }
+            catch { }
+        }
+    }
+}

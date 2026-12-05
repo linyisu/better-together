@@ -18,6 +18,9 @@ namespace BetterTogether.Bridge.Patches
             var rt = BridgeRuntime.Instance;
             if (rt != null && rt.WorldSaveSync.DiskSaveGuardActive)
             {
+                // Guest sat at a bench or reached a checkpoint: block local disk write AND
+                // upload Guest's personal profile delta to Host's sidecar store!
+                rt.WorldSaveSync.TriggerGuestProfileUpload("bench/checkpoint");
                 ogCallback?.Invoke(true);
                 return false;
             }
@@ -34,6 +37,9 @@ namespace BetterTogether.Bridge.Patches
             var rt = BridgeRuntime.Instance;
             if (rt != null && rt.WorldSaveSync.DiskSaveGuardActive)
             {
+                // Guest sat at a bench or reached a checkpoint: block local disk write AND
+                // upload Guest's personal profile delta to Host's sidecar store!
+                rt.WorldSaveSync.TriggerGuestProfileUpload("bench/checkpoint");
                 ogCallback?.Invoke(true);
                 return false;
             }

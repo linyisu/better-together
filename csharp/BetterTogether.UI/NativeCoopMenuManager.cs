@@ -677,22 +677,22 @@ namespace BetterTogether.UI
             _optSparring = SpawnHorizontalOptionSlot("BT_Opt_Sparring",
                 NativeTextHelper.T("无伤切磋碰撞", "SPARRING HITBOX"),
                 onOff, cfg.EnableSparringHitbox.Value ? 1 : 0,
-                idx => cfg.EnableSparringHitbox.Value = idx == 1);
+                idx => { cfg.EnableSparringHitbox.Value = idx == 1; BridgeRuntime.Instance?.SyncHostRoomRules(); });
 
             _optBossHp = SpawnHorizontalOptionSlot("BT_Opt_BossHp",
                 NativeTextHelper.T("Boss 血量倍率", "BOSS HP SCALE"),
                 bossSteps, ClosestStepIndex(BossHpSteps, cfg.BossHpMultiplier.Value),
-                idx => cfg.BossHpMultiplier.Value = BossHpSteps[Mathf.Clamp(idx, 0, BossHpSteps.Length - 1)]);
+                idx => { cfg.BossHpMultiplier.Value = BossHpSteps[Mathf.Clamp(idx, 0, BossHpSteps.Length - 1)]; BridgeRuntime.Instance?.SyncHostRoomRules(); });
 
             _optEnemyHp = SpawnHorizontalOptionSlot("BT_Opt_EnemyHp",
                 NativeTextHelper.T("小怪血量倍率", "ENEMY HP SCALE"),
                 enemySteps, ClosestStepIndex(EnemyHpSteps, cfg.EnemyHpMultiplier.Value),
-                idx => cfg.EnemyHpMultiplier.Value = EnemyHpSteps[Mathf.Clamp(idx, 0, EnemyHpSteps.Length - 1)]);
+                idx => { cfg.EnemyHpMultiplier.Value = EnemyHpSteps[Mathf.Clamp(idx, 0, EnemyHpSteps.Length - 1)]; BridgeRuntime.Instance?.SyncHostRoomRules(); });
 
             _optWorldSync = SpawnHorizontalOptionSlot("BT_Opt_WorldSync",
                 NativeTextHelper.T("世界机关同步", "SYNC WORLD"),
                 onOff, cfg.SyncWorldProgress.Value ? 1 : 0,
-                idx => cfg.SyncWorldProgress.Value = idx == 1);
+                idx => { cfg.SyncWorldProgress.Value = idx == 1; BridgeRuntime.Instance?.SyncHostRoomRules(); });
 
             _optAudio = SpawnHorizontalOptionSlot("BT_Opt_Audio",
                 NativeTextHelper.T("队友音效同步", "TEAMMATE SFX"),

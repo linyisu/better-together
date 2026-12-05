@@ -431,8 +431,8 @@ namespace BetterTogether.Bridge.Sync
             if (players <= 1) return;
 
             float multPerExtra = e.IsBoss
-                ? Mathf.Max(0f, _runtime.Config.BossHpMultiplier.Value)
-                : Mathf.Max(0f, _runtime.Config.EnemyHpMultiplier.Value);
+                ? Mathf.Max(0f, _runtime.EffectiveBossHpMultiplier)
+                : Mathf.Max(0f, _runtime.EffectiveEnemyHpMultiplier);
             float divisor = 1f + multPerExtra * (players - 1);
             if (divisor <= 1.01f) return;
 
@@ -527,7 +527,7 @@ namespace BetterTogether.Bridge.Sync
             string sceneName = SceneManager.GetActiveScene().name;
             if (string.IsNullOrEmpty(sceneName)) return;
 
-            RegisterEnemyInternal(hm, sceneName, sceneId, BossSceneController.IsBossScene, Mathf.Max(1, _runtime.Config.BossHpThreshold.Value));
+            RegisterEnemyInternal(hm, sceneName, sceneId, BossSceneController.IsBossScene, Mathf.Max(1, _runtime.EffectiveBossHpThreshold));
         }
 
         private void ScanCurrentSceneEnemies()
@@ -538,7 +538,7 @@ namespace BetterTogether.Bridge.Sync
 
             var hms = UnityEngine.Object.FindObjectsByType<HealthManager>(FindObjectsInactive.Include, FindObjectsSortMode.None);
             bool isBossScene = BossSceneController.IsBossScene;
-            int bossHpThreshold = Mathf.Max(1, _runtime.Config.BossHpThreshold.Value);
+            int bossHpThreshold = Mathf.Max(1, _runtime.EffectiveBossHpThreshold);
 
             for (int i = 0; i < hms.Length; i++)
             {

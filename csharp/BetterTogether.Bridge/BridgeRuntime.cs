@@ -25,6 +25,52 @@ namespace BetterTogether.Bridge
         public NativeEngine? Engine { get; private set; }
         public SteamSocketsAdapter SteamAdapter { get; private set; } = null!;
 
+        // Effective gameplay room rules: Host uses local Config; Guest uses Host's authoritative synced rules in-memory.
+        public float EffectiveBossHpMultiplier =>
+            !Session.IsHost && Session.HostRoomRules.HasValue
+                ? Session.HostRoomRules.Value.BossHpMultiplier
+                : Config.BossHpMultiplier.Value;
+
+        public float EffectiveEnemyHpMultiplier =>
+            !Session.IsHost && Session.HostRoomRules.HasValue
+                ? Session.HostRoomRules.Value.EnemyHpMultiplier
+                : Config.EnemyHpMultiplier.Value;
+
+        public int EffectiveBossHpThreshold =>
+            !Session.IsHost && Session.HostRoomRules.HasValue
+                ? Session.HostRoomRules.Value.BossHpThreshold
+                : Config.BossHpThreshold.Value;
+
+        public bool EffectiveSyncWorldProgress =>
+            !Session.IsHost && Session.HostRoomRules.HasValue
+                ? Session.HostRoomRules.Value.SyncWorldProgress
+                : Config.SyncWorldProgress.Value;
+
+        public bool EffectiveEnableSparringHitbox =>
+            !Session.IsHost && Session.HostRoomRules.HasValue
+                ? Session.HostRoomRules.Value.EnableSparringHitbox
+                : Config.EnableSparringHitbox.Value;
+
+        public RoomRules BuildLocalRoomRules() => new RoomRules
+        {
+            BossHpMultiplier = Config.BossHpMultiplier.Value,
+            EnemyHpMultiplier = Config.EnemyHpMultiplier.Value,
+            BossHpThreshold = Config.BossHpThreshold.Value,
+            SyncWorldProgress = Config.SyncWorldProgress.Value,
+            EnableSparringHitbox = Config.EnableSparringHitbox.Value,
+        };
+
+        public void SyncHostRoomRules(uint targetPlayerId = 0)
+        {
+            if (!Session.IsHost) return;
+            EnqueueEvent(new BridgeEvent
+            {
+                Kind = BridgeEventKind.SyncRoomRules,
+                PlayerId = targetPlayerId,
+                Rules = BuildLocalRoomRules(),
+            });
+        }
+
         public PlayerSyncBridge PlayerSync { get; private set; } = null!;
         public VfxSyncBridge VfxSync { get; private set; } = null!;
         public EnemySyncBridge EnemySync { get; private set; } = null!;
@@ -333,6 +379,24 @@ namespace BetterTogether.Bridge
 
         private void DisconnectEngineOnly(string reason)
         {
+            // Flush Guest's personal profile delta BEFORE tearing down the transport so their latest
+            // crests, tool equips, rosaries, and shards are persisted on Host!
+            if (Session.IsActive && !Session.IsHost && Engine != null && !Engine.IsDisposed)
+            {
+                try
+                {
+                    if (WorldSaveSync.TriggerGuestProfileUpload("disconnect", force: true) && _outboundEvents.Count > 0)
+                    {
+                        Engine.PushEvents(_outboundEvents);
+                        _outboundEvents.Clear();
+                        SteamAdapter.Tick(Engine);
+                        Engine.Tick((ulong)_clock.ElapsedMilliseconds, _inboundCommands);
+                        _inboundCommands.Clear();
+                    }
+                }
+                catch { }
+            }
+
             // Invalidate any in-flight async HostIrohRoom task without blocking Unity's main thread.
             _hostRequestSeq++;
             bool hostBusy = _pendingHostTask != null && !_pendingHostTask.IsCompleted;
@@ -678,6 +742,7 @@ namespace BetterTogether.Bridge
                     }
                     PlayerSync.ForceSendCurrentScene();
                     PlayerSync.RefreshAvatarVisibilities();
+                    WorldSaveSync.SendLocalIdentity();
                     Log.LogInfo($"Connected to room (local=#{Session.LocalPlayerId}, host=#{Session.HostPlayerId}, peers={Session.RemotePeers.Count})");
                     return true;
 
@@ -729,6 +794,8 @@ namespace BetterTogether.Bridge
                             SceneId = cmd.Peer.SceneId,
                         };
                         PlayerSync.RefreshAvatarVisibilities();
+                        if (Session.IsHost)
+                            SyncHostRoomRules(cmd.Peer.PlayerId);
                         Log.LogInfo($"Peer joined: #{cmd.Peer.PlayerId} '{cmd.Peer.Name}' (scene='{cmd.Peer.SceneName}')");
                     }
                     return true;
@@ -856,12 +923,32 @@ namespace BetterTogether.Bridge
                     AudioAndMap.HandleRemoteMapPos(cmd.PlayerId, cmd.FloatA, cmd.FloatB);
                     return false;
 
+                case BridgeCommandKind.PeerIdentityUpdated:
+                    WorldSaveSync.HandlePeerIdentityUpdated(cmd.PlayerId, cmd.TextA, cmd.TextB);
+                    return false;
+
+                case BridgeCommandKind.ApplyRoomRules:
+                    Session.HostRoomRules = cmd.Rules;
+                    Log.LogInfo(
+                        $"Applied Host room rules (bossHp=+{cmd.Rules.BossHpMultiplier:F2}x, enemyHp=+{cmd.Rules.EnemyHpMultiplier:F2}x, " +
+                        $"bossThresh={cmd.Rules.BossHpThreshold}, worldSync={cmd.Rules.SyncWorldProgress}, spar={cmd.Rules.EnableSparringHitbox})");
+                    return true;
+
+                case BridgeCommandKind.SaveGuestProfile:
+                    WorldSaveSync.HandleSaveGuestProfile(cmd.PlayerId, cmd.TextA, cmd.Bytes);
+                    return false;
+
                 default:
                     return false;
             }
         }
 
-        private void OnApplicationQuit() => ShutdownEngine();
+        private void OnApplicationQuit()
+        {
+            if (Session.IsActive && !Session.IsHost)
+                DisconnectEngineOnly("application quit");
+            ShutdownEngine();
+        }
 
         private void OnDestroy()
         {

@@ -26,7 +26,7 @@ namespace BetterTogether.Bridge.Sync
         public IHitResponder.HitResponse Hit(HitInstance damageInstance)
         {
             var rt = BridgeRuntime.Instance;
-            if (rt == null || !rt.Session.IsActive || !rt.Config.EnableSparringHitbox.Value)
+            if (rt == null || !rt.Session.IsActive || !rt.EffectiveEnableSparringHitbox)
                 return IHitResponder.Response.None;
 
             // Only react to local Hornet attacks (never environmental hazards or enemy AoEs on Layer 11)
@@ -205,7 +205,7 @@ namespace BetterTogether.Bridge.Sync
 
             if (_sparHitboxGo != null)
             {
-                bool sparEnabled = rt == null || rt.Config.EnableSparringHitbox.Value;
+                bool sparEnabled = rt == null || rt.EffectiveEnableSparringHitbox;
                 if (_sparHitboxGo.activeSelf != sparEnabled)
                     _sparHitboxGo.SetActive(sparEnabled);
             }
@@ -428,7 +428,7 @@ namespace BetterTogether.Bridge.Sync
             responder.TargetPlayerId = PlayerId;
             responder.OwnerAvatar = this;
 
-            bool sparEnabled = BridgeRuntime.Instance == null || BridgeRuntime.Instance.Config.EnableSparringHitbox.Value;
+            bool sparEnabled = BridgeRuntime.Instance == null || BridgeRuntime.Instance.EffectiveEnableSparringHitbox;
             _sparHitboxGo.SetActive(sparEnabled);
         }
 

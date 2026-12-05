@@ -6,6 +6,7 @@ namespace BetterTogether.Bridge
     public sealed class BridgeConfig
     {
         public ConfigEntry<string> PlayerName { get; }
+        public ConfigEntry<string> PersistentPlayerUuid { get; }
         public ConfigEntry<string> DefaultRoomName { get; }
         public ConfigEntry<string> DefaultRoomPin { get; }
         public ConfigEntry<string> LastDirectIp { get; }
@@ -27,6 +28,7 @@ namespace BetterTogether.Bridge
         public ConfigEntry<float> EnemyHpMultiplier { get; }
         public ConfigEntry<int> BossHpThreshold { get; }
         public ConfigEntry<bool> SyncWorldProgress { get; }
+        public ConfigEntry<bool> EnablePersistentPlayerProfiles { get; }
         public ConfigEntry<bool> EnableRemoteAudio { get; }
         public ConfigEntry<bool> EnableMapIcons { get; }
         public ConfigEntry<bool> ShowNameplates { get; }
@@ -39,6 +41,10 @@ namespace BetterTogether.Bridge
                 : System.Environment.UserName;
             PlayerName = cfg.Bind("General", "PlayerName", defaultName,
                 "Display name shown to teammates");
+            PersistentPlayerUuid = cfg.Bind("General", "PersistentPlayerUuid", System.Guid.NewGuid().ToString("N"),
+                "Stable local UUID used to persist your co-op character profile when Steam is unavailable");
+            if (string.IsNullOrWhiteSpace(PersistentPlayerUuid.Value))
+                PersistentPlayerUuid.Value = System.Guid.NewGuid().ToString("N");
             DefaultRoomName = cfg.Bind("General", "DefaultRoomName", "Pharloom",
                 "Default room name when hosting");
             DefaultRoomPin = cfg.Bind("General", "DefaultRoomPin", "",
@@ -84,6 +90,8 @@ namespace BetterTogether.Bridge
                 "Fallback HP threshold to classify an enemy as a Boss when no BossSceneController is present");
             SyncWorldProgress = cfg.Bind("Gameplay", "SyncWorldProgress", true,
                 "Sync doors, levers, walls, and world flags across players");
+            EnablePersistentPlayerProfiles = cfg.Bind("Gameplay", "EnablePersistentPlayerProfiles", true,
+                "Persist each Guest's crests, tools, rosaries, shards, and upgrades in Host sidecar files (MC-style co-op saves)");
             EnableRemoteAudio = cfg.Bind("Audio", "EnableRemoteAudio", true,
                 "Play distance-attenuated action and skill SFX from teammates");
             EnableMapIcons = cfg.Bind("UI", "EnableMapIcons", true,

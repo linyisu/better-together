@@ -312,7 +312,7 @@ namespace BetterTogether.Bridge.Sync
 
                 bool canNudge = !_cachedHero.controlReqlinquished &&
                                 (PlayerData.instance == null || !PlayerData.instance.atBench);
-                if (canNudge && _cachedRb != null && _runtime.Config.EnableSparringHitbox.Value)
+                if (canNudge && _cachedRb != null && _runtime.EffectiveEnableSparringHitbox)
                 {
                     float rad = direction * Mathf.Deg2Rad;
                     Vector2 impulse = new Vector2(Mathf.Cos(rad), Mathf.Sin(rad) * 0.4f) * 5.5f;

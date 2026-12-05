@@ -15,6 +15,8 @@ namespace BetterTogether.Bridge
     {
         public uint PlayerId;
         public string Name = string.Empty;
+        public string PlayerKey = string.Empty;
+        public string ModVersion = string.Empty;
         public string SceneName = string.Empty;
         public uint SceneId;
         public RemotePlayerAvatar? Avatar;
@@ -48,6 +50,8 @@ namespace BetterTogether.Bridge
         public uint CurrentSceneId { get; set; }
         public string StatusNotice { get; set; } = string.Empty;
         public float StatusNoticeUpdatedAt { get; set; }
+        /// <summary>Authoritative room rules received from the Host (applied on Guest in-memory only).</summary>
+        public RoomRules? HostRoomRules { get; set; }
 
         public Dictionary<uint, RemotePeerState> RemotePeers { get; } = new Dictionary<uint, RemotePeerState>();
         public Dictionary<uint, uint> SceneOwners { get; } = new Dictionary<uint, uint>();
@@ -111,6 +115,7 @@ namespace BetterTogether.Bridge
             DatagramsSent = 0;
             ActiveTicket = string.Empty;
             ActiveRoomPin = string.Empty;
+            HostRoomRules = null;
         }
     }
 }
