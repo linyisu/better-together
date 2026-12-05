@@ -32,6 +32,7 @@ namespace BetterTogether.Bridge
         public ConfigEntry<bool> EnableRemoteAudio { get; }
         public ConfigEntry<bool> EnableMapIcons { get; }
         public ConfigEntry<bool> ShowNameplates { get; }
+        public ConfigEntry<bool> ShowOffscreenIndicators { get; }
         public ConfigEntry<bool> EnableSparringHitbox { get; }
         public ConfigEntry<float> CloakHueShift { get; }
 
@@ -98,7 +99,9 @@ namespace BetterTogether.Bridge
             EnableMapIcons = cfg.Bind("UI", "EnableMapIcons", true,
                 "Show teammate compass markers on Quick Map and Wide Map");
             ShowNameplates = cfg.Bind("UI", "ShowNameplates", true,
-                "Show native TMP overhead nameplates above teammates");
+                "Show native overhead nameplates above teammates");
+            ShowOffscreenIndicators = cfg.Bind("UI", "ShowOffscreenIndicators", true,
+                "Show screen-edge directional arrow + distance when a same-scene teammate is off-screen");
             EnableSparringHitbox = cfg.Bind("Gameplay", "EnableSparringHitbox", true,
                 "Allow non-damaging sparring/pogo sword clashes between teammates (strictly zero PvP damage)");
             CloakHueShift = cfg.Bind("UI", "CloakHueShift", 0f,

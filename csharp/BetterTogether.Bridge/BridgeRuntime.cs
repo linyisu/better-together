@@ -83,6 +83,7 @@ namespace BetterTogether.Bridge
         public EnemySyncBridge EnemySync { get; private set; } = null!;
         public WorldSaveSyncBridge WorldSaveSync { get; private set; } = null!;
         public AudioAndMapBridge AudioAndMap { get; private set; } = null!;
+        public OffscreenIndicatorOverlay OffscreenIndicators { get; private set; } = null!;
 
         public event Action? OnSessionChanged;
         public event Action<string>? OnIrohRoomHosted;
@@ -152,6 +153,7 @@ namespace BetterTogether.Bridge
             EnemySync = new EnemySyncBridge(this);
             WorldSaveSync = new WorldSaveSyncBridge(this);
             AudioAndMap = new AudioAndMapBridge(this);
+            OffscreenIndicators = new OffscreenIndicatorOverlay(this);
 
             EnsureEngineCreated(config.PreferredBackend.Value);
         }
@@ -474,6 +476,7 @@ namespace BetterTogether.Bridge
             EnemySync.Reset();
             WorldSaveSync.ResetSessionOnly();
             AudioAndMap.Reset();
+            OffscreenIndicators.Reset();
         }
 
         private void Update()
@@ -640,6 +643,7 @@ namespace BetterTogether.Bridge
             // 7. Apply lightweight per-frame visual maintenance
             PlayerSync.TickApply();
             AudioAndMap.TickApply();
+            OffscreenIndicators.TickApply();
             long t4 = Stopwatch.GetTimestamp();
 
             if (Session.IsActive && Session.RemotePeers.Count > 0)
@@ -818,6 +822,7 @@ namespace BetterTogether.Bridge
                         Session.RemotePeers.Remove(cmd.PlayerId);
                     }
                     AudioAndMap.RemovePeer(cmd.PlayerId);
+                    OffscreenIndicators.RemovePeer(cmd.PlayerId);
                     return true;
 
                 case BridgeCommandKind.PeerSceneChanged:
@@ -971,6 +976,7 @@ namespace BetterTogether.Bridge
 
         private void ShutdownEngine()
         {
+            OffscreenIndicators?.Destroy();
             SteamAdapter?.Dispose();
             Engine?.Dispose();
             Engine = null;
