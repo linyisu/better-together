@@ -612,6 +612,30 @@ namespace BetterTogether.Bridge.Sync
             catch { }
         }
 
+        public static Font? GetCachedGameUiFont()
+        {
+            ResolveGameUiFont();
+            return _cachedGameUiFont;
+        }
+
+        public static Color GetPlayerAccentColor(uint playerId, float cloakHueShift)
+        {
+            if (Mathf.Abs(cloakHueShift) > 0.005f)
+            {
+                float h = Mathf.Repeat(cloakHueShift, 1f);
+                return Color.HSVToRGB(h, 0.72f, 0.98f);
+            }
+            // Distinct high-contrast fallback colors when peer uses default crimson cloak
+            return (playerId % 5) switch
+            {
+                0 => new Color(0.30f, 0.85f, 1.00f, 0.98f), // Glacier Cyan
+                1 => new Color(0.95f, 0.36f, 0.42f, 0.98f), // Host Crimson
+                2 => new Color(0.30f, 0.85f, 1.00f, 0.98f), // Glacier Cyan
+                3 => new Color(0.35f, 0.88f, 0.56f, 0.98f), // Moss Emerald
+                _ => new Color(0.75f, 0.52f, 1.00f, 0.98f), // Silk Violet
+            };
+        }
+
         private static void ResolveGameUiFont()
         {
             if (_cachedGameUiFont != null && _cachedGameUiFont.material != null) return;

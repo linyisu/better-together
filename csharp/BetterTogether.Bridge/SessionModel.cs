@@ -20,6 +20,7 @@ namespace BetterTogether.Bridge
         public string SceneName = string.Empty;
         public uint SceneId;
         public RemotePlayerAvatar? Avatar;
+        public float CloakHueShift;
         public float MapX;
         public float MapY;
         public bool HasMapPos;
