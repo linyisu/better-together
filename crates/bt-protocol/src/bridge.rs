@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     EnemyDamageInfo, HostSaveSyncMode, LanAnnouncement, MotionSnapshot, NetEntityId, PeerSummary,
-    PlayerId, SceneId, ToolCrestId, VfxInstanceId, WorldFlagValue,
+    PlayerId, RoomRules, SceneId, ToolCrestId, VfxInstanceId, WorldFlagValue,
 };
 
 /// Batch of local game events pushed from C# into Rust once per frame.
@@ -139,6 +139,21 @@ pub enum BridgeEvent {
     SendPeerNotice {
         target_player_id: PlayerId,
         message: String,
+    },
+    /// Report stable cross-session identity (`steam:<id>` / `lan:<uuid>`) & Mod version to Host.
+    SetLocalIdentity {
+        player_key: String,
+        mod_version: String,
+    },
+    /// Host pushes authoritative gameplay room rules to a specific peer (or whole room if `NONE`).
+    SyncRoomRules {
+        target_player_id: PlayerId,
+        rules: RoomRules,
+    },
+    /// Guest uploads personal save profile JSON (raw UTF-8; Rust zstd-compresses before sending).
+    UploadPlayerProfile {
+        player_key: String,
+        raw_profile_json: Vec<u8>,
     },
 }
 
@@ -335,6 +350,22 @@ pub enum BridgeCommand {
         player_id: PlayerId,
         x: f32,
         y: f32,
+    },
+    /// Host receives a peer's stable player_key and Mod version for version check & save persistence.
+    PeerIdentityUpdated {
+        player_id: PlayerId,
+        player_key: String,
+        mod_version: String,
+    },
+    /// Guest receives authoritative Host room rules to apply in-memory for the active session.
+    ApplyRoomRules {
+        rules: RoomRules,
+    },
+    /// Host receives a Guest's decompressed personal save profile JSON to persist in sidecar storage.
+    SaveGuestProfile {
+        player_id: PlayerId,
+        player_key: String,
+        raw_profile_json: Vec<u8>,
     },
 }
 

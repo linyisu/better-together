@@ -371,6 +371,69 @@ static class Program
         if (!gotSave)
             throw new Exception("Client did not receive ApplyHostSave over DirectLan");
 
-        Console.WriteLine("[PASS] Live DirectLan TCP PeerNotice + HostSaveData roundtrip");
+        // 3. Protocol v3: PeerIdentity, RoomRulesSync, and zstd UploadPlayerProfile roundtrip
+        client.PushEvents(new[]
+        {
+            new BridgeEvent
+            {
+                Kind = BridgeEventKind.SetLocalIdentity,
+                TextA = "steam_76561199511686169",
+                TextB = "0.2.0",
+            },
+            new BridgeEvent
+            {
+                Kind = BridgeEventKind.UploadPlayerProfile,
+                TextA = "steam_76561199511686169",
+                Bytes = System.Text.Encoding.UTF8.GetBytes("{\"schemaVersion\":1,\"currentCrestId\":\"Reaper\",\"geo\":420}"),
+            },
+        });
+        host.PushEvents(new[]
+        {
+            new BridgeEvent
+            {
+                Kind = BridgeEventKind.SyncRoomRules,
+                PlayerId = requesterId,
+                Rules = new RoomRules
+                {
+                    BossHpMultiplier = 1.75f,
+                    EnemyHpMultiplier = 0.8f,
+                    BossHpThreshold = 200,
+                    SyncWorldProgress = true,
+                    EnableSparringHitbox = false,
+                },
+            },
+        });
+
+        bool gotIdentity = false;
+        bool gotProfile = false;
+        bool gotRules = false;
+        for (ulong step = 200; step < 260; step++)
+        {
+            ulong now = step * 16;
+            host.Tick(now, hostCmds);
+            client.Tick(now, clientCmds);
+            foreach (var c in hostCmds)
+            {
+                if (c.Kind == BridgeCommandKind.PeerIdentityUpdated && c.PlayerId == 2 && c.TextA == "steam_76561199511686169" && c.TextB == "0.2.0")
+                    gotIdentity = true;
+                if (c.Kind == BridgeCommandKind.SaveGuestProfile && c.PlayerId == 2 && c.TextA == "steam_76561199511686169" &&
+                    c.Bytes != null && System.Text.Encoding.UTF8.GetString(c.Bytes).Contains("\"Reaper\""))
+                    gotProfile = true;
+            }
+            foreach (var c in clientCmds)
+            {
+                if (c.Kind == BridgeCommandKind.ApplyRoomRules &&
+                    Math.Abs(c.Rules.BossHpMultiplier - 1.75f) < 0.001f &&
+                    c.Rules.BossHpThreshold == 200 &&
+                    !c.Rules.EnableSparringHitbox)
+                    gotRules = true;
+            }
+            if (gotIdentity && gotProfile && gotRules) break;
+            Thread.Sleep(5);
+        }
+        if (!gotIdentity || !gotProfile || !gotRules)
+            throw new Exception($"Protocol v3 roundtrip failed: id={gotIdentity} profile={gotProfile} rules={gotRules}");
+
+        Console.WriteLine("[PASS] Live DirectLan TCP PeerNotice + HostSaveData + Protocol v3 Identity/Rules/Profile roundtrip");
     }
 }

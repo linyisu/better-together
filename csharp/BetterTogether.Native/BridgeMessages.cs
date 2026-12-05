@@ -63,6 +63,24 @@ namespace BetterTogether.Native
         public float ScaleX;
     }
 
+    public struct RoomRules
+    {
+        public float BossHpMultiplier;
+        public float EnemyHpMultiplier;
+        public int BossHpThreshold;
+        public bool SyncWorldProgress;
+        public bool EnableSparringHitbox;
+
+        public static RoomRules Default => new RoomRules
+        {
+            BossHpMultiplier = 1.0f,
+            EnemyHpMultiplier = 0.5f,
+            BossHpThreshold = 160,
+            SyncWorldProgress = true,
+            EnableSparringHitbox = true,
+        };
+    }
+
     public struct PeerSummary
     {
         public uint PlayerId;
@@ -140,6 +158,9 @@ namespace BetterTogether.Native
         LocalPlayerAudio = 21,
         LocalPlayerMapPos = 22,
         SendPeerNotice = 23,
+        SetLocalIdentity = 24,
+        SyncRoomRules = 25,
+        UploadPlayerProfile = 26,
     }
 
     /// <summary>
@@ -179,6 +200,9 @@ namespace BetterTogether.Native
         RemotePlayerSparHit = 29,
         RemotePlayerAudio = 30,
         RemotePlayerMapPos = 31,
+        PeerIdentityUpdated = 32,
+        ApplyRoomRules = 33,
+        SaveGuestProfile = 34,
     }
 
     public struct SteamOutboundFrame
@@ -202,6 +226,7 @@ namespace BetterTogether.Native
         public HostSaveSyncMode SaveMode;
         public EnemyDamageInfo Damage;
         public WorldFlagValue WorldFlag;
+        public RoomRules Rules;
         public int IntA;
         public float FloatA;
         public float FloatB;
@@ -227,6 +252,7 @@ namespace BetterTogether.Native
         public HostSaveSyncMode SaveMode;
         public EnemyDamageInfo Damage;
         public WorldFlagValue WorldFlag;
+        public RoomRules Rules;
         public PeerSummary Peer;
         public List<PeerSummary>? Peers;
         public List<(uint SceneId, uint OwnerId)>? SceneOwners;
@@ -400,6 +426,18 @@ namespace BetterTogether.Native
                 case BridgeEventKind.SendPeerNotice:
                     w.WriteVarUInt32(ev.PlayerId);
                     w.WriteString(ev.TextA);
+                    break;
+                case BridgeEventKind.SetLocalIdentity:
+                    w.WriteString(ev.TextA);
+                    w.WriteString(ev.TextB);
+                    break;
+                case BridgeEventKind.SyncRoomRules:
+                    w.WriteVarUInt32(ev.PlayerId);
+                    WriteRoomRules(w, ev.Rules);
+                    break;
+                case BridgeEventKind.UploadPlayerProfile:
+                    w.WriteString(ev.TextA);
+                    w.WriteBytes(ev.Bytes);
                     break;
                 default:
                     throw new InvalidDataException($"Unknown BridgeEventKind: {ev.Kind}");
@@ -628,6 +666,19 @@ namespace BetterTogether.Native
                     cmd.FloatA = r.ReadF32();
                     cmd.FloatB = r.ReadF32();
                     break;
+                case BridgeCommandKind.PeerIdentityUpdated:
+                    cmd.PlayerId = r.ReadVarUInt32();
+                    cmd.TextA = r.ReadString();
+                    cmd.TextB = r.ReadString();
+                    break;
+                case BridgeCommandKind.ApplyRoomRules:
+                    cmd.Rules = ReadRoomRules(ref r);
+                    break;
+                case BridgeCommandKind.SaveGuestProfile:
+                    cmd.PlayerId = r.ReadVarUInt32();
+                    cmd.TextA = r.ReadString();
+                    cmd.Bytes = r.ReadBytes();
+                    break;
                 default:
                     throw new InvalidDataException($"Unknown BridgeCommandKind: {kind}");
             }
@@ -644,6 +695,24 @@ namespace BetterTogether.Native
             w.WriteF32(s.Vy);
             w.WriteF32(s.ScaleX);
         }
+
+        private static void WriteRoomRules(PostcardWriter w, in RoomRules rules)
+        {
+            w.WriteF32(rules.BossHpMultiplier);
+            w.WriteF32(rules.EnemyHpMultiplier);
+            w.WriteVarInt32(rules.BossHpThreshold);
+            w.WriteBool(rules.SyncWorldProgress);
+            w.WriteBool(rules.EnableSparringHitbox);
+        }
+
+        private static RoomRules ReadRoomRules(ref PostcardReader r) => new RoomRules
+        {
+            BossHpMultiplier = r.ReadF32(),
+            EnemyHpMultiplier = r.ReadF32(),
+            BossHpThreshold = r.ReadVarInt32(),
+            SyncWorldProgress = r.ReadBool(),
+            EnableSparringHitbox = r.ReadBool(),
+        };
 
         private static InterpolatedPose ReadPose(ref PostcardReader r) => new InterpolatedPose
         {

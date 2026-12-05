@@ -575,9 +575,8 @@ mod tests {
         let base = 0.03;
         let mut interp = SnapshotInterpolator::new(base, 0.12, 256.0).with_adaptive_delay(base, 0.25);
         // Every 3rd packet is 100 ms late -> p90 lateness >= 100 ms -> delay grows immediately.
-        let mut t = 0.0;
         for i in 0..90u32 {
-            t = i as f64 * 0.033;
+            let t = i as f64 * 0.033;
             let local = t + 0.005 + if i % 3 == 2 { 0.100 } else { 0.0 };
             interp.push(snap(i + 1, (t * 1000.0) as u32, (t * 10.0) as f32, 10.0), local);
             interp.sample(local);

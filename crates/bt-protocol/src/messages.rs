@@ -5,7 +5,9 @@ use crate::ids::{NetEntityId, PlayerId, SceneId, VfxInstanceId};
 /// Wire protocol version checked during handshake.
 /// v2: `PlayerAnim` carries a `seq` and travels on the unreliable channel (repeated, de-duplicated
 /// by the receiver); small unreliable packets are coalesced into `WirePacket::Batch` datagrams.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// v3: Adds `PeerIdentity` (stable `player_key` + `mod_version`), `RoomRulesSync` (host gameplay
+/// rules), and `UploadPlayerProfile` (zstd-compressed per-player persistent save delta).
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// ALPN identifier negotiated over QUIC / iroh.
 pub const ALPN: &[u8] = b"better-together/silksong/1";
@@ -79,6 +81,28 @@ pub struct MotionSnapshot {
     pub vx: f32,
     pub vy: f32,
     pub scale_x: f32,
+}
+
+/// Authoritative gameplay room rules pushed by the room Host to Guests upon join / settings change.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RoomRules {
+    pub boss_hp_multiplier: f32,
+    pub enemy_hp_multiplier: f32,
+    pub boss_hp_threshold: i32,
+    pub sync_world_progress: bool,
+    pub enable_sparring_hitbox: bool,
+}
+
+impl Default for RoomRules {
+    fn default() -> Self {
+        Self {
+            boss_hp_multiplier: 1.0,
+            enemy_hp_multiplier: 0.5,
+            boss_hp_threshold: 160,
+            sync_world_progress: true,
+            enable_sparring_hitbox: true,
+        }
+    }
 }
 
 /// Summary of a room member sent in `Welcome` and `PlayerJoined`.
@@ -320,6 +344,24 @@ pub enum WirePacket {
     /// same tick (player/enemy motion, VFX moves, audio, anim repeats). Built only at the transport
     /// egress by `BatchingTransport`; receivers unwrap it before routing the inner packets.
     Batch(Vec<WirePacket>),
+
+    // --- Protocol v3: Persistent Player Identity, Room Rules & Per-Player Save Profiles ---
+    /// Guest reports its stable cross-session player key (`steam:<id>` or persistent `lan:<uuid>`)
+    /// and Mod version right after `Welcome` on the ordered Reliable stream.
+    PeerIdentity {
+        player_key: String,
+        mod_version: String,
+    },
+    /// Host pushes authoritative gameplay room rules to a specific joining peer (or whole room if `NONE`).
+    RoomRulesSync {
+        target_player_id: PlayerId,
+        rules: RoomRules,
+    },
+    /// Guest uploads its personal save delta (zstd-compressed UTF-8 JSON) to Host for sidecar persistence.
+    UploadPlayerProfile {
+        player_key: String,
+        zstd_profile_json: Vec<u8>,
+    },
 }
 
 impl WirePacket {
@@ -399,6 +441,16 @@ impl WirePacket {
             | Self::TeleportResponse { target_player_id, .. }
             | Self::PeerNotice { target_player_id, .. } => {
                 ForwardScope::Targeted(*target_player_id)
+            }
+            Self::PeerIdentity { .. } | Self::UploadPlayerProfile { .. } => {
+                ForwardScope::Targeted(PlayerId::HOST)
+            }
+            Self::RoomRulesSync { target_player_id, .. } => {
+                if *target_player_id == PlayerId::NONE {
+                    ForwardScope::Room
+                } else {
+                    ForwardScope::Targeted(*target_player_id)
+                }
             }
         }
     }

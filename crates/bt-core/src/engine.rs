@@ -1795,6 +1795,36 @@ impl CoopEngine {
                 self.pending_commands
                     .push(BridgeCommand::ErrorNotice { message });
             }
+            WirePacket::PeerIdentity {
+                player_key,
+                mod_version,
+            } => {
+                self.pending_commands
+                    .push(BridgeCommand::PeerIdentityUpdated {
+                        player_id: sender,
+                        player_key,
+                        mod_version,
+                    });
+            }
+            WirePacket::RoomRulesSync { rules, .. } => {
+                self.pending_commands
+                    .push(BridgeCommand::ApplyRoomRules { rules });
+            }
+            WirePacket::UploadPlayerProfile {
+                player_key,
+                zstd_profile_json,
+            } => match decompress_bounded(&zstd_profile_json, 2 * 1024 * 1024) {
+                Ok(raw_profile_json) => {
+                    self.pending_commands.push(BridgeCommand::SaveGuestProfile {
+                        player_id: sender,
+                        player_key,
+                        raw_profile_json,
+                    });
+                }
+                Err(e) => {
+                    warn!(?sender, %player_key, "Failed to decompress guest player profile: {e}");
+                }
+            },
             WirePacket::Hello { .. } | WirePacket::Ping { .. } => {}
         }
     }
@@ -2044,6 +2074,30 @@ fn bridge_event_to_packet(event: BridgeEvent, host_id: PlayerId) -> Option<WireP
             target_player_id,
             message,
         },
+        BridgeEvent::SetLocalIdentity {
+            player_key,
+            mod_version,
+        } => WirePacket::PeerIdentity {
+            player_key,
+            mod_version,
+        },
+        BridgeEvent::SyncRoomRules {
+            target_player_id,
+            rules,
+        } => WirePacket::RoomRulesSync {
+            target_player_id,
+            rules,
+        },
+        BridgeEvent::UploadPlayerProfile {
+            player_key,
+            raw_profile_json,
+        } => {
+            let zstd_profile_json = compress_bytes(&raw_profile_json).ok()?;
+            WirePacket::UploadPlayerProfile {
+                player_key,
+                zstd_profile_json,
+            }
+        }
     })
 }
 

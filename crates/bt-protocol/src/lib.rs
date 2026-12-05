@@ -15,7 +15,7 @@ pub use codec::{
 pub use ids::{NetEntityId, PlayerId, SceneId, VfxInstanceId};
 pub use messages::{
     ChannelKind, EnemyDamageInfo, ForwardScope, HostSaveSyncMode, LanAnnouncement, MotionSnapshot,
-    PeerSummary, ToolCrestId, WireEnvelope, WirePacket, WorldFlagValue, ALPN, LAN_DISCOVERY_PORT,
-    MAX_DATAGRAM_BYTES, MAX_RELIABLE_FRAME_BYTES, PROTOCOL_VERSION,
+    PeerSummary, RoomRules, ToolCrestId, WireEnvelope, WirePacket, WorldFlagValue, ALPN,
+    LAN_DISCOVERY_PORT, MAX_DATAGRAM_BYTES, MAX_RELIABLE_FRAME_BYTES, PROTOCOL_VERSION,
 };
 pub use world_filter::WorldFlagFilter;
