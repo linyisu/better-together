@@ -35,6 +35,13 @@ namespace BetterTogether.Bridge
         public uint LocalPlayerId { get; set; }
         public uint HostPlayerId { get; set; }
         public uint RttMs { get; set; }
+        /// <summary>Worst p90 packet lateness across remote streams (ms). This, not <see cref="RttMs"/>, is what causes rubber-banding.</summary>
+        public uint JitterMs { get; set; }
+        /// <summary>Interpolation delay currently applied to remote avatars (ms).</summary>
+        public uint InterpDelayMs { get; set; }
+        public DatagramState Datagram { get; set; }
+        public ulong CoalescedPackets { get; set; }
+        public ulong DatagramsSent { get; set; }
         public string ActiveTicket { get; set; } = string.Empty;
         public string ActiveRoomPin { get; set; } = string.Empty;
         public string CurrentSceneName { get; set; } = string.Empty;
@@ -97,6 +104,11 @@ namespace BetterTogether.Bridge
             LocalPlayerId = 0;
             HostPlayerId = 0;
             RttMs = 0;
+            JitterMs = 0;
+            InterpDelayMs = 0;
+            Datagram = DatagramState.Unknown;
+            CoalescedPackets = 0;
+            DatagramsSent = 0;
             ActiveTicket = string.Empty;
             ActiveRoomPin = string.Empty;
         }

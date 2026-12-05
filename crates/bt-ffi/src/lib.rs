@@ -1,6 +1,11 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+use std::sync::{Mutex, OnceLock};
+
+use tracing::field::Visit;
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::Layer;
 
 use bt_core::{ConnectionState, CoopEngine, EngineConfig, TransportBackendKind};
 use bt_protocol::{decode_raw, encode_raw, BridgeEventBatch, NetEntityId, SceneId};
@@ -59,8 +64,15 @@ pub struct BtEngineConfig {
     pub enable_lan_discovery: bool,
     /// Automatically attempt non-blocking reconnection on unexpected network drop.
     pub auto_reconnect: bool,
-    /// Snapshot interpolation buffer delay in milliseconds (recommended 40-80).
+    /// Base snapshot interpolation buffer delay in milliseconds (floor; recommended 50-80).
     pub interpolation_delay_ms: u32,
+    /// Let the interpolation delay grow with measured jitter up to `interpolation_delay_max_ms`
+    /// (recommended: hides Wi-Fi rubber-banding at the cost of a slightly later remote avatar).
+    pub adaptive_interpolation: bool,
+    /// Upper bound of the adaptive interpolation delay in milliseconds.
+    pub interpolation_delay_max_ms: u32,
+    /// Longest extrapolation past the newest snapshot (ms) before the remote avatar freezes.
+    pub max_extrapolation_ms: u32,
     /// Maximum players per room (2..=16).
     pub max_players: u8,
     /// Direct LAN TCP host/connect default port (0 = default 27102).
@@ -83,6 +95,125 @@ pub struct BtStatus {
     pub host_player_id: u32,
     pub peer_count: u8,
     pub rtt_ms: u32,
+    /// Worst p90 packet lateness over the last ~2 s across remote streams (jitter), ms.
+    pub jitter_ms: u32,
+    /// Largest interpolation delay currently in use, ms.
+    pub interp_delay_ms: u32,
+    /// Cumulative ms spent extrapolating past the newest snapshot since connect.
+    pub extrapolated_ms: u64,
+    pub resyncs: u32,
+    pub stale_dropped: u32,
+    /// `0` = unknown, `1` = best-effort datagrams confirmed in use, `2` = reliable stream only.
+    pub datagram: u8,
+    /// Small unreliable packets coalesced into batch datagrams / datagrams emitted.
+    pub coalesced_packets: u64,
+    pub datagrams_sent: u64,
+}
+
+/// Log sink registered from the C# host: `level` is 1=error 2=warn 3=info 4=debug 5=trace,
+/// `msg` is UTF-8 and only valid for the duration of the call.
+pub type BtLogCallback = extern "C" fn(level: u8, msg_ptr: *const u8, msg_len: usize);
+
+static LOG_SINK: Mutex<Option<BtLogCallback>> = Mutex::new(None);
+static LOG_LEVEL: AtomicU8 = AtomicU8::new(3);
+static LOG_ONCE: OnceLock<()> = OnceLock::new();
+
+fn level_code(level: tracing::Level) -> u8 {
+    match level {
+        tracing::Level::ERROR => 1,
+        tracing::Level::WARN => 2,
+        tracing::Level::INFO => 3,
+        tracing::Level::DEBUG => 4,
+        tracing::Level::TRACE => 5,
+    }
+}
+
+/// Forwards every `tracing` event from the Rust core into the host's log sink, so transport
+/// decisions (UDP bind / confirm / TCP fallback, dispatch failures, reconnects) are visible in
+/// the BepInEx log instead of vanishing.
+struct HostLogLayer;
+
+impl<S: tracing::Subscriber> Layer<S> for HostLogLayer {
+    fn enabled(&self, meta: &tracing::Metadata<'_>, _ctx: Context<'_, S>) -> bool {
+        level_code(*meta.level()) <= LOG_LEVEL.load(AtomicOrdering::Relaxed)
+    }
+
+    fn event_enabled(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) -> bool {
+        self.enabled(event.metadata(), ctx)
+    }
+
+    fn register_callsite(&self, _meta: &tracing::Metadata<'_>) -> tracing::subscriber::Interest {
+        // Level is runtime-configurable, so never cache a "never" decision.
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        let sink = *LOG_SINK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(cb) = sink else { return };
+        struct Recorder<'a> {
+            msg: &'a mut String,
+            fields: &'a mut String,
+        }
+        impl<'a> Visit for Recorder<'a> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    // `tracing` records the formatted message as `Debug` of `fmt::Arguments`,
+                    // whose `Debug` impl forwards to `Display`, so this yields the plain text.
+                    use std::fmt::Write as _;
+                    let _ = write!(self.msg, "{value:?}");
+                } else {
+                    use std::fmt::Write as _;
+                    let _ = write!(self.fields, " {}={:?}", field.name(), value);
+                }
+            }
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "message" {
+                    self.msg.push_str(value);
+                } else {
+                    use std::fmt::Write as _;
+                    let _ = write!(self.fields, " {field}={value}");
+                }
+            }
+        }
+        let mut msg = String::with_capacity(96);
+        let mut fields = String::with_capacity(64);
+        event.record(&mut Recorder {
+            msg: &mut msg,
+            fields: &mut fields,
+        });
+        let line = format!("{}: {msg}{}", event.metadata().target(), fields);
+        let bytes = line.as_bytes();
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            cb(level_code(*event.metadata().level()), bytes.as_ptr(), bytes.len());
+        }));
+    }
+}
+
+/// Install the global `tracing` subscriber exactly once (idempotent).
+fn install_log_subscriber_once() {
+    LOG_ONCE.get_or_init(|| {
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(HostLogLayer));
+    });
+}
+
+/// Route Rust-side `tracing` logs into the host (BepInEx) log. Pass a callback; call again to
+/// replace it. Threads on the Rust side may call it concurrently.
+#[no_mangle]
+pub extern "C" fn bt_set_log_callback(cb: BtLogCallback) {
+    install_log_subscriber_once();
+    *LOG_SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+}
+
+/// Detach the log callback (e.g. before the C# plugin is unloaded).
+#[no_mangle]
+pub extern "C" fn bt_clear_log_callback() {
+    *LOG_SINK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Maximum level forwarded to the host: 1=error 2=warn 3=info 4=debug 5=trace (default 3).
+#[no_mangle]
+pub extern "C" fn bt_set_log_level(level: u8) {
+    LOG_LEVEL.store(level.clamp(1, 5), AtomicOrdering::Relaxed);
 }
 
 fn lock_inner(handle: *mut BtEngine) -> Option<std::sync::MutexGuard<'static, BtEngineInner>> {
@@ -110,7 +241,13 @@ pub extern "C" fn bt_engine_create(config: BtEngineConfig) -> *mut BtEngine {
             } else {
                 u64::from(config.peer_timeout_ms.clamp(3_000, 120_000))
             },
-            interpolation_delay_ms: config.interpolation_delay_ms.clamp(10, 500),
+            interpolation_delay_ms: config.interpolation_delay_ms.clamp(20, 500),
+            adaptive_interpolation: config.adaptive_interpolation,
+            interpolation_delay_max_ms: config
+                .interpolation_delay_max_ms
+                .clamp(config.interpolation_delay_ms, 600),
+            max_extrapolation_ms: config.max_extrapolation_ms.clamp(20, 1000),
+            teleport_distance: defaults.teleport_distance,
             max_players: config.max_players.clamp(2, 16),
             direct_lan_port: if config.direct_lan_port == 0 {
                 defaults.direct_lan_port
@@ -336,6 +473,18 @@ pub extern "C" fn bt_engine_get_status(handle: *mut BtEngine) -> BtStatus {
             host_player_id: s.host_player_id.0,
             peer_count: s.peer_count,
             rtt_ms: s.rtt_ms,
+            jitter_ms: s.link.jitter_ms,
+            interp_delay_ms: s.link.delay_ms,
+            extrapolated_ms: s.link.extrapolated_ms,
+            resyncs: s.link.resyncs,
+            stale_dropped: s.link.stale_dropped,
+            datagram: match s.link.datagram {
+                None => 0,
+                Some(true) => 1,
+                Some(false) => 2,
+            },
+            coalesced_packets: s.link.coalesced_packets,
+            datagrams_sent: s.link.datagrams_sent,
         }
     }))
     .unwrap_or(BtStatus {
@@ -502,6 +651,9 @@ mod tests {
             enable_lan_discovery: false,
             auto_reconnect: false,
             interpolation_delay_ms: 20,
+            adaptive_interpolation: true,
+            interpolation_delay_max_ms: 250,
+            max_extrapolation_ms: 120,
             max_players: 4,
             direct_lan_port: 0,
             lan_discovery_port: 0,

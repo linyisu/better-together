@@ -1736,8 +1736,10 @@ namespace BetterTogether.UI
             if (s.IsActive)
             {
                 string role = s.IsHost ? NativeTextHelper.T("房主", "Host") : NativeTextHelper.T("客机", "Guest");
+                // Show the path *and* whether motion actually rides datagrams: a Direct LAN link that
+                // silently fell back to TCP looks identical to UDP unless we surface it.
                 string path = s.ActiveBackend == TransportBackend.DirectLan
-                    ? "LAN Direct"
+                    ? (s.Datagram == DatagramState.StreamOnly ? "LAN TCP" : "LAN UDP")
                     : (s.PathKind == ConnectionPathKind.Direct ? "P2P" : (s.ActiveBackend == TransportBackend.SteamSockets ? "Steam SDR" : "Relay"));
                 string guard = rt.WorldSaveSync.DiskSaveGuardActive ? NativeTextHelper.T(" · 存档写保护已开启", " · Save Protected") : string.Empty;
                 string extra;
@@ -1767,7 +1769,9 @@ namespace BetterTogether.UI
                 {
                     extra = string.Empty;
                 }
-                _bottomNoteText.text = $"{role}  ·  {s.TotalPlayerCount}P  ·  {path} {s.RttMs}ms{guard}{extra}";
+                // `±jitter` is the number that predicts stutter; `buf` is the interpolation delay in use.
+                string netHealth = NativeTextHelper.T($"抖动 {s.JitterMs}ms · 缓冲 {s.InterpDelayMs}ms", $"jit ±{s.JitterMs}ms · buf {s.InterpDelayMs}ms");
+                _bottomNoteText.text = $"{role}  ·  {s.TotalPlayerCount}P  ·  {path} {s.RttMs}ms · {netHealth}{guard}{extra}";
             }
             else
             {
@@ -2158,8 +2162,8 @@ namespace BetterTogether.UI
             if (!show || rt == null) return;
             var s = rt.Session;
             string baseHud = NativeTextHelper.T(
-                $"联机 {s.TotalPlayerCount}P · {s.RttMs}ms",
-                $"Coop {s.TotalPlayerCount}P · {s.RttMs}ms");
+                $"联机 {s.TotalPlayerCount}P · {s.RttMs}ms ±{s.JitterMs}ms",
+                $"Coop {s.TotalPlayerCount}P · {s.RttMs}ms ±{s.JitterMs}ms");
             bool showToast = !string.IsNullOrEmpty(s.StatusNotice)
                 && s.StatusNoticeUpdatedAt > 0f
                 && Time.unscaledTime - s.StatusNoticeUpdatedAt <= 5.5f;

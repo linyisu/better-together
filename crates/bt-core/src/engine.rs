@@ -24,7 +24,8 @@ use crate::transport::iroh::{IrohConfig, IrohTransport};
 use crate::transport::lan::{LanBroadcaster, LanScanner};
 use crate::transport::steam::{SteamBridgeTransport, SteamTransportBridge};
 use crate::transport::{
-    ConnectionPathKind, PeerHandle, Transport, TransportBackendKind, TransportEvent,
+    BatchingTransport, ConnectionPathKind, PeerHandle, Transport, TransportBackendKind,
+    TransportEvent,
 };
 
 const PING_INTERVAL_MS: u64 = 2_000;
@@ -52,7 +53,16 @@ pub struct EngineConfig {
     pub enable_lan_discovery: bool,
     pub auto_reconnect: bool,
     pub peer_timeout_ms: u64,
+    /// Base interpolation delay (floor). Must cover one send interval on a clean link.
     pub interpolation_delay_ms: u32,
+    /// Let the interpolation delay float up to `interpolation_delay_max_ms` with measured jitter
+    /// (p90 packet lateness). Rise is immediate, decay is slow (20 ms/s).
+    pub adaptive_interpolation: bool,
+    pub interpolation_delay_max_ms: u32,
+    /// Longest extrapolation past the newest snapshot before the avatar freezes.
+    pub max_extrapolation_ms: u32,
+    /// Distance in world units between consecutive snapshots treated as a teleport (snap, no blend).
+    pub teleport_distance: f32,
     pub max_players: u8,
     pub direct_lan_port: u16,
     pub lan_discovery_port: u16,
@@ -67,11 +77,36 @@ impl Default for EngineConfig {
             auto_reconnect: true,
             peer_timeout_ms: 15_000,
             interpolation_delay_ms: 60,
+            adaptive_interpolation: true,
+            interpolation_delay_max_ms: 250,
+            max_extrapolation_ms: 120,
+            teleport_distance: 16.0,
             max_players: 4,
             direct_lan_port: DIRECT_LAN_DEFAULT_PORT,
             lan_discovery_port: bt_protocol::LAN_DISCOVERY_PORT,
         }
     }
+}
+
+/// Remote-stream health aggregated across all interpolators, for the `[PERF]` log line and HUD.
+///
+/// `jitter_ms`/`delay_ms` are instantaneous worst-case values across streams; the counters are
+/// cumulative since connect so the C# side can difference them per reporting window.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LinkStats {
+    /// Worst p90 packet lateness over the last ~2 s, in milliseconds.
+    pub jitter_ms: u32,
+    /// Largest effective interpolation delay currently in use, in milliseconds.
+    pub delay_ms: u32,
+    pub extrapolated_ms: u64,
+    pub resyncs: u32,
+    pub stale_dropped: u32,
+    /// Direct LAN: whether UDP datagrams are confirmed in use (`false` = motion rides TCP).
+    /// `None` for backends without a datagram/stream distinction.
+    pub datagram: Option<bool>,
+    /// Small unreliable packets coalesced into batch datagrams / datagrams emitted.
+    pub coalesced_packets: u64,
+    pub datagrams_sent: u64,
 }
 
 /// Lightweight status snapshot for immediate UI polling.
@@ -83,6 +118,7 @@ pub struct EngineStatus {
     pub host_player_id: PlayerId,
     pub peer_count: u8,
     pub rtt_ms: u32,
+    pub link: LinkStats,
     pub ticket: String,
 }
 
@@ -149,6 +185,10 @@ pub struct CoopEngine {
     player_interps: HashMap<PlayerId, (SceneId, SnapshotInterpolator)>,
     enemy_interps: HashMap<(SceneId, NetEntityId), SnapshotInterpolator>,
     scratch_transport_events: Vec<TransportEvent>,
+    /// Sequence numbers assigned to locally generated `PlayerAnim` packets.
+    local_anim_seq: u32,
+    /// Highest `PlayerAnim` sequence applied per sender (unreliable repeats are de-duplicated here).
+    anim_seq_seen: HashMap<PlayerId, u32>,
 }
 
 impl CoopEngine {
@@ -179,6 +219,8 @@ impl CoopEngine {
             player_interps: HashMap::new(),
             enemy_interps: HashMap::new(),
             scratch_transport_events: Vec::with_capacity(64),
+            local_anim_seq: 0,
+            anim_seq_seen: HashMap::new(),
         })
     }
 
@@ -240,7 +282,7 @@ impl CoopEngine {
 
                 self.role = SessionRole::Host {
                     room,
-                    transport: Box::new(transport),
+                    transport: Box::new(BatchingTransport::new(Box::new(transport))),
                     handle_to_player: HashMap::new(),
                     player_to_handle: HashMap::new(),
                     peer_last_seen_ms: HashMap::new(),
@@ -270,7 +312,7 @@ impl CoopEngine {
 
                 self.role = SessionRole::Host {
                     room,
-                    transport: Box::new(transport),
+                    transport: Box::new(BatchingTransport::new(Box::new(transport))),
                     handle_to_player: HashMap::new(),
                     player_to_handle: HashMap::new(),
                     peer_last_seen_ms: HashMap::new(),
@@ -324,7 +366,7 @@ impl CoopEngine {
 
                 self.role = SessionRole::Host {
                     room,
-                    transport: Box::new(transport),
+                    transport: Box::new(BatchingTransport::new(Box::new(transport))),
                     handle_to_player: HashMap::new(),
                     player_to_handle: HashMap::new(),
                     peer_last_seen_ms: HashMap::new(),
@@ -374,7 +416,7 @@ impl CoopEngine {
                     DIRECT_LAN_CONNECT_TIMEOUT,
                 )
                 .await
-                .map(|t| Box::new(t) as Box<dyn Transport>);
+                .map(|t| Box::new(BatchingTransport::new(Box::new(t))) as Box<dyn Transport>);
                 if let Err(Ok(transport)) = tx.send(res) {
                     transport.shutdown();
                 }
@@ -412,7 +454,7 @@ impl CoopEngine {
                 self.rt.spawn(async move {
                     let res = IrohTransport::connect(rt_handle, &ticket, iroh_cfg)
                         .await
-                        .map(|t| Box::new(t) as Box<dyn Transport>);
+                        .map(|t| Box::new(BatchingTransport::new(Box::new(t))) as Box<dyn Transport>);
                     if let Err(Ok(transport)) = tx.send(res) {
                         transport.shutdown();
                     }
@@ -453,7 +495,7 @@ impl CoopEngine {
 
                 self.steam_bridge = Some(bridge);
                 self.role = SessionRole::Client {
-                    transport: Box::new(transport),
+                    transport: Box::new(BatchingTransport::new(Box::new(transport))),
                     join_target: JoinTarget {
                         ticket: None,
                         direct_addr: None,
@@ -542,6 +584,7 @@ impl CoopEngine {
         self.steam_bridge = None;
         self.player_interps.clear();
         self.enemy_interps.clear();
+        self.anim_seq_seen.clear();
     }
 
     /// Push a batch of local game events from C# into the engine.
@@ -578,6 +621,13 @@ impl CoopEngine {
         // 1c. Client non-blocking initial connect & auto-reconnect state machines
         self.tick_connecting(now_ms);
         self.tick_reconnect(now_ms);
+
+        // 1d. Emit everything queued for this frame (coalesced motion/VFX/anim datagrams)
+        if let SessionRole::Host { transport, .. } | SessionRole::Client { transport, .. } =
+            &self.role
+        {
+            transport.flush();
+        }
 
         // 2. Client periodic Hello retry (while SDR/P2P circuit is warming up), handshake timeout & RTT ping
         let mut handshake_timed_out = false;
@@ -636,7 +686,7 @@ impl CoopEngine {
         }
 
         // 3. Sample all remote player & enemy interpolators
-        for (&player_id, (scene_id, interp)) in &self.player_interps {
+        for (&player_id, (scene_id, interp)) in &mut self.player_interps {
             if let Some(pose) = interp.sample(now_sec) {
                 self.pending_commands.push(BridgeCommand::RemotePlayerPose {
                     player_id,
@@ -645,7 +695,7 @@ impl CoopEngine {
                 });
             }
         }
-        for (&(scene_id, entity_id), interp) in &self.enemy_interps {
+        for (&(scene_id, entity_id), interp) in &mut self.enemy_interps {
             if let Some(pose) = interp.sample(now_sec) {
                 self.pending_commands.push(BridgeCommand::RemoteEnemyPose {
                     scene_id,
@@ -683,6 +733,7 @@ impl CoopEngine {
                 host_player_id: PlayerId::NONE,
                 peer_count: 0,
                 rtt_ms: 0,
+                link: LinkStats::default(),
                 ticket: String::new(),
             },
             SessionRole::Host {
@@ -696,10 +747,16 @@ impl CoopEngine {
                 let mut has_direct = false;
                 let mut has_relay = false;
                 let mut max_rtt_ms: u32 = 0;
+                let mut datagram: Option<bool> = None;
                 for &handle in player_to_handle.values() {
                     if let Some(rtt) = transport.peer_rtt_ms(handle) {
                         max_rtt_ms = max_rtt_ms.max(rtt);
                     }
+                    datagram = match (datagram, transport.peer_datagram_confirmed(handle)) {
+                        (Some(a), Some(b)) => Some(a && b),
+                        (None, b) => b,
+                        (a, None) => a,
+                    };
                     match transport.peer_path_kind(handle) {
                         ConnectionPathKind::Direct => has_direct = true,
                         ConnectionPathKind::Relay => has_relay = true,
@@ -723,6 +780,7 @@ impl CoopEngine {
                     host_player_id: PlayerId::HOST,
                     peer_count: room.player_count().min(u8::MAX as usize) as u8,
                     rtt_ms: max_rtt_ms,
+                    link: self.link_stats(datagram, transport.batching_stats()),
                     ticket: ticket_str.clone(),
                 }
             }
@@ -739,6 +797,10 @@ impl CoopEngine {
                 let effective_rtt = transport
                     .peer_rtt_ms(PeerHandle::HOST_LINK)
                     .unwrap_or(*rtt_ms);
+                let link = self.link_stats(
+                    transport.peer_datagram_confirmed(PeerHandle::HOST_LINK),
+                    transport.batching_stats(),
+                );
                 EngineStatus {
                     state: if *welcomed {
                         ConnectionState::Connected
@@ -750,6 +812,7 @@ impl CoopEngine {
                     host_player_id: *host_player_id,
                     peer_count: peers.len().min(u8::MAX as usize) as u8,
                     rtt_ms: effective_rtt,
+                    link,
                     ticket: String::new(),
                 }
             }
@@ -760,6 +823,7 @@ impl CoopEngine {
                 host_player_id: PlayerId::HOST,
                 peer_count: 0,
                 rtt_ms: 0,
+                link: LinkStats::default(),
                 ticket: String::new(),
             },
         }
@@ -778,14 +842,48 @@ impl CoopEngine {
         self.start_instant.elapsed().as_millis() as u64
     }
 
+    /// Builds an interpolator from config. The base delay is a *floor*: with
+    /// `adaptive_interpolation` it floats up to `interpolation_delay_max_ms` with measured
+    /// jitter, so no backend-specific clamp is needed any more (Direct LAN on a jittery Wi-Fi
+    /// link needs just as much headroom as the internet).
     fn make_interpolator(&self) -> SnapshotInterpolator {
-        let effective_delay_ms = if self.config.backend == TransportBackendKind::DirectLan {
-            self.config.interpolation_delay_ms.min(30)
+        let cfg = &self.config;
+        let min_delay = f64::from(cfg.interpolation_delay_ms) * 0.001;
+        let interp = SnapshotInterpolator::new(
+            min_delay,
+            f64::from(cfg.max_extrapolation_ms.max(20)) * 0.001,
+            cfg.teleport_distance.max(1.0) * cfg.teleport_distance.max(1.0),
+        );
+        if cfg.adaptive_interpolation {
+            let max_delay = f64::from(cfg.interpolation_delay_max_ms.max(cfg.interpolation_delay_ms)) * 0.001;
+            interp.with_adaptive_delay(min_delay, max_delay)
         } else {
-            self.config.interpolation_delay_ms
+            interp
+        }
+    }
+
+    /// Aggregates interpolator and batching-layer diagnostics for `status()`.
+    fn link_stats(&self, datagram: Option<bool>, batching: (u64, u64)) -> LinkStats {
+        let mut stats = LinkStats {
+            datagram,
+            coalesced_packets: batching.0,
+            datagrams_sent: batching.1,
+            ..LinkStats::default()
         };
-        let delay = f64::from(effective_delay_ms) * 0.001;
-        SnapshotInterpolator::new(delay, 0.12, 16.0 * 16.0)
+        let mut absorb = |s: crate::interpolator::InterpStats| {
+            stats.jitter_ms = stats.jitter_ms.max(s.jitter_ms as u32);
+            stats.delay_ms = stats.delay_ms.max(s.delay_ms as u32);
+            stats.extrapolated_ms += (s.extrapolated_sec * 1000.0) as u64;
+            stats.resyncs += s.resyncs;
+            stats.stale_dropped += s.stale_dropped;
+        };
+        for (_, (_, interp)) in &self.player_interps {
+            absorb(interp.stats());
+        }
+        for interp in self.enemy_interps.values() {
+            absorb(interp.stats());
+        }
+        stats
     }
 
     fn handle_local_event(&mut self, event: BridgeEvent, now_ms: u64) {
@@ -820,9 +918,15 @@ impl CoopEngine {
             SessionRole::Idle => return,
         };
 
-        let Some(packet) = bridge_event_to_packet(event, host_id) else {
+        let Some(mut packet) = bridge_event_to_packet(event, host_id) else {
             return;
         };
+        if let WirePacket::PlayerAnim { seq, .. } = &mut packet {
+            // Anim state rides the unreliable channel and is repeated for ~250 ms; the receiver
+            // de-duplicates on this sequence number.
+            *seq = self.local_anim_seq;
+            self.local_anim_seq = self.local_anim_seq.wrapping_add(1);
+        }
 
         match &mut self.role {
             SessionRole::Idle
@@ -1038,7 +1142,7 @@ impl CoopEngine {
                             DIRECT_LAN_CONNECT_TIMEOUT,
                         )
                         .await
-                        .map(|t| Box::new(t) as Box<dyn Transport>);
+                        .map(|t| Box::new(BatchingTransport::new(Box::new(t))) as Box<dyn Transport>);
                         if let Err(Ok(transport)) = tx.send(res) {
                             transport.shutdown();
                         }
@@ -1054,7 +1158,7 @@ impl CoopEngine {
                     self.rt.spawn(async move {
                         let res = IrohTransport::connect(rt_handle, &ticket, iroh_cfg)
                             .await
-                            .map(|t| Box::new(t) as Box<dyn Transport>);
+                            .map(|t| Box::new(BatchingTransport::new(Box::new(t))) as Box<dyn Transport>);
                         if let Err(Ok(transport)) = tx.send(res) {
                             transport.shutdown();
                         }
@@ -1184,12 +1288,20 @@ impl CoopEngine {
                             }
                         }
                     } else if let Some(&sender_id) = handle_to_player.get(&from) {
-                        let dispatches = room.route_packet(sender_id, envelope.packet, now_ms);
-                        local_deliveries.extend(execute_host_dispatches(
-                            dispatches,
-                            transport.as_ref(),
-                            player_to_handle,
-                        ));
+                        // Coalesced datagrams are unpacked here; each inner packet is routed on
+                        // its own merits exactly as if it had arrived alone.
+                        let packets: Vec<WirePacket> = match envelope.packet {
+                            WirePacket::Batch(items) => items,
+                            single => vec![single],
+                        };
+                        for packet in packets {
+                            let dispatches = room.route_packet(sender_id, packet, now_ms);
+                            local_deliveries.extend(execute_host_dispatches(
+                                dispatches,
+                                transport.as_ref(),
+                                player_to_handle,
+                            ));
+                        }
                     } else {
                         warn!(?from, "dropping pre-handshake packet");
                     }
@@ -1199,6 +1311,7 @@ impl CoopEngine {
 
         if let Some(pid) = removed_player {
             self.player_interps.remove(&pid);
+            self.anim_seq_seen.remove(&pid);
         }
         for env in local_deliveries {
             self.apply_inbound_envelope(env, now_ms, now_sec);
@@ -1318,6 +1431,7 @@ impl CoopEngine {
                 new_host_id,
             } => {
                 self.player_interps.remove(&player_id);
+                self.anim_seq_seen.remove(&player_id);
                 if let SessionRole::Client {
                     peers,
                     host_player_id,
@@ -1393,19 +1507,40 @@ impl CoopEngine {
             }
             WirePacket::PlayerAnim {
                 scene_id,
+                seq,
                 clip_name,
                 crest,
                 start_frame,
                 fps,
             } => {
-                self.pending_commands.push(BridgeCommand::RemotePlayerAnim {
-                    player_id: sender,
-                    scene_id,
-                    clip_name,
-                    crest,
-                    start_frame,
-                    fps,
-                });
+                // Unreliable channel: packets may arrive late, duplicated or out of order.
+                let fresh = self
+                    .anim_seq_seen
+                    .get(&sender)
+                    .is_none_or(|&last| crate::interpolator::is_newer_seq(seq, last));
+                if fresh {
+                    self.anim_seq_seen.insert(sender, seq);
+                    self.pending_commands.push(BridgeCommand::RemotePlayerAnim {
+                        player_id: sender,
+                        scene_id,
+                        clip_name,
+                        crest,
+                        start_frame,
+                        fps,
+                    });
+                }
+            }
+            WirePacket::Batch(items) => {
+                for item in items {
+                    self.apply_inbound_envelope(
+                        WireEnvelope {
+                            sender,
+                            packet: item,
+                        },
+                        now_ms,
+                        now_sec,
+                    );
+                }
             }
             WirePacket::PlayerSubAnim {
                 scene_id,
@@ -1708,6 +1843,7 @@ fn bridge_event_to_packet(event: BridgeEvent, host_id: PlayerId) -> Option<WireP
             fps,
         } => WirePacket::PlayerAnim {
             scene_id,
+            seq: 0,
             clip_name,
             crest,
             start_frame,

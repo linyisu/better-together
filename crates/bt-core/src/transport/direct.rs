@@ -380,6 +380,12 @@ impl Transport for DirectTcpTransport {
         (rtt != RTT_UNKNOWN).then_some(rtt)
     }
 
+    fn peer_datagram_confirmed(&self, handle: PeerHandle) -> Option<bool> {
+        let guard = self.peers.lock().ok()?;
+        let link = guard.get(&handle)?;
+        Some(link.udp_confirmed.load(Ordering::Acquire))
+    }
+
     fn shutdown(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;

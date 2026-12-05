@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 bt-core.workspace = true
 bt-protocol.workspace = true
 tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 
 [build-dependencies]
 csbindgen = "1.9"

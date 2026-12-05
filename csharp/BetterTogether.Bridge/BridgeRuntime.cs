@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Threading.Tasks;
 using BepInEx.Logging;
@@ -53,6 +54,19 @@ namespace BetterTogether.Bridge
         private int _perfEnemyPoses;
         private int _perfEnemyFsms;
         private int _perfPlayerPoses;
+        // Link-health counters are cumulative in Rust; snapshot them at window start to report deltas.
+        private ulong _perfExtrapPrev;
+        private ulong _perfResyncPrev;
+        private ulong _perfStalePrev;
+        private ulong _perfCoalescedPrev;
+        private ulong _perfDatagramsPrev;
+        private int _perfCoalescedWindow;
+        private int _perfDatagramsWindow;
+        private int _perfExtrapWindowMs;
+        private int _perfResyncWindow;
+        private int _perfStaleWindow;
+        // Rust `tracing` lines arrive on tokio threads; marshal them onto Unity's main thread.
+        private readonly ConcurrentQueue<(RustLogLevel level, string message)> _rustLogQueue = new();
 
         private Task<string>? _pendingHostTask;
         private int _hostRequestSeq;
@@ -66,6 +80,18 @@ namespace BetterTogether.Bridge
             Instance = this;
             Config = config;
             Log = log;
+
+            // Rust core -> BepInEx log (transport fallbacks, UDP confirmation, dispatch errors).
+            // The callback fires on Rust threads, so only enqueue here and drain in Update().
+            NativeEngine.RustLog += (level, message) => _rustLogQueue.Enqueue((level, message));
+            try
+            {
+                NativeEngine.SetLogSink(config.RustLogVerbosity.Value);
+            }
+            catch (Exception ex)
+            {
+                Log.LogWarning($"Rust log bridge unavailable: {ex.Message}");
+            }
 
             SteamAdapter = new SteamSocketsAdapter(this);
             PlayerSync = new PlayerSyncBridge(this);
@@ -349,7 +375,10 @@ namespace BetterTogether.Bridge
                 UseRelay = backend == TransportBackend.IrohP2p && Config.UseRelay.Value,
                 EnableLanDiscovery = backend != TransportBackend.SteamSockets && Config.EnableLanDiscovery.Value,
                 AutoReconnect = backend != TransportBackend.SteamSockets && Config.AutoReconnect.Value,
-                InterpolationDelayMs = (uint)Mathf.Clamp(Config.InterpolationDelayMs.Value, 15, 250),
+                InterpolationDelayMs = (uint)Mathf.Clamp(Config.InterpolationDelayMs.Value, 20, 500),
+                AdaptiveInterpolation = Config.AdaptiveInterpolation.Value,
+                InterpolationDelayMaxMs = (uint)Mathf.Clamp(Config.InterpolationDelayMaxMs.Value, Config.InterpolationDelayMs.Value, 600),
+                MaxExtrapolationMs = 120,
                 MaxPlayers = (byte)Mathf.Clamp(Config.MaxPlayers.Value, 2, 16),
                 DirectLanPort = (ushort)Mathf.Clamp(Config.DirectLanPort.Value, 1024, 65535),
                 LanDiscoveryPort = (ushort)Mathf.Clamp(Config.LanDiscoveryPort.Value, 1024, 65535),
@@ -378,6 +407,22 @@ namespace BetterTogether.Bridge
 
         private void Update()
         {
+            // -1. Flush Rust-side log lines that arrived since the last frame (thread hand-off)
+            int drained = 0;
+            while (drained < 64 && _rustLogQueue.TryDequeue(out var entry))
+            {
+                drained++;
+                string line = $"[bt_core] {entry.message}";
+                switch (entry.level)
+                {
+                    case RustLogLevel.Error: Log.LogError(line); break;
+                    case RustLogLevel.Warn: Log.LogWarning(line); break;
+                    case RustLogLevel.Debug:
+                    case RustLogLevel.Trace: Log.LogDebug(line); break;
+                    default: Log.LogInfo(line); break;
+                }
+            }
+
             // 0. Poll non-blocking HostIrohRoom task without ever blocking Unity's main thread
             if (_pendingHostTask != null)
             {
@@ -487,6 +532,11 @@ namespace BetterTogether.Bridge
             if (st.HostPlayerId != 0) Session.HostPlayerId = st.HostPlayerId;
             if (st.State == ConnectionState.Connected || st.State == ConnectionState.Hosting)
                 Session.RttMs = st.RttMs;
+            Session.JitterMs = st.JitterMs;
+            Session.InterpDelayMs = st.InterpDelayMs;
+            Session.Datagram = st.Datagram;
+            Session.CoalescedPackets = st.CoalescedPackets;
+            Session.DatagramsSent = st.DatagramsSent;
 
             // 6. Dispatch inbound Rust commands onto Unity objects
             bool sessionDirty = false;
@@ -538,6 +588,18 @@ namespace BetterTogether.Bridge
                 if (totalMs > _perfMaxFrameMs) _perfMaxFrameMs = totalMs;
                 _perfEventsSent += pushedCount;
                 _perfCmdsRecv += recvCount;
+                // Cumulative counters reset to 0 on reconnect; treat a drop as "from zero".
+                static ulong Delta(ulong cur, ulong prev) => cur >= prev ? cur - prev : cur;
+                _perfExtrapWindowMs += (int)Math.Min(Delta(st.ExtrapolatedMs, _perfExtrapPrev), int.MaxValue);
+                _perfResyncWindow += (int)Math.Min(Delta(st.Resyncs, _perfResyncPrev), int.MaxValue);
+                _perfStaleWindow += (int)Math.Min(Delta(st.StaleDropped, _perfStalePrev), int.MaxValue);
+                _perfCoalescedWindow += (int)Math.Min(Delta(st.CoalescedPackets, _perfCoalescedPrev), int.MaxValue);
+                _perfDatagramsWindow += (int)Math.Min(Delta(st.DatagramsSent, _perfDatagramsPrev), int.MaxValue);
+                _perfExtrapPrev = st.ExtrapolatedMs;
+                _perfResyncPrev = st.Resyncs;
+                _perfStalePrev = st.StaleDropped;
+                _perfCoalescedPrev = st.CoalescedPackets;
+                _perfDatagramsPrev = st.DatagramsSent;
 
                 float nowU = Time.unscaledTime;
                 if (_perfWindowStart <= 0f) _perfWindowStart = nowU;
@@ -546,15 +608,26 @@ namespace BetterTogether.Bridge
                 {
                     double inv = 1.0 / _perfFrames;
                     double fps = _perfFrames / elapsed;
+                    // Link: what the interpolator actually sees. `jit` = p90 packet lateness (the thing that
+                    // causes rubber-banding, unlike rtt), `buf` = interpolation delay in use, `extrap` = ms
+                    // spent past the newest snapshot this window (should trend to 0 on a healthy link).
+                    string link = Session.Datagram switch
+                    {
+                        DatagramState.Confirmed => "udp",
+                        DatagramState.StreamOnly => "tcp",
+                        _ => Session.ActiveBackend == TransportBackend.SteamSockets ? "steam" : "quic",
+                    };
                     Log.LogInfo(
-                        $"[PERF] {(Session.IsHost ? "Host" : "Guest")} fps={fps:F1} rtt={Session.RttMs}ms | " +
+                        $"[PERF] {(Session.IsHost ? "Host" : "Guest")} fps={fps:F1} rtt={Session.RttMs}ms link={link} jit={Session.JitterMs}ms buf={Session.InterpDelayMs}ms | " +
                         $"mod_avg={(_perfCollectMs + _perfPushMs + _perfTickMs + _perfDispatchMs) * inv:F2}ms max={_perfMaxFrameMs:F2}ms " +
                         $"(collect={_perfCollectMs * inv:F2} rust_push={_perfPushMs * inv:F2} rust_tick={_perfTickMs * inv:F2} dispatch={_perfDispatchMs * inv:F2}) | " +
-                        $"ev={_perfEventsSent} cmd={_perfCmdsRecv} (pPose={_perfPlayerPoses} ePose={_perfEnemyPoses} eFsm={_perfEnemyFsms} vfx={_perfVfxSpawns})");
+                        $"ev={_perfEventsSent} cmd={_perfCmdsRecv} (pPose={_perfPlayerPoses} ePose={_perfEnemyPoses} eFsm={_perfEnemyFsms} vfx={_perfVfxSpawns}) | " +
+                        $"net(extrap={_perfExtrapWindowMs}ms resync={_perfResyncWindow} stale={_perfStaleWindow} batch={_perfCoalescedWindow}pk/{_perfDatagramsWindow}dg)");
                     _perfWindowStart = nowU;
                     _perfFrames = 0;
                     _perfCollectMs = _perfPushMs = _perfTickMs = _perfDispatchMs = _perfMaxFrameMs = 0;
                     _perfEventsSent = _perfCmdsRecv = _perfVfxSpawns = _perfEnemyPoses = _perfEnemyFsms = _perfPlayerPoses = 0;
+                    _perfExtrapWindowMs = _perfResyncWindow = _perfStaleWindow = _perfCoalescedWindow = _perfDatagramsWindow = 0;
                 }
             }
 

@@ -19,6 +19,25 @@ namespace BetterTogether.Native
 
 
         /// <summary>
+        ///  Route Rust-side `tracing` logs into the host (BepInEx) log. Pass a callback; call again to
+        ///  replace it. Threads on the Rust side may call it concurrently.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "bt_set_log_callback", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void bt_set_log_callback(delegate* unmanaged[Cdecl]<byte, byte*, System.UIntPtr, void> cb);
+
+        /// <summary>
+        ///  Detach the log callback (e.g. before the C# plugin is unloaded).
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "bt_clear_log_callback", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void bt_clear_log_callback();
+
+        /// <summary>
+        ///  Maximum level forwarded to the host: 1=error 2=warn 3=info 4=debug 5=trace (default 3).
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "bt_set_log_level", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void bt_set_log_level(byte level);
+
+        /// <summary>
         ///  Create a new Better-Together engine instance. Returns null on fatal initialization failure.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "bt_engine_create", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
@@ -166,9 +185,22 @@ namespace BetterTogether.Native
         /// </summary>
         [MarshalAs(UnmanagedType.U1)] public bool auto_reconnect;
         /// <summary>
-        ///  Snapshot interpolation buffer delay in milliseconds (recommended 40-80).
+        ///  Base snapshot interpolation buffer delay in milliseconds (floor; recommended 50-80).
         /// </summary>
         public uint interpolation_delay_ms;
+        /// <summary>
+        ///  Let the interpolation delay grow with measured jitter up to `interpolation_delay_max_ms`
+        ///  (recommended: hides Wi-Fi rubber-banding at the cost of a slightly later remote avatar).
+        /// </summary>
+        [MarshalAs(UnmanagedType.U1)] public bool adaptive_interpolation;
+        /// <summary>
+        ///  Upper bound of the adaptive interpolation delay in milliseconds.
+        /// </summary>
+        public uint interpolation_delay_max_ms;
+        /// <summary>
+        ///  Longest extrapolation past the newest snapshot (ms) before the remote avatar freezes.
+        /// </summary>
+        public uint max_extrapolation_ms;
         /// <summary>
         ///  Maximum players per room (2..=16).
         /// </summary>
@@ -205,6 +237,29 @@ namespace BetterTogether.Native
         public uint host_player_id;
         public byte peer_count;
         public uint rtt_ms;
+        /// <summary>
+        ///  Worst p90 packet lateness over the last ~2 s across remote streams (jitter), ms.
+        /// </summary>
+        public uint jitter_ms;
+        /// <summary>
+        ///  Largest interpolation delay currently in use, ms.
+        /// </summary>
+        public uint interp_delay_ms;
+        /// <summary>
+        ///  Cumulative ms spent extrapolating past the newest snapshot since connect.
+        /// </summary>
+        public ulong extrapolated_ms;
+        public uint resyncs;
+        public uint stale_dropped;
+        /// <summary>
+        ///  `0` = unknown, `1` = best-effort datagrams confirmed in use, `2` = reliable stream only.
+        /// </summary>
+        public byte datagram;
+        /// <summary>
+        ///  Small unreliable packets coalesced into batch datagrams / datagrams emitted.
+        /// </summary>
+        public ulong coalesced_packets;
+        public ulong datagrams_sent;
     }
 
 

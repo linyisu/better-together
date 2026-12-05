@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{NetEntityId, PlayerId, SceneId, VfxInstanceId};
 
 /// Wire protocol version checked during handshake.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// v2: `PlayerAnim` carries a `seq` and travels on the unreliable channel (repeated, de-duplicated
+/// by the receiver); small unreliable packets are coalesced into `WirePacket::Batch` datagrams.
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// ALPN identifier negotiated over QUIC / iroh.
 pub const ALPN: &[u8] = b"better-together/silksong/1";
@@ -184,6 +186,9 @@ pub enum WirePacket {
     },
     PlayerAnim {
         scene_id: SceneId,
+        /// Sender-side monotonically increasing id; receivers drop packets whose seq is not newer
+        /// than the last applied one, which makes the unreliable-channel repeats idempotent.
+        seq: u32,
         clip_name: String,
         crest: ToolCrestId,
         start_frame: i32,
@@ -310,6 +315,11 @@ pub enum WirePacket {
         target_player_id: PlayerId,
         message: String,
     },
+
+    /// Coalesced container for several small unreliable packets heading to the same peer over the
+    /// same tick (player/enemy motion, VFX moves, audio, anim repeats). Built only at the transport
+    /// egress by `BatchingTransport`; receivers unwrap it before routing the inner packets.
+    Batch(Vec<WirePacket>),
 }
 
 impl WirePacket {
@@ -317,10 +327,12 @@ impl WirePacket {
     pub const fn channel(&self) -> ChannelKind {
         match self {
             Self::PlayerMotion { .. }
+            | Self::PlayerAnim { .. }
             | Self::EnemyMotion { .. }
             | Self::VfxMove { .. }
             | Self::PlayerAudio { .. }
-            | Self::PlayerMapPos { .. } => ChannelKind::Unreliable,
+            | Self::PlayerMapPos { .. }
+            | Self::Batch(_) => ChannelKind::Unreliable,
             _ => ChannelKind::Reliable,
         }
     }
@@ -336,7 +348,8 @@ impl WirePacket {
             | Self::Ping { .. }
             | Self::Pong { .. }
             | Self::SceneChange { .. }
-            | Self::SceneOwnerChanged { .. } => ForwardScope::HostOnly,
+            | Self::SceneOwnerChanged { .. }
+            | Self::Batch(_) => ForwardScope::HostOnly,
 
             Self::PlayerMotion { scene_id, .. }
             | Self::PlayerAnim { scene_id, .. }

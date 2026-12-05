@@ -1,7 +1,10 @@
+pub mod batching;
 pub mod direct;
 pub mod iroh;
 pub mod lan;
 pub mod steam;
+
+pub use batching::BatchingTransport;
 
 use bt_protocol::{ChannelKind, WireEnvelope};
 
@@ -87,6 +90,21 @@ pub trait Transport: Send + Sync {
     /// Inspect transport-level smoothed RTT in milliseconds if available.
     fn peer_rtt_ms(&self, _handle: PeerHandle) -> Option<u32> {
         None
+    }
+
+    /// For transports with a best-effort datagram path that may silently fall back to the
+    /// reliable stream (Direct LAN UDP -> TCP), reports whether datagrams are confirmed in use.
+    /// `None` means the backend has no such distinction.
+    fn peer_datagram_confirmed(&self, _handle: PeerHandle) -> Option<bool> {
+        None
+    }
+
+    /// Emit any per-tick coalesced datagrams. No-op for transports that do not batch.
+    fn flush(&self) {}
+
+    /// `(packets coalesced, datagrams emitted)` for batching transports; `(0, 0)` otherwise.
+    fn batching_stats(&self) -> (u64, u64) {
+        (0, 0)
     }
 
     /// Gracefully terminate all active connections, background tasks, and sockets.

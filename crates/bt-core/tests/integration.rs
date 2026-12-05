@@ -3,7 +3,7 @@ use std::time::Duration;
 use bt_core::{ConnectionPathKind, ConnectionState, CoopEngine, EngineConfig, TransportBackendKind};
 use bt_protocol::{
     BridgeCommand, BridgeEvent, BridgeEventBatch, HostSaveSyncMode, MotionSnapshot, SceneId,
-    WorldFlagValue,
+    ToolCrestId, WorldFlagValue,
 };
 
 fn test_config() -> EngineConfig {
@@ -426,5 +426,98 @@ fn steam_bridge_handshake_retries_when_initial_hello_is_dropped() {
     assert_eq!(guest.status().state, ConnectionState::Connected);
 
     guest.shutdown();
+    host.shutdown();
+}
+
+/// Protocol v2: small unreliable packets queued in the same frame travel as one `Batch` datagram,
+/// and `PlayerAnim` (now unreliable + repeated for ~250 ms) is applied exactly once per clip.
+#[test]
+fn coalesced_datagrams_and_repeated_anim_arrive_once() {
+    let cfg = test_config();
+    let mut host = CoopEngine::new(cfg.clone()).unwrap();
+    let mut p2 = CoopEngine::new(cfg.clone()).unwrap();
+    let mut p3 = CoopEngine::new(cfg.clone()).unwrap();
+    let ticket = host.host_room("Batch".into(), String::new(), "Host".into()).unwrap();
+    p2.join_room(&ticket, None, "P2".into()).unwrap();
+    p3.join_room(&ticket, None, "P3".into()).unwrap();
+    let _ = pump_all(&mut [&mut host, &mut p2, &mut p3], 0, 40);
+    assert_eq!(host.status().peer_count, 3, "host + 2 guests");
+
+    let scene = "Bellhart_01".to_string();
+    let scene_id = SceneId::from_name(&scene);
+    for e in [&mut p2, &mut p3] {
+        e.push_events(BridgeEventBatch {
+            events: vec![BridgeEvent::LocalSceneChanged { scene_name: scene.clone() }],
+        });
+    }
+    let _ = pump_all(&mut [&mut host, &mut p2, &mut p3], 600, 20);
+
+    // One frame of P2: three motion snapshots + an anim change (4 small unreliable packets).
+    let motion = |seq: u32, x: f32| BridgeEvent::LocalPlayerMotion {
+        scene_id,
+        snapshot: MotionSnapshot {
+            seq,
+            timestamp_ms: 1000 + seq * 33,
+            x,
+            y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            scale_x: 1.0,
+        },
+    };
+    p2.push_events(BridgeEventBatch {
+        events: vec![
+            motion(1, 10.0),
+            motion(2, 20.0),
+            motion(3, 30.0),
+            BridgeEvent::LocalPlayerAnim {
+                scene_id,
+                clip_name: "Run".into(),
+                crest: ToolCrestId::HunterV3,
+                start_frame: 0,
+                fps: 24.0,
+            },
+        ],
+    });
+
+    // Pump long enough for every anim repeat (250 ms window) to land and be de-duplicated.
+    let mut anim_cmds = 0usize;
+    let mut last_pose_x = f32::NAN;
+    let mut ticks = 0usize;
+    let mut host_coalesced = 0u64;
+    let mut now_ms = 3000u64;
+    for _ in 0..80 {
+        now_ms += 16;
+        let cmds = pump_all(&mut [&mut host, &mut p2, &mut p3], now_ms, 1);
+        ticks += 1;
+        for c in &cmds[2] {
+            match c {
+                BridgeCommand::RemotePlayerAnim { clip_name, .. } => {
+                    assert_eq!(clip_name, "Run");
+                    anim_cmds += 1;
+                }
+                BridgeCommand::RemotePlayerPose { pose, .. } => last_pose_x = pose.x,
+                _ => {}
+            }
+        }
+        host_coalesced = host_coalesced.max(host.status().link.coalesced_packets);
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    assert!(ticks >= 80);
+    assert!(
+        (last_pose_x - 30.0).abs() < 2.0,
+        "P3 should interpolate towards the latest snapshot (x=30), got {last_pose_x}"
+    );
+    assert_eq!(anim_cmds, 1, "repeated anim packets must be de-duplicated by seq");
+    assert!(
+        host_coalesced >= 4,
+        "host should have coalesced P2's frame into batch datagrams, got {host_coalesced}"
+    );
+    // The player stream must not have spent time extrapolating while data was live and stable.
+    let link = p3.status().link;
+    assert!(link.delay_ms >= cfg.interpolation_delay_ms, "delay floor respected: {:?}", link);
+
+    p3.shutdown();
+    p2.shutdown();
     host.shutdown();
 }

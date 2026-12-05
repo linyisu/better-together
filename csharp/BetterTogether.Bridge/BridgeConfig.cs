@@ -18,6 +18,9 @@ namespace BetterTogether.Bridge
         public ConfigEntry<bool> EnableLanDiscovery { get; }
         public ConfigEntry<bool> AutoReconnect { get; }
         public ConfigEntry<int> InterpolationDelayMs { get; }
+        public ConfigEntry<bool> AdaptiveInterpolation { get; }
+        public ConfigEntry<int> InterpolationDelayMaxMs { get; }
+        public ConfigEntry<RustLogLevel> RustLogVerbosity { get; }
         public ConfigEntry<int> PlayerSyncHz { get; }
         public ConfigEntry<int> EnemySyncHz { get; }
         public ConfigEntry<float> BossHpMultiplier { get; }
@@ -58,8 +61,17 @@ namespace BetterTogether.Bridge
                 "Broadcast/scan LAN rooms over UDP for zero-config local play");
             AutoReconnect = cfg.Bind("Network", "AutoReconnect", true,
                 "Automatically reconnect on unexpected network drop");
-            InterpolationDelayMs = cfg.Bind("Sync", "InterpolationDelayMs", 55,
-                "Rust Hermite snapshot interpolation delay in ms (15-250; 35-60 LAN, 60-95 Internet)");
+            InterpolationDelayMs = cfg.Bind("Sync", "InterpolationDelayMs", 60,
+                "Base interpolation delay in ms (floor). Must exceed one send interval (33 ms at 30 Hz). " +
+                "Remote avatars are rendered this far in the past so two snapshots always bracket the render time");
+            AdaptiveInterpolation = cfg.Bind("Sync", "AdaptiveInterpolation", true,
+                "Grow the interpolation delay with measured jitter (p90 packet lateness) so remote avatars " +
+                "stop rubber-banding on Wi-Fi; falls back slowly (20 ms/s) when the link cleans up");
+            InterpolationDelayMaxMs = cfg.Bind("Sync", "InterpolationDelayMaxMs", 250,
+                "Upper bound of the adaptive interpolation delay in ms (60-600). Higher = smoother but the " +
+                "remote avatar is drawn further in the past");
+            RustLogVerbosity = cfg.Bind("Sync", "RustLogLevel", BetterTogether.Native.RustLogLevel.Info,
+                "Maximum severity of Rust core (transport/interpolator) log lines forwarded to the BepInEx log");
             PlayerSyncHz = cfg.Bind("Sync", "PlayerSyncHz", 30,
                 "Player motion send rate in Hz (15-60)");
             EnemySyncHz = cfg.Bind("Sync", "EnemySyncHz", 20,
