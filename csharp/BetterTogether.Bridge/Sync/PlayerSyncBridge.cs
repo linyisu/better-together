@@ -261,6 +261,32 @@ namespace BetterTogether.Bridge.Sync
             });
         }
 
+        public void ApplyLocalCloakHue()
+        {
+            if (_cachedHeroSprite == null && _cachedHero != null)
+                _cachedHeroSprite = _cachedHero.GetComponent<tk2dSprite>();
+            RemotePlayerAvatar.ApplyCloakHueToSprite(_cachedHeroSprite, _runtime.Config.CloakHueShift.Value);
+        }
+
+        public void BroadcastLocalAppearance()
+        {
+            if (!_runtime.Session.IsActive) return;
+            _runtime.EnqueueEvent(new BridgeEvent
+            {
+                Kind = BridgeEventKind.SetLocalAppearance,
+                FloatA = Mathf.Clamp(_runtime.Config.CloakHueShift.Value, -1f, 1f),
+            });
+        }
+
+        public void HandleRemoteAppearance(uint playerId, float cloakHueShift)
+        {
+            if (_runtime.Session.RemotePeers.TryGetValue(playerId, out var peer))
+            {
+                peer.CloakHueShift = Mathf.Clamp(cloakHueShift, -1f, 1f);
+                peer.Avatar?.ApplyCloakHue(peer.CloakHueShift);
+            }
+        }
+
         public void HandleRemotePose(uint playerId, uint sceneId, in InterpolatedPose pose)
         {
             if (sceneId != _runtime.Session.CurrentSceneId) return;
@@ -356,6 +382,7 @@ namespace BetterTogether.Bridge.Sync
             try
             {
                 peer.Avatar = RemotePlayerAvatar.Create(playerId, peer.Name, _cachedHero);
+                peer.Avatar.ApplyCloakHue(peer.CloakHueShift);
                 _avatarRetryAfter.Remove(playerId);
                 return peer.Avatar;
             }
@@ -381,6 +408,7 @@ namespace BetterTogether.Bridge.Sync
 
             _cachedRb = _cachedHero.GetComponent<Rigidbody2D>();
             _cachedHeroSprite = _cachedHero.GetComponent<tk2dSprite>();
+            ApplyLocalCloakHue();
 
             _trackedParticles.Clear();
             _trackedParticleList.Clear();

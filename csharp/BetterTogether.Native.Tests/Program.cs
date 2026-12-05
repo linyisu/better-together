@@ -386,6 +386,11 @@ static class Program
                 TextA = "steam_76561199511686169",
                 Bytes = System.Text.Encoding.UTF8.GetBytes("{\"schemaVersion\":1,\"currentCrestId\":\"Reaper\",\"geo\":420}"),
             },
+            new BridgeEvent
+            {
+                Kind = BridgeEventKind.SetLocalAppearance,
+                FloatA = 0.56f,
+            },
         });
         host.PushEvents(new[]
         {
@@ -407,6 +412,7 @@ static class Program
         bool gotIdentity = false;
         bool gotProfile = false;
         bool gotRules = false;
+        bool gotAppearance = false;
         for (ulong step = 200; step < 260; step++)
         {
             ulong now = step * 16;
@@ -419,6 +425,8 @@ static class Program
                 if (c.Kind == BridgeCommandKind.SaveGuestProfile && c.PlayerId == 2 && c.TextA == "steam_76561199511686169" &&
                     c.Bytes != null && System.Text.Encoding.UTF8.GetString(c.Bytes).Contains("\"Reaper\""))
                     gotProfile = true;
+                if (c.Kind == BridgeCommandKind.PeerAppearanceUpdated && c.PlayerId == 2 && Math.Abs(c.FloatA - 0.56f) < 0.001f)
+                    gotAppearance = true;
             }
             foreach (var c in clientCmds)
             {
@@ -428,11 +436,11 @@ static class Program
                     !c.Rules.EnableSparringHitbox)
                     gotRules = true;
             }
-            if (gotIdentity && gotProfile && gotRules) break;
+            if (gotIdentity && gotProfile && gotRules && gotAppearance) break;
             Thread.Sleep(5);
         }
-        if (!gotIdentity || !gotProfile || !gotRules)
-            throw new Exception($"Protocol v3 roundtrip failed: id={gotIdentity} profile={gotProfile} rules={gotRules}");
+        if (!gotIdentity || !gotProfile || !gotRules || !gotAppearance)
+            throw new Exception($"Protocol v3 roundtrip failed: id={gotIdentity} profile={gotProfile} rules={gotRules} appearance={gotAppearance}");
 
         Console.WriteLine("[PASS] Live DirectLan TCP PeerNotice + HostSaveData + Protocol v3 Identity/Rules/Profile roundtrip");
     }

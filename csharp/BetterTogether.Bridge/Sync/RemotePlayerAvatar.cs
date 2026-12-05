@@ -186,6 +186,47 @@ namespace BetterTogether.Bridge.Sync
             SetVisible(false);
         }
 
+        /// <summary>
+        /// Procedurally recolors Hornet's crimson cloak via Silksong's built-in GPU HSV hue-shift shader
+        /// (`CAN_HUESHIFT` + `_HueShift`), leaving her white mask (S≈0) and black body (V≈0) untouched.
+        /// Uses tk2dSprite's internal per-instance `instancedMaterials` cache so shared atlas materials
+        /// are never mutated.
+        /// </summary>
+        public static void ApplyCloakHueToSprite(tk2dSprite? sprite, float hueShift)
+        {
+            if (sprite == null) return;
+            try
+            {
+                float clamped = Mathf.Clamp(hueShift, -1f, 1f);
+                if (Mathf.Abs(clamped) > 0.005f)
+                {
+                    sprite.EnableKeyword("CAN_HUESHIFT");
+                    sprite.SetFloat(PoisonTintBase.HueShiftPropId, clamped);
+                }
+                else
+                {
+                    sprite.DisableKeyword("CAN_HUESHIFT");
+                    sprite.SetFloat(PoisonTintBase.HueShiftPropId, 0f);
+                }
+            }
+            catch { }
+        }
+
+        public void ApplyCloakHue(float hueShift)
+        {
+            ApplyCloakHueToSprite(_sprite, hueShift);
+            if (_nameplateGo != null)
+            {
+                Color accent = Mathf.Abs(hueShift) > 0.005f
+                    ? GetPlayerAccentColor(PlayerId, hueShift)
+                    : new Color(0.96f, 0.88f, 0.64f, 0.96f);
+                var tmp = _nameplateGo.GetComponent<TextMeshPro>();
+                if (tmp != null) tmp.color = accent;
+                var tm = _nameplateGo.GetComponent<TextMesh>();
+                if (tm != null) tm.color = accent;
+            }
+        }
+
         public void SetVisible(bool visible)
         {
             IsVisible = visible;

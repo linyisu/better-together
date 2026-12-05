@@ -159,6 +159,7 @@ namespace BetterTogether.Bridge.Sync
                 string playerKey = GetLocalPlayerKey();
                 string playerName = _runtime.Config.PlayerName.Value;
                 var profile = PersonalPlayerProfile.ExtractFrom(pd, playerKey, playerName);
+                profile.CloakHueShift = _runtime.Config.CloakHueShift.Value;
 
                 // Ignore SavedUnixMs when checking whether anything meaningful actually changed
                 profile.SavedUnixMs = 0;

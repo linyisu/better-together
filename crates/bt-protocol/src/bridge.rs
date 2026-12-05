@@ -155,6 +155,10 @@ pub enum BridgeEvent {
         player_key: String,
         raw_profile_json: Vec<u8>,
     },
+    /// Broadcasts local player's procedural cloak HSV hue shift to all teammates.
+    SetLocalAppearance {
+        cloak_hue_shift: f32,
+    },
 }
 
 /// Interpolated 2D pose output calculated in Rust for a remote player or enemy.
@@ -366,6 +370,11 @@ pub enum BridgeCommand {
         player_id: PlayerId,
         player_key: String,
         raw_profile_json: Vec<u8>,
+    },
+    /// Updates a remote teammate's procedural cloak HSV hue shift (`-1.0..1.0`).
+    PeerAppearanceUpdated {
+        player_id: PlayerId,
+        cloak_hue_shift: f32,
     },
 }
 

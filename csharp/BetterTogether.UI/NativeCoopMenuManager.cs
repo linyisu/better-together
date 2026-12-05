@@ -150,9 +150,11 @@ namespace BetterTogether.UI
         private MenuOptionHorizontal? _optAudio;
         private MenuOptionHorizontal? _optMap;
         private MenuOptionHorizontal? _optNameplates;
+        private MenuOptionHorizontal? _optCloakColor;
 
         private static readonly float[] BossHpSteps = { 0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f };
         private static readonly float[] EnemyHpSteps = { 0f, 0.5f, 1.0f, 1.5f, 2.0f };
+        private static readonly float[] CloakHuePresets = { 0.00f, 0.56f, 0.34f, -0.24f, 0.11f, -0.10f, 0.45f, 0.05f };
 
         // Subtle Focus Recovery State (only if mouse clicks empty space)
         private Selectable? _lastValidLobbySelection;
@@ -709,6 +711,26 @@ namespace BetterTogether.UI
                 onOff, cfg.ShowNameplates.Value ? 1 : 0,
                 idx => cfg.ShowNameplates.Value = idx == 1);
 
+            string[] cloakNames =
+            {
+                NativeTextHelper.T("原版绯红", "CRIMSON"),
+                NativeTextHelper.T("冰川幽蓝", "GLACIER BLUE"),
+                NativeTextHelper.T("翡翠苔绿", "EMERALD"),
+                NativeTextHelper.T("灵丝紫罗兰", "SILK VIOLET"),
+                NativeTextHelper.T("琥珀金焰", "AMBER GOLD"),
+                NativeTextHelper.T("樱绯玫粉", "ROSE PINK"),
+                NativeTextHelper.T("苍碧青瓷", "TEAL JADE"),
+                NativeTextHelper.T("落日橘橙", "SUNSET"),
+            };
+            _optCloakColor = SpawnHorizontalOptionSlot("BT_Opt_CloakColor",
+                NativeTextHelper.T("大黄蜂斗篷色", "CLOAK COLOR"),
+                cloakNames, ClosestStepIndex(CloakHuePresets, cfg.CloakHueShift.Value),
+                idx =>
+                {
+                    float hue = CloakHuePresets[Mathf.Clamp(idx, 0, CloakHuePresets.Length - 1)];
+                    BridgeRuntime.Instance?.ApplyAndBroadcastCloakHue(hue);
+                });
+
             _settingsVisibleSelectables.Add(_optSparring);
             _settingsVisibleSelectables.Add(_optBossHp);
             _settingsVisibleSelectables.Add(_optEnemyHp);
@@ -716,6 +738,7 @@ namespace BetterTogether.UI
             _settingsVisibleSelectables.Add(_optAudio);
             _settingsVisibleSelectables.Add(_optMap);
             _settingsVisibleSelectables.Add(_optNameplates);
+            _settingsVisibleSelectables.Add(_optCloakColor);
             if (_settingsBackBtn != null) _settingsVisibleSelectables.Add(_settingsBackBtn);
 
             LinkVerticalNavigationLoop(_settingsVisibleSelectables);
@@ -1791,6 +1814,7 @@ namespace BetterTogether.UI
             _optAudio?.SetOptionTo(cfg.EnableRemoteAudio.Value ? 1 : 0);
             _optMap?.SetOptionTo(cfg.EnableMapIcons.Value ? 1 : 0);
             _optNameplates?.SetOptionTo(cfg.ShowNameplates.Value ? 1 : 0);
+            _optCloakColor?.SetOptionTo(ClosestStepIndex(CloakHuePresets, cfg.CloakHueShift.Value));
         }
 
         // =====================================================================

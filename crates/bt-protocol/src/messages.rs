@@ -362,6 +362,10 @@ pub enum WirePacket {
         player_key: String,
         zstd_profile_json: Vec<u8>,
     },
+    /// Broadcasts player's procedural cloak HSV hue shift (`-1.0..1.0`, `0.0` = default crimson).
+    PlayerAppearance {
+        cloak_hue_shift: f32,
+    },
 }
 
 impl WirePacket {
@@ -433,7 +437,9 @@ impl WirePacket {
                 }
             }
 
-            Self::WorldFlag(_) | Self::PlayerMapPos { .. } => ForwardScope::Room,
+            Self::WorldFlag(_) | Self::PlayerMapPos { .. } | Self::PlayerAppearance { .. } => {
+                ForwardScope::Room
+            }
 
             Self::HostSaveRequest { target_host_id, .. } => ForwardScope::Targeted(*target_host_id),
             Self::HostSaveData { target_player_id, .. }

@@ -71,6 +71,13 @@ namespace BetterTogether.Bridge
             });
         }
 
+        public void ApplyAndBroadcastCloakHue(float hueShift)
+        {
+            Config.CloakHueShift.Value = Mathf.Clamp(hueShift, -1f, 1f);
+            PlayerSync?.ApplyLocalCloakHue();
+            PlayerSync?.BroadcastLocalAppearance();
+        }
+
         public PlayerSyncBridge PlayerSync { get; private set; } = null!;
         public VfxSyncBridge VfxSync { get; private set; } = null!;
         public EnemySyncBridge EnemySync { get; private set; } = null!;
@@ -743,6 +750,7 @@ namespace BetterTogether.Bridge
                     PlayerSync.ForceSendCurrentScene();
                     PlayerSync.RefreshAvatarVisibilities();
                     WorldSaveSync.SendLocalIdentity();
+                    PlayerSync.BroadcastLocalAppearance();
                     Log.LogInfo($"Connected to room (local=#{Session.LocalPlayerId}, host=#{Session.HostPlayerId}, peers={Session.RemotePeers.Count})");
                     return true;
 
@@ -796,6 +804,7 @@ namespace BetterTogether.Bridge
                         PlayerSync.RefreshAvatarVisibilities();
                         if (Session.IsHost)
                             SyncHostRoomRules(cmd.Peer.PlayerId);
+                        PlayerSync.BroadcastLocalAppearance();
                         Log.LogInfo($"Peer joined: #{cmd.Peer.PlayerId} '{cmd.Peer.Name}' (scene='{cmd.Peer.SceneName}')");
                     }
                     return true;
@@ -936,6 +945,10 @@ namespace BetterTogether.Bridge
 
                 case BridgeCommandKind.SaveGuestProfile:
                     WorldSaveSync.HandleSaveGuestProfile(cmd.PlayerId, cmd.TextA, cmd.Bytes);
+                    return false;
+
+                case BridgeCommandKind.PeerAppearanceUpdated:
+                    PlayerSync.HandleRemoteAppearance(cmd.PlayerId, cmd.FloatA);
                     return false;
 
                 default:

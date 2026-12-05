@@ -33,6 +33,7 @@ namespace BetterTogether.Bridge
         public ConfigEntry<bool> EnableMapIcons { get; }
         public ConfigEntry<bool> ShowNameplates { get; }
         public ConfigEntry<bool> EnableSparringHitbox { get; }
+        public ConfigEntry<float> CloakHueShift { get; }
 
         public BridgeConfig(ConfigFile cfg)
         {
@@ -100,6 +101,8 @@ namespace BetterTogether.Bridge
                 "Show native TMP overhead nameplates above teammates");
             EnableSparringHitbox = cfg.Bind("Gameplay", "EnableSparringHitbox", true,
                 "Allow non-damaging sparring/pogo sword clashes between teammates (strictly zero PvP damage)");
+            CloakHueShift = cfg.Bind("UI", "CloakHueShift", 0f,
+                "Procedural GPU HSV hue shift for Hornet's cloak (-1.0..1.0; 0 = default crimson, synced to teammates)");
         }
     }
 }

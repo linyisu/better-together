@@ -1825,6 +1825,13 @@ impl CoopEngine {
                     warn!(?sender, %player_key, "Failed to decompress guest player profile: {e}");
                 }
             },
+            WirePacket::PlayerAppearance { cloak_hue_shift } => {
+                self.pending_commands
+                    .push(BridgeCommand::PeerAppearanceUpdated {
+                        player_id: sender,
+                        cloak_hue_shift,
+                    });
+            }
             WirePacket::Hello { .. } | WirePacket::Ping { .. } => {}
         }
     }
@@ -2097,6 +2104,9 @@ fn bridge_event_to_packet(event: BridgeEvent, host_id: PlayerId) -> Option<WireP
                 player_key,
                 zstd_profile_json,
             }
+        }
+        BridgeEvent::SetLocalAppearance { cloak_hue_shift } => {
+            WirePacket::PlayerAppearance { cloak_hue_shift }
         }
     })
 }
