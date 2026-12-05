@@ -109,3 +109,5 @@
 2. **目标平台**：**Linux (`x86_64`) + Windows (`x86_64`) 同步开发与构建**，支持跨平台联机。
 3. **UI 策略**：**完全放弃 IMGUI**，克隆游戏原生 UGUI 菜单并完整支持手柄导航。
 4. **后续待补信息（开工前）**：安装 `.NET SDK`，提供《丝之歌》游戏 `Managed/` 目录以提取编译引用并核对 `UIManager` / `Steamworks` 实际签名。
+5. **远端玩家平滑度（2026-12-05）**：插值器采用"时钟偏移 min-filter + 渲染时钟限速 + 缓冲随 p90 抖动自适应 + 修正平滑"，放弃"新鲜包瞬间下拉 offset"与"抖动时 Snap"（两者都是闪现的来源）；DirectLan 不再把插值缓冲钳到 30 ms，基线/上限由 `Sync.InterpolationDelayMs` / `Sync.InterpolationDelayMaxMs` 控制。否决方案：确定性锁步（Unity 物理/动画跨机器不确定）、提高发送频率（对抖动峰值无效）。完整推导、诊断字段与环境清单见 `docs/netcode-latency.md`。
+6. **协议 v2（同日）**：Unreliable 小包在传输出口合包为 `WirePacket::Batch`（≤20 个/≤1000 B），`PlayerAnim` 改走 Unreliable 并携带 `seq`、250 ms 内重复发送、接收端去重；`PROTOCOL_VERSION` 升到 2，旧版本握手时被明确拒绝。Rust `tracing` 日志经 `bt_set_log_callback` 转发到 BepInEx（此前无 subscriber，传输层回退完全不可见）。
