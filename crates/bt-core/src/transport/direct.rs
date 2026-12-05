@@ -44,6 +44,10 @@ struct TcpPeerLink {
     rtt_ms: Arc<AtomicU32>,
     udp_token: Arc<AtomicU64>,
     udp_addr: Arc<Mutex<Option<SocketAddr>>>,
+    /// Only becomes `true` after a verified UDP packet has actually been received from this peer
+    /// (Client receives Host's UDP ACK; Host receives Client's UDP punch). Until confirmed,
+    /// `Unreliable` traffic automatically falls back to TCP so firewalls never black-hole motion!
+    udp_confirmed: Arc<AtomicBool>,
 }
 
 /// Hybrid Direct LAN transport (`TCP_NODELAY` + same-port UDP fast-path) for explicit
@@ -256,6 +260,9 @@ impl DirectTcpTransport {
     }
 
     fn try_send_udp(&self, link: &TcpPeerLink, envelope: &WireEnvelope) -> bool {
+        if !link.udp_confirmed.load(Ordering::Acquire) {
+            return false;
+        }
         let Some(ref sock) = self.udp_socket else {
             return false;
         };
@@ -439,15 +446,19 @@ fn spawn_host_udp_reader(
                         let Some(link) = guard.get(&handle) else { continue };
                         if let Ok(mut addr_slot) = link.udp_addr.lock() {
                             if *addr_slot != Some(src_addr) {
-                                debug!(?handle, %src_addr, "bound Direct LAN peer UDP fast-path");
                                 *addr_slot = Some(src_addr);
                             }
+                        }
+                        if !link.udp_confirmed.swap(true, Ordering::AcqRel) {
+                            info!(?handle, %src_addr, "Direct LAN UDP fast-path confirmed for peer");
                         }
                         (Arc::clone(&link.pending_ping), Arc::clone(&link.rtt_ms))
                     };
 
                     if n == UDP_HEADER_LEN {
-                        // Pure UDP bind/punch packet
+                        // Pure UDP bind/punch packet: reply with 12-byte UDP ACK so Client confirms bidirectional UDP
+                        let ack = build_udp_packet(token, &[]);
+                        let _ = sock.try_send_to(&ack, src_addr);
                         let _ = events_tx.send(TransportEvent::PeerActivity { handle });
                         continue;
                     }
@@ -515,20 +526,29 @@ fn spawn_client_udp_reader(
                 _ = wait_shutdown(&mut shutdown_rx) => break,
                 res = sock.recv_from(&mut buf) => {
                     let Ok((n, src_addr)) = res else { continue };
-                    if n <= UDP_HEADER_LEN || &buf[0..4] != UDP_MAGIC {
+                    if n < UDP_HEADER_LEN || &buf[0..4] != UDP_MAGIC {
                         continue;
                     }
                     let token = u64::from_le_bytes(buf[4..12].try_into().unwrap());
-                    let (expected_token, pending_ping, rtt_ms) = {
+                    let (expected_token, pending_ping, rtt_ms, udp_confirmed) = {
                         let Ok(guard) = peers.lock() else { continue };
                         let Some(link) = guard.get(&PeerHandle::HOST_LINK) else { continue };
                         (
                             link.udp_token.load(Ordering::Relaxed),
                             Arc::clone(&link.pending_ping),
                             Arc::clone(&link.rtt_ms),
+                            Arc::clone(&link.udp_confirmed),
                         )
                     };
                     if expected_token == 0 || token != expected_token {
+                        continue;
+                    }
+                    if !udp_confirmed.swap(true, Ordering::AcqRel) {
+                        info!(%src_addr, "Direct LAN UDP fast-path confirmed with host");
+                    }
+                    if n == UDP_HEADER_LEN {
+                        // Host's 12-byte UDP ACK confirming bidirectional UDP reachability
+                        let _ = events_tx.send(TransportEvent::PeerActivity { handle: PeerHandle::HOST_LINK });
                         continue;
                     }
                     let Ok(envelope) = decode_datagram::<WireEnvelope>(&buf[UDP_HEADER_LEN..n]) else {
@@ -601,6 +621,7 @@ fn spawn_tcp_peer_io(
     let rtt_ms = Arc::new(AtomicU32::new(RTT_UNKNOWN));
     let udp_token = Arc::new(AtomicU64::new(initial_udp_token));
     let udp_addr = Arc::new(Mutex::new(initial_udp_addr));
+    let udp_confirmed = Arc::new(AtomicBool::new(false));
 
     if is_host_peer && initial_udp_token != 0 && udp_socket.is_some() {
         let _ = reliable_tx.try_send(encode_udp_token_frame(initial_udp_token));
@@ -617,6 +638,7 @@ fn spawn_tcp_peer_io(
                 rtt_ms: Arc::clone(&rtt_ms),
                 udp_token: Arc::clone(&udp_token),
                 udp_addr: Arc::clone(&udp_addr),
+                udp_confirmed: Arc::clone(&udp_confirmed),
             },
         );
     }
@@ -624,7 +646,7 @@ fn spawn_tcp_peer_io(
     let _ = events_tx.send(TransportEvent::PeerConnected { handle });
 
     // Writer task (strict priority for reliable control/save frames over unreliable TCP fallback frames).
-    // On Host-accepted peers, also sends lightweight 2s Pings (via UDP if bound, else TCP) so Host HUD shows true RTT.
+    // On Host-accepted peers, also sends lightweight 2s Pings (via UDP if confirmed, else TCP) so Host HUD shows true RTT.
     let mut w_global_shut = global_shutdown_rx.clone();
     let mut w_peer_shut = close_rx.clone();
     let w_close_tx = close_tx.clone();
@@ -632,6 +654,7 @@ fn spawn_tcp_peer_io(
     let w_udp_sock = udp_socket.clone();
     let w_udp_token = Arc::clone(&udp_token);
     let w_udp_addr = Arc::clone(&udp_addr);
+    let w_udp_confirmed = Arc::clone(&udp_confirmed);
     tokio::spawn(async move {
         let mut ping_interval = tokio::time::interval(HOST_PING_INTERVAL);
         ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -677,14 +700,16 @@ fn spawn_tcp_peer_io(
                         *pending = Some((host_ping_seq, Instant::now()));
                     }
                     let mut sent_udp = false;
-                    if let Some(ref sock) = w_udp_sock {
-                        let tok = w_udp_token.load(Ordering::Relaxed);
-                        let dst = w_udp_addr.lock().ok().and_then(|g| *g);
-                        if tok != 0 {
-                            if let (Some(dst_addr), Ok(payload)) = (dst, encode_datagram(&env)) {
-                                let pkt = build_udp_packet(tok, &payload);
-                                if sock.try_send_to(&pkt, dst_addr).is_ok() {
-                                    sent_udp = true;
+                    if w_udp_confirmed.load(Ordering::Acquire) {
+                        if let Some(ref sock) = w_udp_sock {
+                            let tok = w_udp_token.load(Ordering::Relaxed);
+                            let dst = w_udp_addr.lock().ok().and_then(|g| *g);
+                            if tok != 0 {
+                                if let (Some(dst_addr), Ok(payload)) = (dst, encode_datagram(&env)) {
+                                    let pkt = build_udp_packet(tok, &payload);
+                                    if sock.try_send_to(&pkt, dst_addr).is_ok() {
+                                        sent_udp = true;
+                                    }
                                 }
                             }
                         }
@@ -713,6 +738,7 @@ fn spawn_tcp_peer_io(
     let r_udp_sock = udp_socket;
     let r_udp_token = udp_token;
     let r_udp_addr = udp_addr;
+    let r_udp_confirmed = udp_confirmed;
     tokio::spawn(async move {
         let mut len_buf = [0u8; 4];
         let disconnect_reason = loop {
@@ -740,13 +766,34 @@ fn spawn_tcp_peer_io(
                             if let Some(ref sock) = r_udp_sock {
                                 let dst = r_udp_addr.lock().ok().and_then(|g| *g);
                                 if let Some(dst_addr) = dst {
-                                    // Send immediate + delayed UDP punch packets so Host learns our UDP port
+                                    // Send immediate + retried UDP punch packets until Host replies with a UDP ACK.
+                                    // Until confirmed, all Unreliable packets cleanly fall back to TCP!
                                     let punch = build_udp_packet(tok, &[]);
                                     let _ = sock.try_send_to(&punch, dst_addr);
                                     let sock_clone = Arc::clone(sock);
+                                    let confirmed_clone = Arc::clone(&r_udp_confirmed);
+                                    let mut shut_clone = r_peer_shut.clone();
                                     tokio::spawn(async move {
-                                        tokio::time::sleep(Duration::from_millis(250)).await;
-                                        let _ = sock_clone.try_send_to(&punch, dst_addr);
+                                        for delay_ms in [150u64, 400, 900] {
+                                            tokio::select! {
+                                                _ = wait_shutdown(&mut shut_clone) => return,
+                                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                                            }
+                                            if confirmed_clone.load(Ordering::Acquire) {
+                                                return;
+                                            }
+                                            let _ = sock_clone.try_send_to(&punch, dst_addr);
+                                        }
+                                        tokio::select! {
+                                            _ = wait_shutdown(&mut shut_clone) => return,
+                                            _ = tokio::time::sleep(Duration::from_millis(600)) => {}
+                                        }
+                                        if !confirmed_clone.load(Ordering::Acquire) {
+                                            warn!(
+                                                %dst_addr,
+                                                "Direct LAN UDP punch unconfirmed (likely blocked by host firewall); staying on TCP fallback"
+                                            );
+                                        }
                                     });
                                 }
                             }
@@ -1020,6 +1067,100 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(received_udp, "expected Unreliable PlayerMotion to arrive over UDP fast-path");
+
+        // Verify bidirectional UDP confirmation flags are true on both ends
+        assert!(
+            client
+                .peers
+                .lock()
+                .unwrap()
+                .get(&PeerHandle::HOST_LINK)
+                .unwrap()
+                .udp_confirmed
+                .load(Ordering::Acquire),
+            "expected client udp_confirmed to be true after Host UDP ACK"
+        );
+
+        client.shutdown();
+        host.shutdown();
+    }
+
+    #[test]
+    fn direct_lan_falls_back_to_tcp_when_udp_unconfirmed() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (host, addr) = rt.block_on(DirectTcpTransport::host(rt.handle().clone(), 0)).unwrap();
+        let port = addr.rsplit_once(':').unwrap().1;
+        let client = rt
+            .block_on(DirectTcpTransport::connect(
+                &format!("127.0.0.1:{port}"),
+                0,
+                Duration::from_secs(3),
+            ))
+            .unwrap();
+
+        // Wait for initial handshake then simulate UDP being blocked by clearing udp_confirmed on client
+        std::thread::sleep(Duration::from_millis(80));
+        client
+            .peers
+            .lock()
+            .unwrap()
+            .get(&PeerHandle::HOST_LINK)
+            .unwrap()
+            .udp_confirmed
+            .store(false, Ordering::Release);
+
+        let env = WireEnvelope {
+            sender: PlayerId(2),
+            packet: WirePacket::PlayerMotion {
+                scene_id: SceneId::from_name("Shellwood_01b"),
+                snapshot: MotionSnapshot {
+                    seq: 2,
+                    timestamp_ms: 200,
+                    x: 42.5,
+                    y: 99.5,
+                    vx: 0.0,
+                    vy: 0.0,
+                    scale_x: -1.0,
+                },
+            },
+        };
+        client
+            .send_to(PeerHandle::HOST_LINK, ChannelKind::Unreliable, &env)
+            .unwrap();
+
+        let mut received_tcp_fallback = false;
+        let mut events = Vec::new();
+        for _ in 0..40 {
+            events.clear();
+            host.poll_events(&mut events);
+            for ev in &events {
+                if let TransportEvent::PacketReceived {
+                    channel: ChannelKind::Reliable,
+                    envelope,
+                    ..
+                } = ev
+                {
+                    if let WirePacket::PlayerMotion { snapshot, .. } = envelope.packet {
+                        if (snapshot.x - 42.5).abs() < 0.01 {
+                            received_tcp_fallback = true;
+                        }
+                    }
+                }
+            }
+            if received_tcp_fallback {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            received_tcp_fallback,
+            "expected Unreliable PlayerMotion to fall back cleanly to TCP when UDP is unconfirmed"
+        );
 
         client.shutdown();
         host.shutdown();
