@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using BetterTogether.Native;
+using GlobalEnums;
 using TMPro;
 using UnityEngine;
 
@@ -24,6 +25,10 @@ namespace BetterTogether.Bridge.Sync
         {
             var rt = BridgeRuntime.Instance;
             if (rt == null || !rt.Session.IsActive || !rt.Config.EnableSparringHitbox.Value)
+                return IHitResponder.Response.None;
+
+            // Only react to local Hornet attacks (never environmental hazards or enemy AoEs on Layer 11)
+            if (!damageInstance.IsHeroDamage)
                 return IHitResponder.Response.None;
 
             float now = Time.unscaledTime;
@@ -61,16 +66,12 @@ namespace BetterTogether.Bridge.Sync
     /// </summary>
     public sealed class RemotePlayerAvatar : MonoBehaviour
     {
-        private static readonly string[] CrestNames =
-        {
-            "Hunter_v3", "Reaper", "Wanderer", "Warrior", "Witch", "Toolmaster", "Spell",
-        };
-
         private static readonly Dictionary<ToolCrestId, ToolCrest> CrestCache =
             new Dictionary<ToolCrestId, ToolCrest>();
+        private static readonly List<ToolCrest> AllDiscoveredCrests = new List<ToolCrest>(12);
         private static TMP_FontAsset? _cachedGameTmpFont;
-        private static Material? _cachedGameTmpMat;
         private static AudioClip? _cachedClashClip;
+        private static Material? _cachedSparkMat;
 
         public uint PlayerId { get; private set; }
         public string PlayerName { get; private set; } = string.Empty;
@@ -79,6 +80,7 @@ namespace BetterTogether.Bridge.Sync
         private tk2dSprite? _sprite;
         private tk2dSpriteAnimator? _animator;
         private Vector3 _baseScale = Vector3.one;
+        private float _defaultHeroZ = 0.004f;
 
         private readonly Dictionary<string, SubAnimEntry> _subAnims = new Dictionary<string, SubAnimEntry>(32);
         private readonly Dictionary<string, ParticleSystem> _subParticles = new Dictionary<string, ParticleSystem>(16);
@@ -86,6 +88,7 @@ namespace BetterTogether.Bridge.Sync
 
         private GameObject? _sparHitboxGo;
         private TextMeshPro? _nameplateTmp;
+        private Material? _nameplateMatInstance;
         private float _flashTimer;
         private Color _baseSpriteColor = new Color(0.95f, 0.97f, 1.0f, 0.96f);
 
@@ -102,15 +105,25 @@ namespace BetterTogether.Bridge.Sync
             var root = new GameObject($"BT_RemotePlayer_{playerId}_{playerName}");
             DontDestroyOnLoad(root);
 
-            var avatar = root.AddComponent<RemotePlayerAvatar>();
-            avatar.Initialize(playerId, playerName, templateHero);
-            return avatar;
+            try
+            {
+                var avatar = root.AddComponent<RemotePlayerAvatar>();
+                avatar.Initialize(playerId, playerName, templateHero);
+                return avatar;
+            }
+            catch
+            {
+                Destroy(root);
+                throw;
+            }
         }
 
         private void Initialize(uint playerId, string playerName, HeroController templateHero)
         {
             PlayerId = playerId;
             PlayerName = playerName;
+            gameObject.layer = templateHero.gameObject.layer;
+            _defaultHeroZ = templateHero.transform.position.z;
 
             var heroSprite = templateHero.GetComponent<tk2dSprite>();
             var heroAnim = templateHero.GetComponent<tk2dSpriteAnimator>();
@@ -121,6 +134,7 @@ namespace BetterTogether.Bridge.Sync
                 _sprite = gameObject.AddComponent<tk2dSprite>();
                 _sprite.SetSprite(heroSprite.Collection, heroSprite.spriteId);
                 _sprite.color = _baseSpriteColor;
+                _sprite.SortingOrder = heroSprite.SortingOrder;
             }
 
             if (heroMesh != null)
@@ -128,8 +142,10 @@ namespace BetterTogether.Bridge.Sync
                 var mr = gameObject.GetComponent<MeshRenderer>();
                 if (mr != null)
                 {
+                    // Must match heroMesh.sortingOrder (NOT -1!): Silksong backgrounds share sortingOrder=0
+                    // and sort by Z-depth, so sortingOrder=-1 pushes remote players behind all backgrounds.
                     mr.sortingLayerID = heroMesh.sortingLayerID;
-                    mr.sortingOrder = heroMesh.sortingOrder - 1;
+                    mr.sortingOrder = heroMesh.sortingOrder;
                 }
             }
 
@@ -138,7 +154,10 @@ namespace BetterTogether.Bridge.Sync
                 _animator = gameObject.AddComponent<tk2dSpriteAnimator>();
                 _animator.Library = heroAnim.Library;
                 if (_animator.Library != null && _animator.Library.clips.Length > 0)
-                    _animator.Play(_animator.Library.clips[0]);
+                {
+                    var idleClip = _animator.GetClipByName("Idle");
+                    _animator.Play(idleClip ?? _animator.Library.clips[0]);
+                }
             }
 
             _baseScale = new Vector3(
@@ -149,8 +168,8 @@ namespace BetterTogether.Bridge.Sync
 
             CacheCrestLibraries();
             CloneVisualSubtree(templateHero.transform);
-            BuildSparringHitbox();
-            BuildNativeTmpNameplate();
+            BuildSparringHitbox(templateHero);
+            BuildNativeTmpNameplate(templateHero);
             SetVisible(false);
         }
 
@@ -163,16 +182,27 @@ namespace BetterTogether.Bridge.Sync
 
         public void ApplyPose(in InterpolatedPose pose)
         {
-            transform.position = new Vector3(pose.X, pose.Y, 0.004f);
+            var rt = BridgeRuntime.Instance;
+            var localHero = rt?.PlayerSync.LocalHero;
+            float heroZ = localHero != null ? localHero.transform.position.z : _defaultHeroZ;
+            // Tiny +0.001f Z offset keeps teammates just behind local Hornet while staying in front of all scene backgrounds.
+            transform.position = new Vector3(pose.X, pose.Y, heroZ + 0.001f);
             float sign = pose.ScaleX < 0f ? -1f : 1f;
             transform.localScale = new Vector3(_baseScale.x * sign, _baseScale.y, 1f);
+
+            if (_sparHitboxGo != null)
+            {
+                bool sparEnabled = rt == null || rt.Config.EnableSparringHitbox.Value;
+                if (_sparHitboxGo.activeSelf != sparEnabled)
+                    _sparHitboxGo.SetActive(sparEnabled);
+            }
 
             if (_nameplateTmp != null)
             {
                 // Keep nameplate unflipped regardless of Hornet facing direction
                 var npScale = _nameplateTmp.transform.localScale;
                 _nameplateTmp.transform.localScale = new Vector3(Mathf.Abs(npScale.x) * sign, npScale.y, npScale.z);
-                bool show = BridgeRuntime.Instance == null || BridgeRuntime.Instance.Config.ShowNameplates.Value;
+                bool show = rt == null || rt.Config.ShowNameplates.Value;
                 if (_nameplateTmp.gameObject.activeSelf != show)
                     _nameplateTmp.gameObject.SetActive(show);
             }
@@ -191,12 +221,28 @@ namespace BetterTogether.Bridge.Sync
 
             if (clip == null)
                 clip = _animator.GetClipByName(clipName);
+            if (clip == null)
+            {
+                // Fallback: search dynamically discovered Silksong crests (handles Hunter v1/v2/Cursed/DLC crests)
+                for (int i = 0; i < AllDiscoveredCrests.Count; i++)
+                {
+                    var c = AllDiscoveredCrests[i];
+                    if (c != null && c.HeroConfig != null)
+                    {
+                        clip = c.HeroConfig.GetAnimationClip(clipName);
+                        if (clip != null) break;
+                    }
+                }
+            }
             if (clip == null) return;
 
-            if (fps > 0.01f)
-                _animator.PlayFromFrame(clip, startFrame >= 0 ? startFrame : 0);
-            else
-                _animator.Play(clip);
+            float effectiveFps = fps > 0.01f ? fps : Mathf.Max(1f, clip.fps);
+            float startTime = startFrame > 0 ? startFrame / effectiveFps : 0f;
+            float overrideFps = fps > 0.01f ? fps : tk2dSpriteAnimator.DefaultFps;
+            // Stop first so repeated identical clips (e.g. consecutive needle slashes) restart cleanly.
+            if (_animator.CurrentClip == clip)
+                _animator.Stop();
+            _animator.Play(clip, startTime, overrideFps);
         }
 
         public void ApplySubAnim(string relativePath, string clipName, bool visible, float durationSec)
@@ -212,11 +258,28 @@ namespace BetterTogether.Bridge.Sync
             tk2dSpriteAnimationClip? clip = entry.Animator.GetClipByName(clipName);
             if (clip == null) return;
 
-            entry.Go.SetActive(true);
+            // Ensure all intermediate cloned parents up to the avatar root are active.
+            Transform cur = entry.Go.transform;
+            while (cur != null && cur != transform)
+            {
+                if (!cur.gameObject.activeSelf) cur.gameObject.SetActive(true);
+                cur = cur.parent;
+            }
+
             if (entry.Renderer != null) entry.Renderer.enabled = true;
             entry.Animator.PlayFromFrame(clip, 0);
-            float dur = durationSec > 0.02f ? durationSec : (clip.frames.Length / Mathf.Max(1f, clip.fps));
-            entry.HideAtTime = Time.unscaledTime + Mathf.Clamp(dur, 0.08f, 3.0f);
+            bool isLooping = clip.wrapMode == tk2dSpriteAnimationClip.WrapMode.Loop ||
+                             clip.wrapMode == tk2dSpriteAnimationClip.WrapMode.LoopSection ||
+                             clip.wrapMode == tk2dSpriteAnimationClip.WrapMode.PingPong;
+            if (isLooping)
+            {
+                entry.HideAtTime = Time.unscaledTime + 6.0f;
+            }
+            else
+            {
+                float dur = durationSec > 0.02f ? durationSec : (clip.frames.Length / Mathf.Max(1f, clip.fps));
+                entry.HideAtTime = Time.unscaledTime + Mathf.Clamp(dur, 0.08f, 3.0f);
+            }
         }
 
         public void ApplyParticle(string relativePath, bool playing)
@@ -233,14 +296,27 @@ namespace BetterTogether.Bridge.Sync
             }
         }
 
-        public void TriggerSparVisual(Vector3 hitPos, float direction)
+        public void FlashSparOnly()
         {
             _flashTimer = 0.14f;
             if (_sprite != null)
                 _sprite.color = new Color(1.0f, 0.94f, 0.65f, 1.0f);
+        }
 
+        public void TriggerSparVisual(Vector3 hitPos, float direction)
+        {
+            FlashSparOnly();
             SpawnClashSpark(hitPos, direction);
             PlayClashAudio(hitPos);
+        }
+
+        private void OnDestroy()
+        {
+            if (_nameplateMatInstance != null)
+            {
+                Destroy(_nameplateMatInstance);
+                _nameplateMatInstance = null;
+            }
         }
 
         private void Update()
@@ -265,70 +341,149 @@ namespace BetterTogether.Bridge.Sync
             }
         }
 
-        private void BuildSparringHitbox()
+        private void BuildSparringHitbox(HeroController templateHero)
         {
             _sparHitboxGo = new GameObject("SparringHitbox");
             _sparHitboxGo.transform.SetParent(transform, false);
-            _sparHitboxGo.transform.localPosition = new Vector3(0f, -0.15f, 0f);
-            // Layer 11 = Enemies (attack-hittable by Hornet's NailSlash / Spells, non-blocking trigger)
-            _sparHitboxGo.layer = 11;
+
+            var heroBox = templateHero.GetComponent<BoxCollider2D>();
+            Vector2 boxOffset = heroBox != null ? heroBox.offset : new Vector2(0f, -0.15f);
+            Vector2 boxSize = heroBox != null && heroBox.size.sqrMagnitude > 0.01f
+                ? heroBox.size
+                : new Vector2(0.85f, 1.45f);
+
+            _sparHitboxGo.transform.localPosition = new Vector3(boxOffset.x, boxOffset.y, 0f);
+            int enemyLayer = LayerMask.NameToLayer("Enemies");
+            _sparHitboxGo.layer = enemyLayer >= 0 ? enemyLayer : (int)PhysLayers.ENEMIES;
+
+            // Kinematic Rigidbody2D avoids per-frame static Box2D tree rebuilds on moving triggers.
+            var rb = _sparHitboxGo.AddComponent<Rigidbody2D>();
+            rb.bodyType = RigidbodyType2D.Kinematic;
+            rb.simulated = true;
 
             var col = _sparHitboxGo.AddComponent<BoxCollider2D>();
             col.isTrigger = true;
-            col.size = new Vector2(0.85f, 1.45f);
+            col.size = boxSize;
 
             var responder = _sparHitboxGo.AddComponent<SparringHitResponder>();
             responder.TargetPlayerId = PlayerId;
             responder.OwnerAvatar = this;
+
+            bool sparEnabled = BridgeRuntime.Instance == null || BridgeRuntime.Instance.Config.EnableSparringHitbox.Value;
+            _sparHitboxGo.SetActive(sparEnabled);
         }
 
-        private void BuildNativeTmpNameplate()
+        private void BuildNativeTmpNameplate(HeroController templateHero)
         {
-            ResolveGameTmpFont();
+            try
+            {
+                ResolveGameTmpFont();
+                if (_cachedGameTmpFont == null || _cachedGameTmpFont.material == null)
+                {
+                    BridgeRuntime.Instance?.Log?.LogWarning("No TMP_FontAsset with valid material found yet; skipping overhead nameplate.");
+                    return;
+                }
 
-            var npGo = new GameObject("Nameplate_TMP");
-            npGo.transform.SetParent(transform, false);
-            npGo.transform.localPosition = new Vector3(0f, 1.65f, -0.2f);
-            npGo.transform.localScale = new Vector3(0.11f, 0.11f, 1f);
+                float nameplateY = 1.65f;
+                var heroBox = templateHero.GetComponent<BoxCollider2D>();
+                if (heroBox != null && heroBox.size.y > 0.2f)
+                    nameplateY = heroBox.offset.y + heroBox.size.y * 0.5f + 0.85f;
 
-            var tmp = npGo.AddComponent<TextMeshPro>();
-            if (_cachedGameTmpFont != null)
+                var npGo = new GameObject("Nameplate_TMP");
+                npGo.transform.SetParent(transform, false);
+                npGo.transform.localPosition = new Vector3(0f, nameplateY, -0.2f);
+                npGo.transform.localScale = new Vector3(0.11f, 0.11f, 1f);
+
+                var tmp = npGo.AddComponent<TextMeshPro>();
                 tmp.font = _cachedGameTmpFont;
-            if (_cachedGameTmpMat != null)
-                tmp.fontSharedMaterial = _cachedGameTmpMat;
 
-            tmp.text = PlayerName;
-            tmp.fontSize = 32f;
-            tmp.alignment = TextAlignmentOptions.Center;
-            tmp.color = new Color(0.96f, 0.88f, 0.64f, 0.96f);
-            tmp.textWrappingMode = TextWrappingModes.NoWrap;
-            if (tmp.fontSharedMaterial != null)
-            {
-                tmp.outlineWidth = 0.22f;
-                tmp.outlineColor = new Color32(0, 0, 0, 235);
+                // Clone directly from TMP_FontAsset.material and assign via fontSharedMaterial
+                // (never call tmp.fontMaterial getter when m_sharedMaterial could be null, as TMP_Text.CreateMaterialInstance throws ArgumentNullException("source")!).
+                _nameplateMatInstance = new Material(_cachedGameTmpFont.material);
+                tmp.fontSharedMaterial = _nameplateMatInstance;
+
+                tmp.text = PlayerName;
+                tmp.fontSize = 32f;
+                tmp.alignment = TextAlignmentOptions.Center;
+                tmp.color = new Color(0.96f, 0.88f, 0.64f, 0.96f);
+                tmp.textWrappingMode = TextWrappingModes.NoWrap;
+
+                if (_nameplateMatInstance != null)
+                {
+                    if (_nameplateMatInstance.HasProperty(ShaderUtilities.ID_OutlineWidth))
+                        _nameplateMatInstance.SetFloat(ShaderUtilities.ID_OutlineWidth, 0.22f);
+                    if (_nameplateMatInstance.HasProperty(ShaderUtilities.ID_OutlineColor))
+                        _nameplateMatInstance.SetColor(ShaderUtilities.ID_OutlineColor, new Color32(0, 0, 0, 235));
+                }
+
+                var mr = npGo.GetComponent<MeshRenderer>();
+                if (mr != null)
+                {
+                    int hudLayer = SortingLayer.NameToID("HUD");
+                    if (hudLayer != 0)
+                    {
+                        mr.sortingLayerID = hudLayer;
+                        mr.sortingOrder = 100;
+                    }
+                    else
+                    {
+                        var spriteMr = GetComponent<MeshRenderer>();
+                        if (spriteMr != null)
+                        {
+                            mr.sortingLayerID = spriteMr.sortingLayerID;
+                            mr.sortingOrder = spriteMr.sortingOrder + 50;
+                        }
+                        else
+                        {
+                            mr.sortingOrder = 500;
+                        }
+                    }
+                }
+
+                _nameplateTmp = tmp;
             }
-
-            var mr = npGo.GetComponent<MeshRenderer>();
-            if (mr != null)
+            catch (Exception ex)
             {
-                mr.sortingLayerName = "HUD";
-                mr.sortingOrder = 100;
+                BridgeRuntime.Instance?.Log?.LogWarning($"BuildNativeTmpNameplate skipped: {ex.Message}");
             }
-
-            _nameplateTmp = tmp;
         }
 
         private static void ResolveGameTmpFont()
         {
-            if (_cachedGameTmpFont != null) return;
+            if (_cachedGameTmpFont != null && _cachedGameTmpFont.material != null) return;
+            _cachedGameTmpFont = null;
             try
             {
-                // Prefer Silksong's active localized TMP_Text font (matches current game language: ZH/EN/etc.)
+                // 1. Prefer a localized TMP_Text from Silksong's UIManager (even if menu is currently inactive during gameplay)
+                if (UIManager.instance != null)
+                {
+                    var uiTexts = UIManager.instance.GetComponentsInChildren<TMP_Text>(true);
+                    TMP_FontAsset? fallbackUiFont = null;
+                    for (int i = 0; i < uiTexts.Length; i++)
+                    {
+                        var t = uiTexts[i];
+                        if (t == null || t.font == null || t.font.material == null) continue;
+                        if (t.gameObject.activeInHierarchy)
+                        {
+                            _cachedGameTmpFont = t.font;
+                            return;
+                        }
+                        if (fallbackUiFont == null)
+                            fallbackUiFont = t.font;
+                    }
+                    if (fallbackUiFont != null)
+                    {
+                        _cachedGameTmpFont = fallbackUiFont;
+                        return;
+                    }
+                }
+
+                // 2. Fallback: localized TMP_Text anywhere in loaded resources
                 var existingTexts = Resources.FindObjectsOfTypeAll<TMP_Text>();
                 for (int i = 0; i < existingTexts.Length; i++)
                 {
                     var t = existingTexts[i];
-                    if (t == null || t.font == null) continue;
+                    if (t == null || t.font == null || t.font.material == null) continue;
                     string n = t.font.name ?? string.Empty;
                     if (n.IndexOf("CJK", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         n.IndexOf("SC", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -336,16 +491,15 @@ namespace BetterTogether.Bridge.Sync
                         n.IndexOf("Noto", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         _cachedGameTmpFont = t.font;
-                        _cachedGameTmpMat = t.fontSharedMaterial;
                         return;
                     }
                 }
 
-                // Fallback: any loaded Silksong TMP_FontAsset
+                // 3. Last resort: any loaded Silksong TMP_FontAsset with a valid material
                 var assets = Resources.FindObjectsOfTypeAll<TMP_FontAsset>();
                 for (int i = 0; i < assets.Length; i++)
                 {
-                    if (assets[i] != null)
+                    if (assets[i] != null && assets[i].material != null)
                     {
                         _cachedGameTmpFont = assets[i];
                         return;
@@ -367,14 +521,16 @@ namespace BetterTogether.Bridge.Sync
                 if (string.IsNullOrEmpty(relPath) || _subAnims.ContainsKey(relPath)) continue;
 
                 var mirror = EnsureChildPath(transform, heroRoot, src.transform);
-                var srcSprite = src.GetComponent<tk2dSprite>();
+                mirror.layer = src.gameObject.layer;
+                var srcSprite = src.GetComponent<tk2dBaseSprite>();
                 var srcMesh = src.GetComponent<MeshRenderer>();
 
-                if (srcSprite != null && mirror.GetComponent<tk2dSprite>() == null)
+                if (srcSprite != null && mirror.GetComponent<tk2dBaseSprite>() == null)
                 {
                     var sp = mirror.AddComponent<tk2dSprite>();
                     sp.SetSprite(srcSprite.Collection, srcSprite.spriteId);
                     sp.color = srcSprite.color;
+                    sp.SortingOrder = srcSprite.SortingOrder;
                 }
 
                 var anim = mirror.GetComponent<tk2dSpriteAnimator>() ?? mirror.AddComponent<tk2dSpriteAnimator>();
@@ -393,29 +549,53 @@ namespace BetterTogether.Bridge.Sync
                 _subAnimList.Add(entry);
             }
 
-            var particles = heroRoot.GetComponentsInChildren<ParticleSystem>(true);
-            for (int i = 0; i < particles.Length; i++)
+            // Use an inactive staging parent so cloned ParticleSystem objects never run Awake/OnEnable
+            // on stripped gameplay scripts (PlayMakerFSM, AudioSource, colliders) during Instantiate.
+            var staging = new GameObject("_BT_ParticleStaging");
+            staging.SetActive(false);
+            try
             {
-                var srcPs = particles[i];
-                if (srcPs == null || srcPs.transform == heroRoot) continue;
-                string relPath = GetRelativePath(heroRoot, srcPs.transform);
-                if (string.IsNullOrEmpty(relPath) || _subParticles.ContainsKey(relPath)) continue;
-
-                var clone = Instantiate(srcPs.gameObject, transform);
-                clone.name = srcPs.gameObject.name;
-                clone.transform.localPosition = heroRoot.InverseTransformPoint(srcPs.transform.position);
-                clone.transform.localRotation = srcPs.transform.localRotation;
-                clone.transform.localScale = srcPs.transform.localScale;
-                StripNonVisualComponents(clone);
-
-                var ps = clone.GetComponent<ParticleSystem>();
-                if (ps != null)
+                var particles = heroRoot.GetComponentsInChildren<ParticleSystem>(true);
+                for (int i = 0; i < particles.Length; i++)
                 {
-                    var main = ps.main;
-                    main.playOnAwake = false;
-                    ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
-                    _subParticles[relPath] = ps;
+                    var srcPs = particles[i];
+                    if (srcPs == null || srcPs.transform == heroRoot) continue;
+                    // Skip nested child ParticleSystems whose ancestor already has a ParticleSystem (already cloned with it).
+                    if (srcPs.transform.parent != null && srcPs.transform.parent != heroRoot &&
+                        srcPs.transform.parent.GetComponentInParent<ParticleSystem>() != null &&
+                        srcPs.transform.parent.GetComponentInParent<ParticleSystem>().transform != heroRoot)
+                    {
+                        continue;
+                    }
+                    string relPath = GetRelativePath(heroRoot, srcPs.transform);
+                    if (string.IsNullOrEmpty(relPath) || _subParticles.ContainsKey(relPath)) continue;
+
+                    var clone = Instantiate(srcPs.gameObject, staging.transform);
+                    clone.name = srcPs.gameObject.name;
+                    StripNonVisualComponentsImmediate(clone);
+
+                    var parentDst = srcPs.transform.parent == null || srcPs.transform.parent == heroRoot
+                        ? transform
+                        : EnsureChildPath(transform, heroRoot, srcPs.transform.parent).transform;
+                    clone.transform.SetParent(parentDst, false);
+                    clone.transform.localPosition = srcPs.transform.localPosition;
+                    clone.transform.localRotation = srcPs.transform.localRotation;
+                    clone.transform.localScale = srcPs.transform.localScale;
+                    clone.SetActive(false);
+
+                    var ps = clone.GetComponent<ParticleSystem>();
+                    if (ps != null)
+                    {
+                        var main = ps.main;
+                        main.playOnAwake = false;
+                        ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                        _subParticles[relPath] = ps;
+                    }
                 }
+            }
+            finally
+            {
+                Destroy(staging);
             }
         }
 
@@ -447,34 +627,49 @@ namespace BetterTogether.Bridge.Sync
             return parent.gameObject;
         }
 
-        private static void StripNonVisualComponents(GameObject root)
+        private static void StripNonVisualComponentsImmediate(GameObject root)
         {
-            foreach (var col in root.GetComponentsInChildren<Collider2D>(true)) Destroy(col);
-            foreach (var rb in root.GetComponentsInChildren<Rigidbody2D>(true)) Destroy(rb);
+            foreach (var col in root.GetComponentsInChildren<Collider2D>(true)) DestroyImmediate(col);
+            foreach (var rb in root.GetComponentsInChildren<Rigidbody2D>(true)) DestroyImmediate(rb);
+            foreach (var audio in root.GetComponentsInChildren<AudioSource>(true)) DestroyImmediate(audio);
+            foreach (var anim in root.GetComponentsInChildren<Animator>(true)) DestroyImmediate(anim);
             foreach (var mb in root.GetComponentsInChildren<MonoBehaviour>(true))
             {
                 if (mb == null) continue;
                 string tn = mb.GetType().Name;
                 if (tn.StartsWith("tk2d", StringComparison.Ordinal)) continue;
-                Destroy(mb);
+                DestroyImmediate(mb);
             }
         }
 
         private static void CacheCrestLibraries()
         {
-            if (CrestCache.Count >= CrestNames.Length) return;
-            for (int i = 0; i < CrestNames.Length; i++)
+            if (AllDiscoveredCrests.Count > 0) return;
+            try
             {
-                ToolCrestId id = (ToolCrestId)(i + 1);
-                if (CrestCache.ContainsKey(id)) continue;
-                try
+                var crests = ToolItemManager.GetAllCrests();
+                if (crests == null) return;
+                foreach (var crest in crests)
                 {
-                    ToolCrest crest = ToolItemManager.GetCrestByName(CrestNames[i]);
-                    if (crest != null)
-                        CrestCache[id] = crest;
+                    if (crest == null) continue;
+                    AllDiscoveredCrests.Add(crest);
+                    string n = crest.name ?? string.Empty;
+                    ToolCrestId mapped = n switch
+                    {
+                        "Hunter_v3" or "Hunter_v2" or "Hunter" => ToolCrestId.HunterV3,
+                        "Reaper" => ToolCrestId.Reaper,
+                        "Wanderer" => ToolCrestId.Wanderer,
+                        "Warrior" => ToolCrestId.Warrior,
+                        "Witch" => ToolCrestId.Witch,
+                        "Toolmaster" => ToolCrestId.Toolmaster,
+                        "Spell" => ToolCrestId.Spell,
+                        _ => ToolCrestId.Unknown,
+                    };
+                    if (mapped != ToolCrestId.Unknown && !CrestCache.ContainsKey(mapped))
+                        CrestCache[mapped] = crest;
                 }
-                catch { }
             }
+            catch { }
         }
 
         public static string GetRelativePath(Transform root, Transform target)
@@ -494,8 +689,10 @@ namespace BetterTogether.Bridge.Sync
 
         public static void SpawnClashSpark(Vector3 pos, float direction)
         {
+            var localHero = BridgeRuntime.Instance?.PlayerSync.LocalHero;
+            float sparkZ = localHero != null ? localHero.transform.position.z - 0.05f : pos.z - 0.05f;
             var go = new GameObject("BT_SparSpark");
-            go.transform.position = new Vector3(pos.x, pos.y, -0.1f);
+            go.transform.position = new Vector3(pos.x, pos.y, sparkZ);
             var ps = go.AddComponent<ParticleSystem>();
             var main = ps.main;
             main.duration = 0.22f;
@@ -520,9 +717,28 @@ namespace BetterTogether.Bridge.Sync
             var rend = go.GetComponent<ParticleSystemRenderer>();
             if (rend != null)
             {
-                rend.material = new Material(Shader.Find("Sprites/Default"));
-                rend.sortingLayerName = "Effects";
-                rend.sortingOrder = 50;
+                if (_cachedSparkMat == null)
+                {
+                    var shader = Shader.Find("Sprites/Default");
+                    if (shader != null)
+                        _cachedSparkMat = new Material(shader);
+                }
+                if (_cachedSparkMat != null)
+                    rend.sharedMaterial = _cachedSparkMat;
+                if (SortingLayer.NameToID("Effects") != 0)
+                {
+                    rend.sortingLayerName = "Effects";
+                    rend.sortingOrder = 50;
+                }
+                else if (localHero != null)
+                {
+                    var heroMr = localHero.GetComponent<MeshRenderer>();
+                    if (heroMr != null)
+                    {
+                        rend.sortingLayerID = heroMr.sortingLayerID;
+                        rend.sortingOrder = heroMr.sortingOrder + 5;
+                    }
+                }
             }
             ps.Play();
         }

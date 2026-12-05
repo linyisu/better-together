@@ -16,6 +16,10 @@ use crate::error::CoreError;
 use crate::interpolator::SnapshotInterpolator;
 use crate::room::{RoomDispatch, RoomState};
 use crate::ticket::RoomTicket;
+use crate::transport::direct::{
+    looks_like_direct_address, parse_direct_target_with_port, DirectTcpTransport,
+    DIRECT_LAN_CONNECT_TIMEOUT, DIRECT_LAN_DEFAULT_PORT,
+};
 use crate::transport::iroh::{IrohConfig, IrohTransport};
 use crate::transport::lan::{LanBroadcaster, LanScanner};
 use crate::transport::steam::{SteamBridgeTransport, SteamTransportBridge};
@@ -25,6 +29,7 @@ use crate::transport::{
 
 const PING_INTERVAL_MS: u64 = 2_000;
 const HELLO_RETRY_INTERVAL_MS: u64 = 1_000;
+const HANDSHAKE_TIMEOUT_MS: u64 = 12_000;
 const LAN_SCAN_EMIT_INTERVAL_MS: u64 = 1_500;
 const RECONNECT_BASE_DELAY_MS: u64 = 1_000;
 const RECONNECT_MAX_DELAY_MS: u64 = 15_000;
@@ -49,6 +54,8 @@ pub struct EngineConfig {
     pub peer_timeout_ms: u64,
     pub interpolation_delay_ms: u32,
     pub max_players: u8,
+    pub direct_lan_port: u16,
+    pub lan_discovery_port: u16,
 }
 
 impl Default for EngineConfig {
@@ -61,6 +68,8 @@ impl Default for EngineConfig {
             peer_timeout_ms: 15_000,
             interpolation_delay_ms: 60,
             max_players: 4,
+            direct_lan_port: DIRECT_LAN_DEFAULT_PORT,
+            lan_discovery_port: bt_protocol::LAN_DISCOVERY_PORT,
         }
     }
 }
@@ -80,6 +89,7 @@ pub struct EngineStatus {
 #[derive(Debug, Clone)]
 struct JoinTarget {
     ticket: Option<RoomTicket>,
+    direct_addr: Option<String>,
     effective_pin: String,
     player_name: String,
     last_scene_name: String,
@@ -96,6 +106,10 @@ enum SessionRole {
         ticket_str: String,
         broadcaster: Option<LanBroadcaster>,
     },
+    Connecting {
+        join_target: JoinTarget,
+        inflight: oneshot::Receiver<Result<Box<dyn Transport>, CoreError>>,
+    },
     Client {
         transport: Box<dyn Transport>,
         join_target: JoinTarget,
@@ -105,6 +119,7 @@ enum SessionRole {
         peers: HashMap<PlayerId, PeerSummary>,
         scene_owners: HashMap<SceneId, PlayerId>,
         local_scene_id: SceneId,
+        handshake_started_ms: Option<u64>,
         last_hello_ms: Option<u64>,
         last_ping_ms: u64,
         ping_seq: u32,
@@ -114,7 +129,7 @@ enum SessionRole {
         join_target: JoinTarget,
         attempt: u32,
         next_retry_ms: u64,
-        inflight: Option<oneshot::Receiver<Result<IrohTransport, CoreError>>>,
+        inflight: Option<oneshot::Receiver<Result<Box<dyn Transport>, CoreError>>>,
     },
 }
 
@@ -144,8 +159,10 @@ impl CoopEngine {
             .enable_all()
             .build()?;
 
-        let lan_scanner = if config.enable_lan_discovery {
-            Some(LanScanner::start(rt.handle()))
+        let lan_scanner = if config.enable_lan_discovery
+            && config.backend != TransportBackendKind::SteamSockets
+        {
+            Some(LanScanner::start(rt.handle(), config.lan_discovery_port))
         } else {
             None
         };
@@ -208,6 +225,7 @@ impl CoopEngine {
                             has_pin: !room_pin.is_empty(),
                             ticket: ticket_str.clone(),
                         },
+                        self.config.lan_discovery_port,
                     ))
                 } else {
                     None
@@ -262,10 +280,65 @@ impl CoopEngine {
 
                 Ok(ticket_str)
             }
+            TransportBackendKind::DirectLan => {
+                let rt_handle = self.rt.handle().clone();
+                let direct_port = if self.config.direct_lan_port == 0 {
+                    DIRECT_LAN_DEFAULT_PORT
+                } else {
+                    self.config.direct_lan_port
+                };
+                let (transport, display_addr) = self
+                    .rt
+                    .block_on(DirectTcpTransport::host(rt_handle, direct_port))?;
+                let room = RoomState::new(
+                    room_name.clone(),
+                    room_pin.clone(),
+                    host_name.clone(),
+                    self.config.max_players,
+                );
+
+                let broadcaster = if self.config.enable_lan_discovery {
+                    Some(LanBroadcaster::start(
+                        self.rt.handle(),
+                        LanAnnouncement {
+                            protocol_version: PROTOCOL_VERSION,
+                            room_name,
+                            host_name,
+                            player_count: 1,
+                            max_players: self.config.max_players,
+                            has_pin: !room_pin.is_empty(),
+                            ticket: format!("LAN:{display_addr}"),
+                        },
+                        self.config.lan_discovery_port,
+                    ))
+                } else {
+                    None
+                };
+
+                info!(addr = %display_addr, "hosting Direct LAN TCP room");
+                self.pending_commands.push(BridgeCommand::RoomHosted {
+                    local_player_id: PlayerId::HOST,
+                    ticket: display_addr.clone(),
+                    room_pin,
+                });
+
+                self.role = SessionRole::Host {
+                    room,
+                    transport: Box::new(transport),
+                    handle_to_player: HashMap::new(),
+                    player_to_handle: HashMap::new(),
+                    peer_last_seen_ms: HashMap::new(),
+                    ticket_str: display_addr.clone(),
+                    broadcaster,
+                };
+
+                Ok(display_addr)
+            }
         }
     }
 
-    /// Join an existing room via a `BT1-...` room ticket (Iroh) or `STEAM:<steam_id_u64>` (Steam).
+    /// Join an existing room via a `BT1-...` room ticket (Iroh), `STEAM:<steam_id_u64>` (Steam),
+    /// or direct LAN `IP[:Port]` (`DirectLan` or auto-detected IP string).
     pub fn join_room(
         &mut self,
         ticket_str: &str,
@@ -273,6 +346,46 @@ impl CoopEngine {
         player_name: String,
     ) -> Result<(), CoreError> {
         self.disconnect("joining new room");
+
+        if self.config.backend == TransportBackendKind::DirectLan
+            || (self.config.backend == TransportBackendKind::IrohP2p
+                && looks_like_direct_address(ticket_str))
+        {
+            let default_port = if self.config.direct_lan_port == 0 {
+                DIRECT_LAN_DEFAULT_PORT
+            } else {
+                self.config.direct_lan_port
+            };
+            let normalized_addr = parse_direct_target_with_port(ticket_str, default_port)?;
+            let effective_pin = room_pin_override.unwrap_or_default();
+            let join_target = JoinTarget {
+                ticket: None,
+                direct_addr: Some(normalized_addr.clone()),
+                effective_pin,
+                player_name,
+                last_scene_name: String::new(),
+            };
+
+            let (tx, rx) = oneshot::channel();
+            self.rt.spawn(async move {
+                let res = DirectTcpTransport::connect(
+                    &normalized_addr,
+                    default_port,
+                    DIRECT_LAN_CONNECT_TIMEOUT,
+                )
+                .await
+                .map(|t| Box::new(t) as Box<dyn Transport>);
+                if let Err(Ok(transport)) = tx.send(res) {
+                    transport.shutdown();
+                }
+            });
+
+            self.role = SessionRole::Connecting {
+                join_target,
+                inflight: rx,
+            };
+            return Ok(());
+        }
 
         match self.config.backend {
             TransportBackendKind::IrohP2p => {
@@ -285,45 +398,33 @@ impl CoopEngine {
                     use_relay: self.config.use_relay,
                     ..IrohConfig::default()
                 };
-                let rt_handle = self.rt.handle().clone();
-                let transport = self
-                    .rt
-                    .block_on(IrohTransport::connect(rt_handle, &ticket, iroh_cfg))?;
-
                 let join_target = JoinTarget {
-                    ticket: Some(ticket),
-                    effective_pin: effective_pin.clone(),
-                    player_name: player_name.clone(),
+                    ticket: Some(ticket.clone()),
+                    direct_addr: None,
+                    effective_pin,
+                    player_name,
                     last_scene_name: String::new(),
                 };
 
-                // Immediately send Hello handshake on the reliable stream
-                let hello = WireEnvelope {
-                    sender: PlayerId::NONE,
-                    packet: WirePacket::Hello {
-                        protocol_version: PROTOCOL_VERSION,
-                        room_pin: effective_pin,
-                        player_name,
-                    },
-                };
-                transport.send_to(PeerHandle::HOST_LINK, ChannelKind::Reliable, &hello)?;
+                // Run Iroh QUIC dial asynchronously on the Tokio runtime so Unity's main thread never blocks!
+                let (tx, rx) = oneshot::channel();
+                let rt_handle = self.rt.handle().clone();
+                self.rt.spawn(async move {
+                    let res = IrohTransport::connect(rt_handle, &ticket, iroh_cfg)
+                        .await
+                        .map(|t| Box::new(t) as Box<dyn Transport>);
+                    if let Err(Ok(transport)) = tx.send(res) {
+                        transport.shutdown();
+                    }
+                });
 
-                self.role = SessionRole::Client {
-                    transport: Box::new(transport),
+                self.role = SessionRole::Connecting {
                     join_target,
-                    local_player_id: PlayerId::NONE,
-                    host_player_id: PlayerId::HOST,
-                    welcomed: false,
-                    peers: HashMap::new(),
-                    scene_owners: HashMap::new(),
-                    local_scene_id: SceneId::NONE,
-                    last_hello_ms: None,
-                    last_ping_ms: 0,
-                    ping_seq: 0,
-                    rtt_ms: 0,
+                    inflight: rx,
                 };
                 Ok(())
             }
+            TransportBackendKind::DirectLan => unreachable!("handled above"),
             TransportBackendKind::SteamSockets => {
                 let raw = ticket_str
                     .trim()
@@ -355,6 +456,7 @@ impl CoopEngine {
                     transport: Box::new(transport),
                     join_target: JoinTarget {
                         ticket: None,
+                        direct_addr: None,
                         effective_pin,
                         player_name,
                         last_scene_name: String::new(),
@@ -365,6 +467,7 @@ impl CoopEngine {
                     peers: HashMap::new(),
                     scene_owners: HashMap::new(),
                     local_scene_id: SceneId::NONE,
+                    handshake_started_ms: None,
                     last_hello_ms: None,
                     last_ping_ms: 0,
                     ping_seq: 0,
@@ -430,7 +533,7 @@ impl CoopEngine {
                     reason: reason.to_string(),
                 });
             }
-            SessionRole::Reconnecting { .. } => {
+            SessionRole::Connecting { .. } | SessionRole::Reconnecting { .. } => {
                 self.pending_commands.push(BridgeCommand::Disconnected {
                     reason: reason.to_string(),
                 });
@@ -457,7 +560,9 @@ impl CoopEngine {
         // 1. Drain transport events
         self.scratch_transport_events.clear();
         match &self.role {
-            SessionRole::Idle | SessionRole::Reconnecting { .. } => {}
+            SessionRole::Idle
+            | SessionRole::Connecting { .. }
+            | SessionRole::Reconnecting { .. } => {}
             SessionRole::Host { transport, .. } | SessionRole::Client { transport, .. } => {
                 transport.poll_events(&mut self.scratch_transport_events);
             }
@@ -470,15 +575,18 @@ impl CoopEngine {
         // 1b. Host peer heartbeat timeout eviction
         self.evict_timed_out_peers(now_ms, now_sec);
 
-        // 1c. Client non-blocking auto-reconnect state machine
+        // 1c. Client non-blocking initial connect & auto-reconnect state machines
+        self.tick_connecting(now_ms);
         self.tick_reconnect(now_ms);
 
-        // 2. Client periodic Hello retry (while SDR/P2P circuit is warming up) & RTT ping
+        // 2. Client periodic Hello retry (while SDR/P2P circuit is warming up), handshake timeout & RTT ping
+        let mut handshake_timed_out = false;
         if let SessionRole::Client {
             transport,
             join_target,
             local_player_id,
             welcomed,
+            handshake_started_ms,
             last_hello_ms,
             last_ping_ms,
             ping_seq,
@@ -486,21 +594,26 @@ impl CoopEngine {
         } = &mut self.role
         {
             if !*welcomed {
-                match *last_hello_ms {
-                    None => *last_hello_ms = Some(now_ms),
-                    Some(prev) if now_ms.saturating_sub(prev) >= HELLO_RETRY_INTERVAL_MS => {
-                        *last_hello_ms = Some(now_ms);
-                        let hello = WireEnvelope {
-                            sender: PlayerId::NONE,
-                            packet: WirePacket::Hello {
-                                protocol_version: PROTOCOL_VERSION,
-                                room_pin: join_target.effective_pin.clone(),
-                                player_name: join_target.player_name.clone(),
-                            },
-                        };
-                        let _ = transport.send_to(PeerHandle::HOST_LINK, ChannelKind::Reliable, &hello);
+                let started = *handshake_started_ms.get_or_insert(now_ms);
+                if now_ms.saturating_sub(started) >= HANDSHAKE_TIMEOUT_MS {
+                    handshake_timed_out = true;
+                } else {
+                    match *last_hello_ms {
+                        None => *last_hello_ms = Some(now_ms),
+                        Some(prev) if now_ms.saturating_sub(prev) >= HELLO_RETRY_INTERVAL_MS => {
+                            *last_hello_ms = Some(now_ms);
+                            let hello = WireEnvelope {
+                                sender: PlayerId::NONE,
+                                packet: WirePacket::Hello {
+                                    protocol_version: PROTOCOL_VERSION,
+                                    room_pin: join_target.effective_pin.clone(),
+                                    player_name: join_target.player_name.clone(),
+                                },
+                            };
+                            let _ = transport.send_to(PeerHandle::HOST_LINK, ChannelKind::Reliable, &hello);
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             } else if now_ms.saturating_sub(*last_ping_ms) >= PING_INTERVAL_MS {
                 *last_ping_ms = now_ms;
@@ -514,6 +627,12 @@ impl CoopEngine {
                 };
                 let _ = transport.send_to(PeerHandle::HOST_LINK, ChannelKind::Reliable, &env);
             }
+        }
+        if handshake_timed_out {
+            self.pending_commands.push(BridgeCommand::ErrorNotice {
+                message: "连接房主握手超时，请重试".into(),
+            });
+            self.disconnect("handshake timed out");
         }
 
         // 3. Sample all remote player & enemy interpolators
@@ -576,7 +695,11 @@ impl CoopEngine {
                 // Summarize path kind across connected peers
                 let mut has_direct = false;
                 let mut has_relay = false;
+                let mut max_rtt_ms: u32 = 0;
                 for &handle in player_to_handle.values() {
+                    if let Some(rtt) = transport.peer_rtt_ms(handle) {
+                        max_rtt_ms = max_rtt_ms.max(rtt);
+                    }
                     match transport.peer_path_kind(handle) {
                         ConnectionPathKind::Direct => has_direct = true,
                         ConnectionPathKind::Relay => has_relay = true,
@@ -599,7 +722,7 @@ impl CoopEngine {
                     local_player_id: PlayerId::HOST,
                     host_player_id: PlayerId::HOST,
                     peer_count: room.player_count().min(u8::MAX as usize) as u8,
-                    rtt_ms: 0,
+                    rtt_ms: max_rtt_ms,
                     ticket: ticket_str.clone(),
                 }
             }
@@ -630,7 +753,7 @@ impl CoopEngine {
                     ticket: String::new(),
                 }
             }
-            SessionRole::Reconnecting { .. } => EngineStatus {
+            SessionRole::Connecting { .. } | SessionRole::Reconnecting { .. } => EngineStatus {
                 state: ConnectionState::Connecting,
                 path_kind: ConnectionPathKind::Unknown,
                 local_player_id: PlayerId::NONE,
@@ -656,7 +779,12 @@ impl CoopEngine {
     }
 
     fn make_interpolator(&self) -> SnapshotInterpolator {
-        let delay = f64::from(self.config.interpolation_delay_ms) * 0.001;
+        let effective_delay_ms = if self.config.backend == TransportBackendKind::DirectLan {
+            self.config.interpolation_delay_ms.min(30)
+        } else {
+            self.config.interpolation_delay_ms
+        };
+        let delay = f64::from(effective_delay_ms) * 0.001;
         SnapshotInterpolator::new(delay, 0.12, 16.0 * 16.0)
     }
 
@@ -682,7 +810,8 @@ impl CoopEngine {
         let host_id = match &mut self.role {
             SessionRole::Host { .. } => PlayerId::HOST,
             SessionRole::Client { host_player_id, .. } => *host_player_id,
-            SessionRole::Reconnecting { join_target, .. } => {
+            SessionRole::Connecting { join_target, .. }
+            | SessionRole::Reconnecting { join_target, .. } => {
                 if let BridgeEvent::LocalSceneChanged { scene_name } = event {
                     join_target.last_scene_name = scene_name;
                 }
@@ -696,7 +825,9 @@ impl CoopEngine {
         };
 
         match &mut self.role {
-            SessionRole::Idle | SessionRole::Reconnecting { .. } => {}
+            SessionRole::Idle
+            | SessionRole::Connecting { .. }
+            | SessionRole::Reconnecting { .. } => {}
             SessionRole::Host {
                 room,
                 transport,
@@ -745,7 +876,9 @@ impl CoopEngine {
 
     fn handle_transport_event(&mut self, event: TransportEvent, now_ms: u64, now_sec: f64) {
         match &mut self.role {
-            SessionRole::Idle | SessionRole::Reconnecting { .. } => {}
+            SessionRole::Idle
+            | SessionRole::Connecting { .. }
+            | SessionRole::Reconnecting { .. } => {}
             SessionRole::Host { .. } => self.handle_host_transport_event(event, now_ms, now_sec),
             SessionRole::Client { .. } => {
                 self.handle_client_transport_event(event, now_ms, now_sec)
@@ -784,8 +917,85 @@ impl CoopEngine {
         }
     }
 
+    fn tick_connecting(&mut self, now_ms: u64) {
+        let mut outcome: Option<(Result<Box<dyn Transport>, CoreError>, JoinTarget)> = None;
+        if let SessionRole::Connecting {
+            join_target,
+            inflight,
+        } = &mut self.role
+        {
+            match inflight.try_recv() {
+                Ok(res) => outcome = Some((res, join_target.clone())),
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    outcome = Some((
+                        Err(CoreError::Transport("连接任务意外中止".into())),
+                        join_target.clone(),
+                    ));
+                }
+            }
+        }
+
+        let Some((res, join_target)) = outcome else {
+            return;
+        };
+
+        match res {
+            Ok(transport) => {
+                let hello = WireEnvelope {
+                    sender: PlayerId::NONE,
+                    packet: WirePacket::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        room_pin: join_target.effective_pin.clone(),
+                        player_name: join_target.player_name.clone(),
+                    },
+                };
+                if let Err(e) = transport.send_to(PeerHandle::HOST_LINK, ChannelKind::Reliable, &hello)
+                {
+                    transport.shutdown();
+                    let msg = format!("发送握手失败: {e}");
+                    self.role = SessionRole::Idle;
+                    self.pending_commands.push(BridgeCommand::ErrorNotice {
+                        message: msg.clone(),
+                    });
+                    self.pending_commands
+                        .push(BridgeCommand::Disconnected { reason: msg });
+                    return;
+                }
+
+                let local_scene_id = SceneId::from_name(&join_target.last_scene_name);
+                info!("connected to host; awaiting Welcome");
+                self.role = SessionRole::Client {
+                    transport,
+                    join_target,
+                    local_player_id: PlayerId::NONE,
+                    host_player_id: PlayerId::HOST,
+                    welcomed: false,
+                    peers: HashMap::new(),
+                    scene_owners: HashMap::new(),
+                    local_scene_id,
+                    handshake_started_ms: Some(now_ms),
+                    last_hello_ms: Some(now_ms),
+                    last_ping_ms: now_ms,
+                    ping_seq: 0,
+                    rtt_ms: 0,
+                };
+            }
+            Err(e) => {
+                let msg = format!("连接失败: {e}");
+                warn!(%msg, "initial connect failed");
+                self.role = SessionRole::Idle;
+                self.pending_commands.push(BridgeCommand::ErrorNotice {
+                    message: msg.clone(),
+                });
+                self.pending_commands
+                    .push(BridgeCommand::Disconnected { reason: msg });
+            }
+        }
+    }
+
     fn tick_reconnect(&mut self, now_ms: u64) {
-        let mut connected_result: Option<(IrohTransport, JoinTarget)> = None;
+        let mut connected_result: Option<(Box<dyn Transport>, JoinTarget)> = None;
         let mut failed_reason: Option<String> = None;
 
         if let SessionRole::Reconnecting {
@@ -818,7 +1028,23 @@ impl CoopEngine {
                     }
                 }
             } else if now_ms >= *next_retry_ms {
-                if let Some(ticket) = join_target.ticket.clone() {
+                if let Some(addr) = join_target.direct_addr.clone() {
+                    let (tx, rx) = oneshot::channel();
+                    let default_port = self.config.direct_lan_port;
+                    self.rt.spawn(async move {
+                        let res = DirectTcpTransport::connect(
+                            &addr,
+                            default_port,
+                            DIRECT_LAN_CONNECT_TIMEOUT,
+                        )
+                        .await
+                        .map(|t| Box::new(t) as Box<dyn Transport>);
+                        if let Err(Ok(transport)) = tx.send(res) {
+                            transport.shutdown();
+                        }
+                    });
+                    *inflight = Some(rx);
+                } else if let Some(ticket) = join_target.ticket.clone() {
                     let (tx, rx) = oneshot::channel();
                     let rt_handle = self.rt.handle().clone();
                     let iroh_cfg = IrohConfig {
@@ -826,8 +1052,12 @@ impl CoopEngine {
                         ..IrohConfig::default()
                     };
                     self.rt.spawn(async move {
-                        let res = IrohTransport::connect(rt_handle, &ticket, iroh_cfg).await;
-                        let _ = tx.send(res);
+                        let res = IrohTransport::connect(rt_handle, &ticket, iroh_cfg)
+                            .await
+                            .map(|t| Box::new(t) as Box<dyn Transport>);
+                        if let Err(Ok(transport)) = tx.send(res) {
+                            transport.shutdown();
+                        }
                     });
                     *inflight = Some(rx);
                 }
@@ -854,7 +1084,7 @@ impl CoopEngine {
                 let local_scene_id = SceneId::from_name(&join_target.last_scene_name);
                 info!("reconnected to host; awaiting Welcome");
                 self.role = SessionRole::Client {
-                    transport: Box::new(transport),
+                    transport,
                     join_target,
                     local_player_id: PlayerId::NONE,
                     host_player_id: PlayerId::HOST,
@@ -862,6 +1092,7 @@ impl CoopEngine {
                     peers: HashMap::new(),
                     scene_owners: HashMap::new(),
                     local_scene_id,
+                    handshake_started_ms: Some(now_ms),
                     last_hello_ms: Some(now_ms),
                     last_ping_ms: now_ms,
                     ping_seq: 0,
@@ -891,6 +1122,9 @@ impl CoopEngine {
                 TransportEvent::PeerConnected { handle } => {
                     peer_last_seen_ms.insert(handle, now_ms);
                     debug!(?handle, "host awaiting Hello from new peer");
+                }
+                TransportEvent::PeerActivity { handle } => {
+                    peer_last_seen_ms.insert(handle, now_ms);
                 }
                 TransportEvent::PeerDisconnected { handle, reason } => {
                     peer_last_seen_ms.remove(&handle);
@@ -973,10 +1207,13 @@ impl CoopEngine {
 
     fn handle_client_transport_event(&mut self, event: TransportEvent, now_ms: u64, now_sec: f64) {
         match event {
-            TransportEvent::PeerConnected { .. } => {}
+            TransportEvent::PeerConnected { .. } | TransportEvent::PeerActivity { .. } => {}
             TransportEvent::PeerDisconnected { reason, .. } => {
                 let can_reconnect = self.config.auto_reconnect
-                    && matches!(self.config.backend, TransportBackendKind::IrohP2p);
+                    && matches!(
+                        self.config.backend,
+                        TransportBackendKind::IrohP2p | TransportBackendKind::DirectLan
+                    );
                 if can_reconnect {
                     let old = std::mem::replace(&mut self.role, SessionRole::Idle);
                     if let SessionRole::Client {
@@ -1419,6 +1656,10 @@ impl CoopEngine {
                     y,
                 });
             }
+            WirePacket::PeerNotice { message, .. } => {
+                self.pending_commands
+                    .push(BridgeCommand::ErrorNotice { message });
+            }
             WirePacket::Hello { .. } | WirePacket::Ping { .. } => {}
         }
     }
@@ -1436,7 +1677,11 @@ fn execute_host_dispatches(
             if target == PlayerId::HOST {
                 local_for_host.push(dispatch.envelope.clone());
             } else if let Some(&handle) = player_to_handle.get(&target) {
-                let _ = transport.send_to(handle, channel, &dispatch.envelope);
+                if let Err(e) = transport.send_to(handle, channel, &dispatch.envelope) {
+                    if channel == ChannelKind::Reliable {
+                        warn!(?target, ?handle, "reliable host dispatch failed: {e}");
+                    }
+                }
             }
         }
     }
@@ -1656,6 +1901,13 @@ fn bridge_event_to_packet(event: BridgeEvent, host_id: PlayerId) -> Option<WireP
             pitch,
         },
         BridgeEvent::LocalPlayerMapPos { x, y } => WirePacket::PlayerMapPos { x, y },
+        BridgeEvent::SendPeerNotice {
+            target_player_id,
+            message,
+        } => WirePacket::PeerNotice {
+            target_player_id,
+            message,
+        },
     })
 }
 
@@ -1674,6 +1926,7 @@ mod tests {
             peer_timeout_ms: 15_000,
             interpolation_delay_ms: 20,
             max_players: 4,
+            ..EngineConfig::default()
         };
 
         let mut host = CoopEngine::new(local_cfg.clone()).unwrap();
@@ -1818,6 +2071,7 @@ mod tests {
             peer_timeout_ms: 15_000,
             interpolation_delay_ms: 20,
             max_players: 4,
+            ..EngineConfig::default()
         };
 
         let mut host = CoopEngine::new(steam_cfg.clone()).unwrap();
@@ -1912,6 +2166,56 @@ mod tests {
             }
         }
         assert!(host_got_spar, "host should receive non-damaging spar hit over Steam bridge");
+
+        client.shutdown();
+        host.shutdown();
+    }
+
+    #[test]
+    fn direct_lan_tcp_end_to_end_host_and_client_sync() {
+        let cfg = EngineConfig {
+            backend: TransportBackendKind::DirectLan,
+            use_relay: false,
+            enable_lan_discovery: false,
+            auto_reconnect: false,
+            interpolation_delay_ms: 20,
+            max_players: 4,
+            ..EngineConfig::default()
+        };
+
+        let mut host = CoopEngine::new(cfg.clone()).unwrap();
+        let mut client = CoopEngine::new(cfg).unwrap();
+
+        let addr = host
+            .host_room("LanRoom".into(), "4321".into(), "HostHornet".into())
+            .unwrap();
+        assert!(addr.contains(':'), "direct LAN host should return ip:port, got {addr}");
+        let port = addr.rsplit_once(':').unwrap().1;
+
+        client
+            .join_room(&format!("127.0.0.1:{port}"), Some("4321".into()), "GuestHornet".into())
+            .unwrap();
+
+        let mut connected = false;
+        for step in 0..80u64 {
+            let now = step * 16;
+            let _ = host.tick(now);
+            let c_batch = client.tick(now);
+            if c_batch
+                .commands
+                .iter()
+                .any(|c| matches!(c, BridgeCommand::Connected { .. }))
+            {
+                connected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(connected, "DirectLan client should connect to DirectLan host");
+        assert_eq!(client.status().state, ConnectionState::Connected);
+        assert_eq!(client.status().path_kind, ConnectionPathKind::Direct);
+        assert_eq!(host.status().peer_count, 2);
 
         client.shutdown();
         host.shutdown();

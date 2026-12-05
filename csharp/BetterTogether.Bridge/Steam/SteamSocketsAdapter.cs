@@ -16,10 +16,10 @@ namespace BetterTogether.Bridge.Steam
         private const int SteamChannelReliable = 0;
         private const int SteamChannelUnreliable = 1;
 
-        // Valve steamnetworkingtypes.h send flags:
-        // k_nSteamNetworkingSend_Unreliable = 0, NoNagle = 1, NoDelay = 4, Reliable = 8, AutoRestartBrokenSession = 32
-        private const int SendFlagReliable = 8 | 32;
-        private const int SendFlagUnreliableNoDelay = 4 | 1 | 32;
+        private const int SendFlagReliable =
+            Steamworks.Constants.k_nSteamNetworkingSend_Reliable | Steamworks.Constants.k_nSteamNetworkingSend_AutoRestartBrokenSession;
+        private const int SendFlagUnreliableNoDelay =
+            Steamworks.Constants.k_nSteamNetworkingSend_UnreliableNoDelay | Steamworks.Constants.k_nSteamNetworkingSend_AutoRestartBrokenSession;
 
         private const string MetaPinKey = "bt_pin";
         private const string MetaRoomKey = "bt_room";
@@ -40,7 +40,7 @@ namespace BetterTogether.Bridge.Steam
         private CSteamID _currentLobby = CSteamID.Nil;
         private bool _isHostLobby;
         private ulong _activeHostSteamId;
-        private string _pendingHostRoomName = "Pharloom";
+        private string _pendingHostRoomName = string.Empty;
         private string _pendingHostPin = string.Empty;
 
         private Callback<SteamNetworkingMessagesSessionRequest_t>? _cbSessionRequest;
@@ -123,7 +123,8 @@ namespace BetterTogether.Bridge.Steam
             _isHostLobby = true;
             _activeHostSteamId = LocalSteamId;
 
-            SteamMatchmaking.CreateLobby(ELobbyType.k_ELobbyTypeFriendsOnly, 4);
+            int maxMembers = Mathf.Clamp(_runtime.Config.MaxPlayers.Value, 2, 16);
+            SteamMatchmaking.CreateLobby(ELobbyType.k_ELobbyTypeFriendsOnly, maxMembers);
             _runtime.SetNotice("正在创建 Steam 好友房间...");
             return true;
         }
@@ -465,8 +466,7 @@ namespace BetterTogether.Bridge.Steam
 
             _cbLobbyEntered = Callback<LobbyEnter_t>.Create(res =>
             {
-                // EChatRoomEnterResponse: 1 == k_EChatRoomEnterResponseSuccess
-                if (res.m_EChatRoomEnterResponse != 1)
+                if (res.m_EChatRoomEnterResponse != (uint)EChatRoomEnterResponse.k_EChatRoomEnterResponseSuccess)
                 {
                     _currentLobby = CSteamID.Nil;
                     _runtime.Session.ConnectionState = ConnectionState.Idle;

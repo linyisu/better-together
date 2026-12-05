@@ -7,6 +7,7 @@ const FLAG_RAW: u8 = 0;
 const FLAG_ZSTD: u8 = 1;
 /// Compress reliable frames larger than this threshold.
 const COMPRESS_THRESHOLD_BYTES: usize = 512;
+const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
 #[derive(Debug, Error)]
 pub enum CodecError {
@@ -61,7 +62,7 @@ pub fn encode_reliable_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, CodecEr
     }
 
     let (flag, payload) = if raw.len() >= COMPRESS_THRESHOLD_BYTES {
-        let compressed = zstd::bulk::compress(&raw, 3)?;
+        let compressed = zstd::bulk::compress(&raw, ZSTD_COMPRESSION_LEVEL)?;
         if compressed.len() < raw.len() {
             (FLAG_ZSTD, compressed)
         } else {
@@ -106,7 +107,7 @@ pub fn decode_reliable_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, Codec
 
 /// Compress arbitrary bytes (e.g. host JSON save data) with zstd.
 pub fn compress_bytes(input: &[u8]) -> Result<Vec<u8>, CodecError> {
-    Ok(zstd::bulk::compress(input, 3)?)
+    Ok(zstd::bulk::compress(input, ZSTD_COMPRESSION_LEVEL)?)
 }
 
 /// Decompress zstd bytes with a strict upper bound to guard against decompression bombs.

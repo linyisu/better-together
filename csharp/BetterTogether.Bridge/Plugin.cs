@@ -28,6 +28,9 @@ namespace BetterTogether.Bridge
             try
             {
                 _harmony.PatchAll(typeof(Plugin).Assembly);
+                int patchedCount = 0;
+                foreach (var _ in _harmony.GetPatchedMethods()) patchedCount++;
+                Logger.LogInfo($"Harmony self-check: {patchedCount} bridge methods patched cleanly.");
             }
             catch (Exception ex)
             {

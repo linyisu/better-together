@@ -8,6 +8,7 @@ namespace BetterTogether.Native
     {
         IrohP2p = 0,
         SteamSockets = 1,
+        DirectLan = 2,
     }
 
     public enum ConnectionState : byte
@@ -138,6 +139,7 @@ namespace BetterTogether.Native
         LocalPlayerSparHit = 20,
         LocalPlayerAudio = 21,
         LocalPlayerMapPos = 22,
+        SendPeerNotice = 23,
     }
 
     /// <summary>
@@ -394,6 +396,10 @@ namespace BetterTogether.Native
                 case BridgeEventKind.LocalPlayerMapPos:
                     w.WriteF32(ev.FloatA);
                     w.WriteF32(ev.FloatB);
+                    break;
+                case BridgeEventKind.SendPeerNotice:
+                    w.WriteVarUInt32(ev.PlayerId);
+                    w.WriteString(ev.TextA);
                     break;
                 default:
                     throw new InvalidDataException($"Unknown BridgeEventKind: {ev.Kind}");

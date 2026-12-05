@@ -14,6 +14,7 @@ static class Program
         TestGoldenCommands(Path.Combine(goldenDir, "bridge_commands.postcard"));
         TestLiveNativeP2pRoundtrip();
         TestLiveSteamBridgeAndSparHit();
+        TestLiveDirectLanSaveAndPeerNotice();
         Console.WriteLine("ALL C# NATIVE CONFORMANCE & FFI P2P TESTS PASSED.");
         return 0;
     }
@@ -255,5 +256,121 @@ static class Program
             throw new Exception("Host did not receive RemotePlayerSparHit over SteamSockets FFI bridge");
 
         Console.WriteLine("[PASS] Live C# <-> Rust SteamSockets bridge + zero-damage SparHit roundtrip");
+    }
+
+    static void TestLiveDirectLanSaveAndPeerNotice()
+    {
+        var opts = new EngineOptions
+        {
+            Backend = TransportBackend.DirectLan,
+            UseRelay = false,
+            EnableLanDiscovery = false,
+            AutoReconnect = false,
+            InterpolationDelayMs = 20,
+            MaxPlayers = 4,
+            DirectLanPort = 0,
+        };
+
+        using var host = new NativeEngine(opts);
+        using var client = new NativeEngine(opts);
+
+        string addr = host.HostRoom("DirectLanRoom", "1357", "Host");
+        int colon = addr.LastIndexOf(':');
+        if (colon < 0) throw new Exception($"Expected ip:port from DirectLan host, got {addr}");
+        string port = addr.Substring(colon + 1);
+
+        client.JoinRoom($"127.0.0.1:{port}", "1357", "Guest");
+
+        var hostCmds = new List<BridgeCommand>();
+        var clientCmds = new List<BridgeCommand>();
+        bool connected = false;
+        for (ulong step = 0; step < 80; step++)
+        {
+            ulong now = step * 16;
+            host.Tick(now, hostCmds);
+            client.Tick(now, clientCmds);
+            if (clientCmds.Any(c => c.Kind == BridgeCommandKind.Connected))
+            {
+                connected = true;
+                break;
+            }
+            Thread.Sleep(5);
+        }
+        if (!connected)
+            throw new Exception("DirectLan client failed to connect");
+
+        // 1. Client requests host save; Host replies with targeted PeerNotice (simulating host in menu)
+        client.PushEvents(new[] { new BridgeEvent { Kind = BridgeEventKind.RequestHostSave, SaveMode = HostSaveSyncMode.FullHostSave } });
+        uint requesterId = 0;
+        for (ulong step = 80; step < 120; step++)
+        {
+            ulong now = step * 16;
+            host.Tick(now, hostCmds);
+            client.Tick(now, clientCmds);
+            var req = hostCmds.FirstOrDefault(c => c.Kind == BridgeCommandKind.ServeHostSaveRequest);
+            if (req.Kind == BridgeCommandKind.ServeHostSaveRequest)
+            {
+                requesterId = req.PlayerId;
+                break;
+            }
+            Thread.Sleep(5);
+        }
+        if (requesterId != 2)
+            throw new Exception($"Expected ServeHostSaveRequest from player 2, got {requesterId}");
+
+        host.PushEvents(new[] { new BridgeEvent { Kind = BridgeEventKind.SendPeerNotice, PlayerId = requesterId, TextA = "host-in-menu" } });
+        bool gotNotice = false;
+        for (ulong step = 120; step < 160; step++)
+        {
+            ulong now = step * 16;
+            host.Tick(now, hostCmds);
+            client.Tick(now, clientCmds);
+            if (clientCmds.Any(c => c.Kind == BridgeCommandKind.ErrorNotice && c.TextA == "host-in-menu"))
+            {
+                gotNotice = true;
+                break;
+            }
+            Thread.Sleep(5);
+        }
+        if (!gotNotice)
+            throw new Exception("Client did not receive targeted PeerNotice over DirectLan");
+
+        // 2. Host provides compressed save payload -> Client receives ApplyHostSave verbatim
+        byte[] sampleSave = System.Text.Encoding.UTF8.GetBytes("{\"playerData\":{\"respawnScene\":\"Tut_01\"},\"sceneData\":{}}");
+        host.PushEvents(new[]
+        {
+            new BridgeEvent
+            {
+                Kind = BridgeEventKind.ProvideHostSave,
+                PlayerId = requesterId,
+                SaveMode = HostSaveSyncMode.FullHostSave,
+                TextA = "Tut_01",
+                FloatA = 12.5f,
+                FloatB = 3.25f,
+                Bytes = sampleSave,
+            }
+        });
+
+        bool gotSave = false;
+        for (ulong step = 160; step < 200; step++)
+        {
+            ulong now = step * 16;
+            host.Tick(now, hostCmds);
+            client.Tick(now, clientCmds);
+            var apply = clientCmds.FirstOrDefault(c => c.Kind == BridgeCommandKind.ApplyHostSave);
+            if (apply.Kind == BridgeCommandKind.ApplyHostSave &&
+                apply.TextA == "Tut_01" &&
+                apply.Bytes != null &&
+                apply.Bytes.SequenceEqual(sampleSave))
+            {
+                gotSave = true;
+                break;
+            }
+            Thread.Sleep(5);
+        }
+        if (!gotSave)
+            throw new Exception("Client did not receive ApplyHostSave over DirectLan");
+
+        Console.WriteLine("[PASS] Live DirectLan TCP PeerNotice + HostSaveData roundtrip");
     }
 }

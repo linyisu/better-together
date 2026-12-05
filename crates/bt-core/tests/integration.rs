@@ -15,6 +15,7 @@ fn test_config() -> EngineConfig {
         peer_timeout_ms: 15_000,
         interpolation_delay_ms: 20,
         max_players: 4,
+        ..EngineConfig::default()
     }
 }
 
@@ -347,6 +348,7 @@ fn steam_bridge_handshake_retries_when_initial_hello_is_dropped() {
         peer_timeout_ms: 15_000,
         interpolation_delay_ms: 20,
         max_players: 4,
+        ..EngineConfig::default()
     };
 
     let host_steam_id = 76561198000000001u64;

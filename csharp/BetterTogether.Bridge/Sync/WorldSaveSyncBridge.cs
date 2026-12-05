@@ -1,9 +1,8 @@
 using System;
-using System.Collections.Generic;
+using System.Reflection;
 using System.Text;
 using BetterTogether.Native;
 using GlobalEnums;
-using Newtonsoft.Json;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -12,18 +11,42 @@ namespace BetterTogether.Bridge.Sync
     /// <summary>
     /// Handles Host Save Sync (FullHostSave / HostWorldOnly, zstd-compressed in Rust),
     /// Guest Disk Save Guard (zero local save writes while playing on Host's save),
-    /// real-time world flag replication (filtered centrally in Rust), and one-click teammate teleport.
+    /// real-time world flag replication (filtered centrally in Rust), native Main-Menu
+    /// ContinueGame bootstrap (`GameManager.LoadGameFromUI`), and zero-softlock
+    /// teammate teleport via Silksong's native HazardRespawn pipeline.
     /// </summary>
     public sealed class WorldSaveSyncBridge
     {
+        private static readonly FieldInfo? HazardRespawningHeroField =
+            typeof(GameManager).GetField("hazardRespawningHero", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
         private readonly BridgeRuntime _runtime;
         private bool _suppressFlagEmit;
-        private bool _hasPendingWarpPos;
-        private Vector2 _pendingWarpPos;
-        private string _pendingWarpScene = string.Empty;
-        private float _pendingWarpExpire;
+        private bool _awaitingLeaveMenuForHostSave;
+
+        // Pending request timeout tracking (so UI stays open & never deadlocks if host cannot reply)
+        private bool _awaitingHostSave;
+        private float _awaitingHostSaveExpire;
+        private bool _awaitingTeleport;
+        private float _awaitingTeleportExpire;
+
+        // Post-menu-boot warp: after `gm.LoadGameFromUI(slot, hostSave)` spawns HeroPrefab & GlobalPool
+        // and enters the save's respawn scene, smoothly warp to Host's exact live (scene, x, y).
+        private bool _hasPostMenuWarp;
+        private string _postMenuWarpScene = string.Empty;
+        private Vector2 _postMenuWarpPos;
+        private float _postMenuWarpExpire;
+        private float _postMenuReadySince = -1f;
+
+        // Deferred in-game teleport queue: waits until PauseGameToggle finishes unpausing (Time.timeScale > 0)
+        // and no scene transition is already in flight before triggering Silksong's native HazardRespawn.
+        private bool _hasQueuedTeleport;
+        private string _queuedTeleportScene = string.Empty;
+        private Vector2 _queuedTeleportPos;
+        private float _queuedTeleportExpire;
 
         public bool DiskSaveGuardActive { get; private set; }
+        public bool IsAwaitingRemoteResponse => _awaitingHostSave || _awaitingTeleport;
 
         public WorldSaveSyncBridge(BridgeRuntime runtime)
         {
@@ -32,8 +55,20 @@ namespace BetterTogether.Bridge.Sync
 
         public void ResetSessionOnly()
         {
-            _hasPendingWarpPos = false;
-            _pendingWarpScene = string.Empty;
+            _awaitingHostSave = false;
+            _awaitingTeleport = false;
+            _hasPostMenuWarp = false;
+            _postMenuWarpScene = string.Empty;
+            _postMenuReadySince = -1f;
+            _hasQueuedTeleport = false;
+            _queuedTeleportScene = string.Empty;
+        }
+
+        public void OnRemoteErrorNotice(string notice)
+        {
+            // Host/peer rejected a save or teleport request (e.g. host still in main menu) -> release wait state immediately
+            _awaitingHostSave = false;
+            _awaitingTeleport = false;
         }
 
         public void ClearDiskSaveGuard()
@@ -41,69 +76,202 @@ namespace BetterTogether.Bridge.Sync
             if (DiskSaveGuardActive)
             {
                 DiskSaveGuardActive = false;
+                _awaitingLeaveMenuForHostSave = false;
                 _runtime.Log.LogInfo("Guest disk save guard released (returned to menu).");
             }
         }
 
         public void Tick()
         {
-            // Release guest save guard automatically when returning to title/menu scene
-            if (DiskSaveGuardActive && GameManager.instance != null && GameManager.instance.IsMenuScene())
+            var gm = GameManager.instance;
+            float now = Time.unscaledTime;
+
+            // 0. Request timeouts (keeps menu open and shows actionable notice instead of hanging)
+            if (_awaitingHostSave && now > _awaitingHostSaveExpire)
             {
-                ClearDiskSaveGuard();
+                _awaitingHostSave = false;
+                _runtime.SetNotice("请求房主存档超时，请确认房主已进入游戏后重试");
+            }
+            if (_awaitingTeleport && now > _awaitingTeleportExpire)
+            {
+                _awaitingTeleport = false;
+                _runtime.SetNotice("请求队友坐标超时，请稍后重试");
             }
 
-            // Apply exact arrival position after cross-scene teleport transition finishes
-            if (_hasPendingWarpPos)
+            // 1. Release guest save guard ONLY after returning to menu from gameplay
+            // (never during the initial Menu -> Gameplay transition after applying Host Save!).
+            if (DiskSaveGuardActive && gm != null)
             {
-                if (Time.unscaledTime > _pendingWarpExpire)
+                if (!gm.IsMenuScene())
                 {
-                    _hasPendingWarpPos = false;
+                    _awaitingLeaveMenuForHostSave = false;
+                }
+                else if (!_awaitingLeaveMenuForHostSave)
+                {
+                    ClearDiskSaveGuard();
+                }
+            }
+
+            // 2. Post-Menu-Boot warp: once LoadGameFromUI has spawned HeroController & entered PLAYING,
+            //    warp to Host's exact scene/position (or live-query Host if Host moved rooms while we loaded).
+            if (_hasPostMenuWarp && gm != null)
+            {
+                if (now > _postMenuWarpExpire)
+                {
+                    _hasPostMenuWarp = false;
+                    _postMenuReadySince = -1f;
+                    _runtime.Log.LogWarning("Post-menu host warp timed out waiting for gameplay ready.");
                     return;
                 }
-                string cur = SceneManager.GetActiveScene().name;
-                var hero = _runtime.PlayerSync.LocalHero;
-                if (cur == _pendingWarpScene && hero != null)
+
+                var hero = HeroController.SilentInstance ?? _runtime.PlayerSync.LocalHero;
+                bool gameplayReady =
+                    !gm.IsMenuScene() &&
+                    !gm.IsNonGameplayScene() &&
+                    !gm.IsInSceneTransition &&
+                    !gm.IsLoadingSceneTransition &&
+                    !gm.isPaused &&
+                    Time.timeScale > 0.01f &&
+                    gm.GameState == GameState.PLAYING &&
+                    hero != null;
+
+                if (!gameplayReady)
                 {
-                    hero.transform.position = new Vector3(_pendingWarpPos.x, _pendingWarpPos.y, hero.transform.position.z);
-                    _hasPendingWarpPos = false;
+                    _postMenuReadySince = -1f;
+                    return;
                 }
+
+                if (_postMenuReadySince < 0f)
+                {
+                    _postMenuReadySince = now;
+                    return;
+                }
+
+                // Brief settle so EnterHero / camera fade-in finishes cleanly before warping
+                if (now - _postMenuReadySince < 0.35f)
+                    return;
+
+                string targetScene = _postMenuWarpScene;
+                Vector2 targetPos = _postMenuWarpPos;
+                _hasPostMenuWarp = false;
+                _postMenuReadySince = -1f;
+
+                // If Host moved to a different gameplay scene while we were booting, request fresh coords!
+                if (_runtime.Session.IsActive &&
+                    _runtime.Session.RemotePeers.TryGetValue(_runtime.Session.HostPlayerId, out var hostPeer) &&
+                    !string.IsNullOrEmpty(hostPeer.SceneName) &&
+                    !IsMenuSceneName(hostPeer.SceneName) &&
+                    !string.Equals(hostPeer.SceneName, targetScene, StringComparison.Ordinal))
+                {
+                    _runtime.Log.LogInfo($"Host moved from '{targetScene}' to '{hostPeer.SceneName}' during boot; requesting live warp.");
+                    RequestTeleportTo(_runtime.Session.HostPlayerId);
+                    return;
+                }
+
+                string curScene = SceneManager.GetActiveScene().name;
+                if (string.Equals(curScene, targetScene, StringComparison.Ordinal))
+                {
+                    float distSq = ((Vector2)hero!.transform.position - targetPos).sqrMagnitude;
+                    if (distSq <= 9f)
+                    {
+                        _runtime.SetNotice("已载入房主存档并汇合（本地存档写保护已开启）");
+                        return;
+                    }
+                }
+
+                ExecuteNativeRespawnTeleport(gm, targetScene, targetPos.x, targetPos.y);
+                return;
+            }
+
+            // 3. Execute queued in-game teleport once game is cleanly unpaused and not mid-transition
+            if (_hasQueuedTeleport && gm != null)
+            {
+                if (now > _queuedTeleportExpire)
+                {
+                    _hasQueuedTeleport = false;
+                    _runtime.SetNotice("传送超时，请先回到游戏画面再重试");
+                    return;
+                }
+
+                // Wait for PauseGameToggle(false) to finish restoring Time.timeScale and GameState
+                if (gm.isPaused || Time.timeScale <= 0.01f)
+                    return;
+
+                if (gm.IsInSceneTransition || gm.IsLoadingSceneTransition)
+                    return;
+
+                if (gm.IsMenuScene())
+                {
+                    _hasQueuedTeleport = false;
+                    _runtime.SetNotice("请先进入存档后再传送至队友（或使用「载入房主存档并汇合」）");
+                    return;
+                }
+
+                string targetScene = _queuedTeleportScene;
+                Vector2 targetPos = _queuedTeleportPos;
+                _hasQueuedTeleport = false;
+
+                ExecuteNativeRespawnTeleport(gm, targetScene, targetPos.x, targetPos.y);
             }
         }
 
-        public void RequestHostSave(HostSaveSyncMode mode)
+        public bool RequestHostSave(HostSaveSyncMode mode)
         {
-            if (!_runtime.Session.IsActive || _runtime.Session.IsHost) return;
+            if (!_runtime.Session.IsActive || _runtime.Session.IsHost) return false;
+
+            var gm = GameManager.instance;
+            if (mode == HostSaveSyncMode.HostWorldOnly && gm != null && gm.IsMenuScene())
+            {
+                _runtime.SetNotice("主菜单下无法仅同步世界进度，请点「载入房主存档并汇合」或先进入自己的存档");
+                return false;
+            }
+
+            _awaitingHostSave = true;
+            _awaitingHostSaveExpire = Time.unscaledTime + 10f;
             _runtime.SetNotice("正在向房主请求存档数据...");
             _runtime.EnqueueEvent(new BridgeEvent
             {
                 Kind = BridgeEventKind.RequestHostSave,
                 SaveMode = mode,
             });
+            _runtime.Log.LogInfo($"Requested host save (mode={mode})");
+            return true;
         }
 
-        public void RequestTeleportTo(uint targetPlayerId)
+        public bool RequestTeleportTo(uint targetPlayerId)
         {
-            if (!_runtime.Session.IsActive || targetPlayerId == 0) return;
+            if (!_runtime.Session.IsActive || targetPlayerId == 0) return false;
 
-            // Same scene -> instant warp without transition
+            var gm = GameManager.instance;
+            if (gm != null && gm.IsMenuScene())
+            {
+                _runtime.SetNotice("请先进入存档后再传送至队友（或点「载入房主存档并汇合」）");
+                return false;
+            }
+
+            // Same scene with visible avatar -> close menu/unpause and queue native respawn directly
             if (_runtime.Session.RemotePeers.TryGetValue(targetPlayerId, out var peer) &&
                 peer.SceneId == _runtime.Session.CurrentSceneId &&
                 peer.Avatar != null && peer.Avatar.IsVisible &&
                 _runtime.PlayerSync.LocalHero != null)
             {
                 Vector3 pos = peer.Avatar.transform.position;
-                _runtime.PlayerSync.LocalHero.transform.position = new Vector3(pos.x, pos.y, _runtime.PlayerSync.LocalHero.transform.position.z);
-                _runtime.SetNotice($"已传送到 {peer.Name} 身边");
-                return;
+                _runtime.NotifyGameplayEntryStarting(unpauseIfNeeded: true);
+                QueueTeleport(SceneManager.GetActiveScene().name, pos.x, pos.y);
+                _runtime.SetNotice($"正在传送到 {peer.Name} 身边...");
+                return true;
             }
 
+            _awaitingTeleport = true;
+            _awaitingTeleportExpire = Time.unscaledTime + 8f;
             _runtime.SetNotice("正在请求队友坐标进行传送...");
             _runtime.EnqueueEvent(new BridgeEvent
             {
                 Kind = BridgeEventKind.RequestTeleport,
                 PlayerId = targetPlayerId,
             });
+            _runtime.Log.LogInfo($"Requested teleport coordinates from peer #{targetPlayerId}");
+            return true;
         }
 
         public void EmitPersistentBool(string sceneName, string id, bool val)
@@ -223,20 +391,27 @@ namespace BetterTogether.Bridge.Sync
                 var gm = GameManager.instance;
                 var pd = PlayerData.instance;
                 var sd = SceneData.instance;
-                if (gm == null || pd == null || sd == null)
+                var hero = _runtime.PlayerSync.LocalHero ?? HeroController.SilentInstance;
+                string scene = SceneManager.GetActiveScene().name;
+
+                if (gm == null || pd == null || sd == null || gm.IsMenuScene() || gm.IsNonGameplayScene() || IsMenuSceneName(scene) || hero == null)
                 {
-                    _runtime.Log.LogWarning("Cannot serve host save: not in an active save.");
+                    _runtime.Log.LogWarning($"Cannot serve host save to #{requesterId}: host is not in an active gameplay scene (scene='{scene}').");
+                    SendPeerNotice(requesterId, "房主尚未进入游戏存档，请等房主进入游戏后再点汇合");
                     return;
                 }
 
                 var saveData = new SaveGameData(pd, sd);
                 string json = SaveDataUtility.SerializeSaveData(saveData);
-                byte[] utf8 = Encoding.UTF8.GetBytes(json);
+                if (string.IsNullOrEmpty(json))
+                {
+                    _runtime.Log.LogError("SaveDataUtility.SerializeSaveData returned empty JSON.");
+                    SendPeerNotice(requesterId, "房主存档打包为空，请稍后重试");
+                    return;
+                }
 
-                Vector3 pos = _runtime.PlayerSync.LocalHero != null
-                    ? _runtime.PlayerSync.LocalHero.transform.position
-                    : Vector3.zero;
-                string scene = SceneManager.GetActiveScene().name;
+                byte[] utf8 = Encoding.UTF8.GetBytes(json);
+                Vector3 pos = hero.transform.position;
 
                 _runtime.EnqueueEvent(new BridgeEvent
                 {
@@ -248,17 +423,24 @@ namespace BetterTogether.Bridge.Sync
                     FloatB = pos.y,
                     Bytes = utf8,
                 });
-                _runtime.Log.LogInfo($"Sent host save snapshot ({utf8.Length}B raw, compressed by Rust zstd) to #{requesterId}");
+                _runtime.Log.LogInfo($"Sent host save snapshot ({utf8.Length}B raw, scene='{scene}') to #{requesterId}");
             }
             catch (Exception ex)
             {
                 _runtime.Log.LogError($"ServeHostSaveRequest failed: {ex}");
+                SendPeerNotice(requesterId, $"房主存档打包失败: {ex.Message}");
             }
         }
 
         public void HandleApplyHostSave(HostSaveSyncMode mode, string sceneName, float x, float y, byte[]? rawJson)
         {
-            if (rawJson == null || rawJson.Length == 0) return;
+            _awaitingHostSave = false;
+            if (rawJson == null || rawJson.Length == 0)
+            {
+                _runtime.SetNotice("收到的房主存档数据为空");
+                return;
+            }
+
             try
             {
                 string json = Encoding.UTF8.GetString(rawJson);
@@ -269,21 +451,78 @@ namespace BetterTogether.Bridge.Sync
                     return;
                 }
 
+                var gm = GameManager.instance;
+                if (gm == null)
+                {
+                    _runtime.SetNotice("游戏管理器未就绪，请重试");
+                    return;
+                }
+
+                bool fromMenu = gm.IsMenuScene();
+
+                if (fromMenu && mode == HostSaveSyncMode.HostWorldOnly)
+                {
+                    _runtime.SetNotice("主菜单下请使用「载入房主存档并汇合」");
+                    return;
+                }
+
                 // Activate Guest Disk Save Guard BEFORE loading host save in memory!
                 DiskSaveGuardActive = true;
+                _awaitingLeaveMenuForHostSave = fromMenu;
 
+                if (fromMenu)
+                {
+                    // Native Silksong Main-Menu bootstrap:
+                    // `LoadGameFromUI(slot, hostSave)` runs UIManager.ContinueGame() -> SetLoadedGameData()
+                    // -> RunContinueGame(fromMenu: true), which loads GlobalPoolPrefab & HeroPrefab (Hornet),
+                    // initializes HUD/cameras/input, and enters gameplay cleanly (zero disk write via DiskSaveGuard!).
+                    _runtime.Log.LogInfo($"Booting host save from Main Menu via LoadGameFromUI -> post-warp to '{sceneName}' ({x:F2}, {y:F2})");
+                    _runtime.SetNotice("已收到房主存档，正在进入游戏...");
+                    _runtime.NotifyGameplayEntryStarting(unpauseIfNeeded: false);
+
+                    if (!string.IsNullOrEmpty(sceneName) && !IsMenuSceneName(sceneName))
+                    {
+                        _postMenuWarpScene = sceneName;
+                        _postMenuWarpPos = new Vector2(x, y);
+                        _postMenuWarpExpire = Time.unscaledTime + 30f;
+                        _postMenuReadySince = -1f;
+                        _hasPostMenuWarp = true;
+                    }
+
+                    int safeSlot = gm.profileID > 0 ? gm.profileID : 1;
+                    _suppressFlagEmit = true;
+                    try
+                    {
+                        gm.LoadGameFromUI(safeSlot, hostSave);
+                    }
+                    finally
+                    {
+                        _suppressFlagEmit = false;
+                    }
+                    return;
+                }
+
+                // Already in gameplay: apply save in memory and teleport via native HazardRespawn
                 _suppressFlagEmit = true;
                 try
                 {
                     if (mode == HostSaveSyncMode.FullHostSave)
                     {
+                        hostSave.playerData.ResetNonSerializableFields();
                         PlayerData.instance = hostSave.playerData;
                         SceneData.instance = hostSave.sceneData;
+                        gm.playerData = hostSave.playerData;
+                        gm.sceneData = hostSave.sceneData;
+                        hostSave.playerData.SetupExistingPlayerData();
+                        gm.inputHandler?.RefreshPlayerData();
+                        if (_runtime.PlayerSync.LocalHero != null)
+                            _runtime.PlayerSync.LocalHero.playerData = hostSave.playerData;
                     }
                     else
                     {
                         // HostWorldOnly: keep guest's personal character, replace SceneData world state
                         SceneData.instance = hostSave.sceneData;
+                        gm.sceneData = hostSave.sceneData;
                     }
                 }
                 finally
@@ -292,7 +531,8 @@ namespace BetterTogether.Bridge.Sync
                 }
 
                 _runtime.SetNotice("已载入房主存档（本地存档已开启写保护）");
-                HandleExecuteTeleport(sceneName, x, y);
+                _runtime.NotifyGameplayEntryStarting(unpauseIfNeeded: true);
+                QueueTeleport(sceneName, x, y);
             }
             catch (Exception ex)
             {
@@ -303,10 +543,17 @@ namespace BetterTogether.Bridge.Sync
 
         public void HandleServeTeleportRequest(uint requesterId)
         {
+            var gm = GameManager.instance;
+            var hero = _runtime.PlayerSync.LocalHero ?? HeroController.SilentInstance ?? HeroController.instance;
             string scene = SceneManager.GetActiveScene().name;
-            Vector3 pos = _runtime.PlayerSync.LocalHero != null
-                ? _runtime.PlayerSync.LocalHero.transform.position
-                : Vector3.zero;
+            if (hero == null || string.IsNullOrEmpty(scene) || (gm != null && (gm.IsMenuScene() || gm.IsNonGameplayScene())) || IsMenuSceneName(scene))
+            {
+                _runtime.Log.LogInfo($"Rejecting teleport request from #{requesterId}: local player is in menu/not spawned (scene='{scene}').");
+                SendPeerNotice(requesterId, "队友当前不在游戏场景中，无法传送");
+                return;
+            }
+
+            Vector3 pos = hero.transform.position;
             _runtime.EnqueueEvent(new BridgeEvent
             {
                 Kind = BridgeEventKind.ProvideTeleport,
@@ -315,46 +562,126 @@ namespace BetterTogether.Bridge.Sync
                 FloatA = pos.x,
                 FloatB = pos.y,
             });
+            _runtime.Log.LogInfo($"Sent teleport coordinates '{scene}' ({pos.x:F2}, {pos.y:F2}) to #{requesterId}");
         }
 
         public void HandleExecuteTeleport(string sceneName, float x, float y)
         {
-            if (string.IsNullOrEmpty(sceneName)) return;
-
-            string curScene = SceneManager.GetActiveScene().name;
-            if (curScene == sceneName && _runtime.PlayerSync.LocalHero != null)
+            _awaitingTeleport = false;
+            if (string.IsNullOrEmpty(sceneName) || IsMenuSceneName(sceneName))
             {
-                _runtime.PlayerSync.LocalHero.transform.position =
-                    new Vector3(x, y, _runtime.PlayerSync.LocalHero.transform.position.z);
+                _runtime.SetNotice("队友当前不在游戏场景中，无法传送");
                 return;
             }
 
-            _pendingWarpScene = sceneName;
-            _pendingWarpPos = new Vector2(x, y);
-            _pendingWarpExpire = Time.unscaledTime + 15f;
-            _hasPendingWarpPos = true;
+            var gm = GameManager.instance;
+            if (gm != null && gm.IsMenuScene())
+            {
+                _runtime.SetNotice("请先进入存档后再传送至队友（或点「载入房主存档并汇合」）");
+                return;
+            }
 
+            _runtime.NotifyGameplayEntryStarting(unpauseIfNeeded: true);
+            QueueTeleport(sceneName, x, y);
+        }
+
+        private void SendPeerNotice(uint targetPlayerId, string message)
+        {
+            if (!_runtime.Session.IsActive || targetPlayerId == 0 || string.IsNullOrEmpty(message)) return;
+            _runtime.EnqueueEvent(new BridgeEvent
+            {
+                Kind = BridgeEventKind.SendPeerNotice,
+                PlayerId = targetPlayerId,
+                TextA = message,
+            });
+        }
+
+        private void QueueTeleport(string sceneName, float x, float y)
+        {
+            if (string.IsNullOrEmpty(sceneName) || IsMenuSceneName(sceneName))
+            {
+                _runtime.SetNotice("目标场景无效，无法传送");
+                return;
+            }
+
+            _queuedTeleportScene = sceneName;
+            _queuedTeleportPos = new Vector2(x, y);
+            _queuedTeleportExpire = Time.unscaledTime + 8f;
+            _hasQueuedTeleport = true;
+        }
+
+        /// <summary>
+        /// Uses Silksong's native `HazardRespawn` pipeline (zero HP cost!) once gameplay is active:
+        /// - Positions camera directly at `(x, y)` via `GameManager.FindEntryPoint`
+        /// - Auto-snaps to nearest safe ground via `HeroController.TryFindGroundPoint` (never stuck in walls/void)
+        /// - Plays native respawn animation + grants brief i-frames + resets velocity/bench/input state
+        /// - Works in EVERY scene in Silksong without requiring any hardcoded TransitionPoint like `"left1"`.
+        /// </summary>
+        private void ExecuteNativeRespawnTeleport(GameManager gm, string sceneName, float x, float y)
+        {
             try
             {
-                var gm = GameManager.instance;
-                if (gm != null)
+                var pd = PlayerData.instance ?? gm.playerData;
+                var hero = _runtime.PlayerSync.LocalHero ?? HeroController.SilentInstance;
+                float heroZ = hero != null
+                    ? hero.transform.position.z
+                    : (pd != null ? pd.hazardRespawnLocation.z : 0f);
+                Vector3 respawnLoc = new Vector3(x, y, heroZ);
+
+                if (pd != null)
                 {
-                    gm.BeginSceneTransition(new GameManager.SceneLoadInfo
-                    {
-                        SceneName = sceneName,
-                        EntryGateName = "left1",
-                        HeroLeaveDirection = GatePosition.unknown,
-                        EntryDelay = 0f,
-                        WaitForSceneTransitionCameraFade = false,
-                        PreventCameraFadeOut = false,
-                        Visualization = GameManager.SceneLoadVisualizations.Default,
-                    });
+                    pd.hazardRespawnLocation = respawnLoc;
                 }
+
+                string curScene = SceneManager.GetActiveScene().name;
+                if (curScene == sceneName && hero != null && !gm.IsMenuScene())
+                {
+                    _runtime.Log.LogInfo($"Same-scene HazardRespawn teleport to ({x:F2}, {y:F2}) in '{sceneName}'");
+                    gm.HazardRespawn();
+                    _runtime.SetNotice("已传送到队友身边");
+                    return;
+                }
+
+                _runtime.Log.LogInfo($"Cross-scene HazardRespawn teleport '{curScene}' -> '{sceneName}' at ({x:F2}, {y:F2})");
+                if (HazardRespawningHeroField != null)
+                {
+                    HazardRespawningHeroField.SetValue(gm, true);
+                }
+                else
+                {
+                    _runtime.Log.LogWarning("Could not reflect GameManager.hazardRespawningHero; falling back to dreamGate entry.");
+                }
+
+                gm.BeginSceneTransition(new GameManager.SceneLoadInfo
+                {
+                    SceneName = sceneName,
+                    EntryGateName = HazardRespawningHeroField != null ? string.Empty : "dreamGate",
+                    HeroLeaveDirection = GatePosition.unknown,
+                    EntryDelay = 0f,
+                    EntrySkip = true,
+                    IsFirstLevelForPlayer = false,
+                    WaitForSceneTransitionCameraFade = false,
+                    PreventCameraFadeOut = false,
+                    Visualization = GameManager.SceneLoadVisualizations.Default,
+                });
             }
             catch (Exception ex)
             {
-                _runtime.Log.LogWarning($"Teleport transition failed: {ex.Message}");
+                if (HazardRespawningHeroField != null)
+                {
+                    try { HazardRespawningHeroField.SetValue(gm, false); } catch { }
+                }
+                _runtime.Log.LogError($"ExecuteNativeRespawnTeleport failed: {ex}");
+                _runtime.SetNotice($"传送失败: {ex.Message}");
             }
+        }
+
+        public static bool IsMenuSceneName(string? sceneName)
+        {
+            if (string.IsNullOrEmpty(sceneName)) return true;
+            return sceneName.StartsWith("Menu_", StringComparison.OrdinalIgnoreCase)
+                || sceneName.StartsWith("Quit_To_Menu", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(sceneName, "Opening_Sequence", StringComparison.OrdinalIgnoreCase);
         }
     }
 }

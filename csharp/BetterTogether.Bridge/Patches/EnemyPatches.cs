@@ -20,6 +20,28 @@ namespace BetterTogether.Bridge.Patches
         }
     }
 
+    [HarmonyPatch(typeof(HealthManager), "OnEnable")]
+    internal static class EnemyOnEnableRegisterPatch
+    {
+        private static void Postfix(HealthManager __instance)
+        {
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive || __instance == null) return;
+            rt.EnemySync.RegisterEnemy(__instance);
+        }
+    }
+
+    [HarmonyPatch(typeof(HealthManager), "Start")]
+    internal static class EnemyStartRegisterPatch
+    {
+        private static void Postfix(HealthManager __instance)
+        {
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive || __instance == null) return;
+            rt.EnemySync.RegisterEnemy(__instance);
+        }
+    }
+
     [HarmonyPatch(typeof(HealthManager), "TakeDamage")]
     internal static class EnemyTakeDamagePatch
     {
@@ -106,7 +128,7 @@ namespace BetterTogether.Bridge.Patches
 
         private static readonly (string typeName, string fieldName, string methodName)[] Targets =
         {
-            ("HutongGames.PlayMaker.Actions.ChaseObject", "target", "DoChase"),
+            ("HutongGames.PlayMaker.Actions.ChaseObject", "target", "DoBuzz"),
             ("HutongGames.PlayMaker.Actions.ChaseObjectV2", "target", "DoChase"),
             ("HutongGames.PlayMaker.Actions.ChaseObjectV3", "target", "DoChase"),
             ("HutongGames.PlayMaker.Actions.ChaseObjectGround", "target", "DoChase"),
@@ -133,12 +155,19 @@ namespace BetterTogether.Bridge.Patches
 
                 FieldInfo? field = t.GetField(fieldName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
                 MethodInfo? method = t.GetMethod(methodName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                if (field == null || method == null || field.FieldType != typeof(FsmGameObject)) continue;
+                if (field == null || method == null || field.FieldType != typeof(FsmGameObject))
+                {
+                    BridgeRuntime.Instance?.Log?.LogWarning(
+                        $"TargetRedirectPatches skipped {typeName}.{methodName} (field={field != null}, method={method != null})");
+                    continue;
+                }
 
                 Accessors[t] = CompileAccessor(t, field);
                 result.Add(method);
             }
 
+            BridgeRuntime.Instance?.Log?.LogInfo(
+                $"TargetRedirectPatches bound {result.Count}/{Targets.Length} PlayMaker enemy targeting actions.");
             return result;
         }
 
@@ -226,22 +255,36 @@ namespace BetterTogether.Bridge.Patches
     [HarmonyPatch(typeof(LineOfSightDetector), nameof(LineOfSightDetector.CanSeeHero), MethodType.Getter)]
     internal static class LineOfSightRemotePeerPatch
     {
+        private const float MaxLosDistanceSq = 400f;
+        private static int _terrainMask;
+
+        private static int GetTerrainMask()
+        {
+            if (_terrainMask != 0) return _terrainMask;
+            int mask = LayerMask.GetMask("Terrain");
+            _terrainMask = mask != 0 ? mask : (1 << (int)GlobalEnums.PhysLayers.TERRAIN);
+            return _terrainMask;
+        }
+
         private static void Postfix(LineOfSightDetector __instance, ref bool __result)
         {
             if (__result) return;
             var rt = BridgeRuntime.Instance;
-            if (rt == null || !rt.Session.IsActive) return;
+            if (rt == null || !rt.Session.IsActive || !rt.Session.IsCurrentSceneOwner()) return;
 
             Vector2 origin = __instance.transform.position;
             uint myScene = rt.Session.CurrentSceneId;
+            int terrainMask = GetTerrainMask();
             foreach (var kv in rt.Session.RemotePeers)
             {
                 var p = kv.Value;
                 if (p.SceneId != myScene || p.Avatar == null || !p.Avatar.IsVisible) continue;
                 Vector2 target = p.Avatar.transform.position;
                 Vector2 diff = target - origin;
-                if (diff.sqrMagnitude > 400f) continue;
-                RaycastHit2D hit = Physics2D.Raycast(origin, diff.normalized, diff.magnitude, 1 << 8);
+                float sqrDist = diff.sqrMagnitude;
+                if (sqrDist > MaxLosDistanceSq || sqrDist < 0.0001f) continue;
+                float dist = Mathf.Sqrt(sqrDist);
+                RaycastHit2D hit = Physics2D.Raycast(origin, diff / dist, dist, terrainMask);
                 if (hit.collider == null)
                 {
                     __result = true;

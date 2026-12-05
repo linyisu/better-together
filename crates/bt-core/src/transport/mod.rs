@@ -1,3 +1,4 @@
+pub mod direct;
 pub mod iroh;
 pub mod lan;
 pub mod steam;
@@ -14,6 +15,8 @@ pub enum TransportBackendKind {
     IrohP2p = 0,
     /// Steam Networking Sockets (Phase 2: Steam friends & Valve SDR relay).
     SteamSockets = 1,
+    /// Explicit Direct LAN / IP TCP transport (zero relay, fixed port 27102).
+    DirectLan = 2,
 }
 
 /// Active transport path type exposed to UI / telemetry ("Direct 18ms" vs "Relay 65ms").
@@ -53,6 +56,10 @@ pub enum TransportEvent {
         from: PeerHandle,
         channel: ChannelKind,
         envelope: WireEnvelope,
+    },
+    /// Lightweight liveness signal (e.g. Ping answered directly inside Tokio transport).
+    PeerActivity {
+        handle: PeerHandle,
     },
 }
 

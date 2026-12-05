@@ -40,6 +40,7 @@ namespace BetterTogether.Bridge
         public string CurrentSceneName { get; set; } = string.Empty;
         public uint CurrentSceneId { get; set; }
         public string StatusNotice { get; set; } = string.Empty;
+        public float StatusNoticeUpdatedAt { get; set; }
 
         public Dictionary<uint, RemotePeerState> RemotePeers { get; } = new Dictionary<uint, RemotePeerState>();
         public Dictionary<uint, uint> SceneOwners { get; } = new Dictionary<uint, uint>();
@@ -74,7 +75,7 @@ namespace BetterTogether.Bridge
             return count < 1 ? 1 : count;
         }
 
-        public void ClearSession()
+        public void ClearRemotePeers()
         {
             foreach (var kv in RemotePeers)
             {
@@ -85,6 +86,11 @@ namespace BetterTogether.Bridge
                 }
             }
             RemotePeers.Clear();
+        }
+
+        public void ClearSession()
+        {
+            ClearRemotePeers();
             SceneOwners.Clear();
             ConnectionState = ConnectionState.Idle;
             PathKind = ConnectionPathKind.Unknown;

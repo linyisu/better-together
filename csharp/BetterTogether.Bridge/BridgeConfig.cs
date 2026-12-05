@@ -8,7 +8,12 @@ namespace BetterTogether.Bridge
         public ConfigEntry<string> PlayerName { get; }
         public ConfigEntry<string> DefaultRoomName { get; }
         public ConfigEntry<string> DefaultRoomPin { get; }
+        public ConfigEntry<string> LastDirectIp { get; }
         public ConfigEntry<TransportBackend> PreferredBackend { get; }
+        public ConfigEntry<int> MaxPlayers { get; }
+        public ConfigEntry<int> DirectLanPort { get; }
+        public ConfigEntry<int> LanDiscoveryPort { get; }
+        public ConfigEntry<int> PeerTimeoutMs { get; }
         public ConfigEntry<bool> UseRelay { get; }
         public ConfigEntry<bool> EnableLanDiscovery { get; }
         public ConfigEntry<bool> AutoReconnect { get; }
@@ -17,6 +22,7 @@ namespace BetterTogether.Bridge
         public ConfigEntry<int> EnemySyncHz { get; }
         public ConfigEntry<float> BossHpMultiplier { get; }
         public ConfigEntry<float> EnemyHpMultiplier { get; }
+        public ConfigEntry<int> BossHpThreshold { get; }
         public ConfigEntry<bool> SyncWorldProgress { get; }
         public ConfigEntry<bool> EnableRemoteAudio { get; }
         public ConfigEntry<bool> EnableMapIcons { get; }
@@ -25,14 +31,27 @@ namespace BetterTogether.Bridge
 
         public BridgeConfig(ConfigFile cfg)
         {
-            PlayerName = cfg.Bind("General", "PlayerName", System.Environment.UserName,
+            string defaultName = string.IsNullOrWhiteSpace(System.Environment.UserName)
+                ? "Hornet"
+                : System.Environment.UserName;
+            PlayerName = cfg.Bind("General", "PlayerName", defaultName,
                 "Display name shown to teammates");
             DefaultRoomName = cfg.Bind("General", "DefaultRoomName", "Pharloom",
                 "Default room name when hosting");
             DefaultRoomPin = cfg.Bind("General", "DefaultRoomPin", "",
                 "Optional short room PIN (leave empty for no PIN)");
+            LastDirectIp = cfg.Bind("Network", "LastDirectIp", "",
+                "Last manually entered Direct LAN host IP or IP:Port");
             PreferredBackend = cfg.Bind("Network", "PreferredBackend", TransportBackend.IrohP2p,
-                "Preferred transport backend: IrohP2p (QUIC P2P + Relay + LAN) or SteamSockets (Steam Friends + SDR)");
+                "Preferred transport backend: IrohP2p, SteamSockets, or DirectLan");
+            MaxPlayers = cfg.Bind("Network", "MaxPlayers", 4,
+                "Maximum players allowed in a hosted room (2-16)");
+            DirectLanPort = cfg.Bind("Network", "DirectLanPort", 27102,
+                "Default TCP port used for Direct LAN hosting and connecting (1024-65535)");
+            LanDiscoveryPort = cfg.Bind("Network", "LanDiscoveryPort", 27101,
+                "UDP port used for LAN broadcast discovery (1024-65535)");
+            PeerTimeoutMs = cfg.Bind("Network", "PeerTimeoutMs", 15000,
+                "Heartbeat timeout in ms before disconnecting an unresponsive peer (3000-120000)");
             UseRelay = cfg.Bind("Network", "UseRelay", true,
                 "Enable encrypted iroh relay fallback for internet NAT traversal");
             EnableLanDiscovery = cfg.Bind("Network", "EnableLanDiscovery", true,
@@ -40,15 +59,17 @@ namespace BetterTogether.Bridge
             AutoReconnect = cfg.Bind("Network", "AutoReconnect", true,
                 "Automatically reconnect on unexpected network drop");
             InterpolationDelayMs = cfg.Bind("Sync", "InterpolationDelayMs", 55,
-                "Rust Hermite snapshot interpolation delay in ms (35-60 LAN, 60-95 Internet)");
+                "Rust Hermite snapshot interpolation delay in ms (15-250; 35-60 LAN, 60-95 Internet)");
             PlayerSyncHz = cfg.Bind("Sync", "PlayerSyncHz", 30,
-                "Player motion send rate in Hz (20-60)");
+                "Player motion send rate in Hz (15-60)");
             EnemySyncHz = cfg.Bind("Sync", "EnemySyncHz", 20,
-                "Authoritative enemy/boss motion send rate in Hz (15-30)");
+                "Authoritative enemy/boss motion send rate in Hz (10-30)");
             BossHpMultiplier = cfg.Bind("Gameplay", "BossHpMultiplier", 1.0f,
                 "Extra Boss HP scaling per additional player in the scene");
             EnemyHpMultiplier = cfg.Bind("Gameplay", "EnemyHpMultiplier", 0.5f,
                 "Extra regular enemy HP scaling per additional player in the scene");
+            BossHpThreshold = cfg.Bind("Gameplay", "BossHpThreshold", 160,
+                "Fallback HP threshold to classify an enemy as a Boss when no BossSceneController is present");
             SyncWorldProgress = cfg.Bind("Gameplay", "SyncWorldProgress", true,
                 "Sync doors, levers, walls, and world flags across players");
             EnableRemoteAudio = cfg.Bind("Audio", "EnableRemoteAudio", true,

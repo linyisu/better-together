@@ -16,11 +16,11 @@ fi
 rm -rf "${STAGE}"
 mkdir -p "${STAGE}/BepInEx/plugins/BetterTogether"
 
-cp "${ROOT_DIR}/packaging/windows/doorstop_config.ini" "${STAGE}/doorstop_config.ini"
-cp "${WIN_DLL}" "${STAGE}/BepInEx/plugins/BetterTogether/better_together_core.dll"
-cp "${ROOT_DIR}/csharp/BetterTogether.Native/bin/Release/netstandard2.1/BetterTogether.Native.dll" "${STAGE}/BepInEx/plugins/BetterTogether/"
-cp "${ROOT_DIR}/csharp/BetterTogether.Bridge/bin/Release/netstandard2.1/BetterTogether.Bridge.dll" "${STAGE}/BepInEx/plugins/BetterTogether/"
-cp "${ROOT_DIR}/csharp/BetterTogether.UI/bin/Release/netstandard2.1/BetterTogether.UI.dll" "${STAGE}/BepInEx/plugins/BetterTogether/"
+cp -f "${ROOT_DIR}/packaging/windows/doorstop_config.ini" "${STAGE}/doorstop_config.ini"
+cp -f "${WIN_DLL}" "${STAGE}/BepInEx/plugins/BetterTogether/better_together_core.dll"
+cp -f "${ROOT_DIR}/csharp/BetterTogether.Native/bin/Release/netstandard2.1/BetterTogether.Native.dll" "${STAGE}/BepInEx/plugins/BetterTogether/"
+cp -f "${ROOT_DIR}/csharp/BetterTogether.Bridge/bin/Release/netstandard2.1/BetterTogether.Bridge.dll" "${STAGE}/BepInEx/plugins/BetterTogether/"
+cp -f "${ROOT_DIR}/csharp/BetterTogether.UI/bin/Release/netstandard2.1/BetterTogether.UI.dll" "${STAGE}/BepInEx/plugins/BetterTogether/"
 
 mkdir -p "${OUT_DIR}"
 (cd "${STAGE}" && zip -rq "${ARCHIVE}" .)

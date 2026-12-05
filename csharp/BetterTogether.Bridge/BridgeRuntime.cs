@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Threading.Tasks;
 using BepInEx.Logging;
 using BetterTogether.Bridge.Steam;
 using BetterTogether.Bridge.Sync;
@@ -30,11 +31,35 @@ namespace BetterTogether.Bridge
         public AudioAndMapBridge AudioAndMap { get; private set; } = null!;
 
         public event Action? OnSessionChanged;
+        public event Action<string>? OnIrohRoomHosted;
+        public event Action<bool>? OnGameplayEntryStarting;
 
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private readonly List<BridgeEvent> _outboundEvents = new List<BridgeEvent>(64);
         private readonly List<BridgeCommand> _inboundCommands = new List<BridgeCommand>(64);
         private TransportBackend _engineBackend = TransportBackend.IrohP2p;
+
+        // Lightweight 3-second performance breakdown profiler (proves exact ms spent in Rust FFI vs C# hooks)
+        private float _perfWindowStart;
+        private int _perfFrames;
+        private double _perfCollectMs;
+        private double _perfPushMs;
+        private double _perfTickMs;
+        private double _perfDispatchMs;
+        private double _perfMaxFrameMs;
+        private int _perfEventsSent;
+        private int _perfCmdsRecv;
+        private int _perfVfxSpawns;
+        private int _perfEnemyPoses;
+        private int _perfEnemyFsms;
+        private int _perfPlayerPoses;
+
+        private Task<string>? _pendingHostTask;
+        private int _hostRequestSeq;
+        private int _pendingHostReqId;
+        private string _pendingHostRoomName = string.Empty;
+        private string _pendingHostPin = string.Empty;
+        private NativeEngine? _pendingHostEngine;
 
         public void Initialize(BridgeConfig config, ManualLogSource log)
         {
@@ -60,8 +85,14 @@ namespace BetterTogether.Bridge
 
         public void SetNotice(string notice)
         {
-            Session.StatusNotice = notice;
+            Session.StatusNotice = notice ?? string.Empty;
+            Session.StatusNoticeUpdatedAt = string.IsNullOrEmpty(Session.StatusNotice) ? 0f : Time.unscaledTime;
             OnSessionChanged?.Invoke();
+        }
+
+        internal void NotifyGameplayEntryStarting(bool unpauseIfNeeded)
+        {
+            OnGameplayEntryStarting?.Invoke(unpauseIfNeeded);
         }
 
         internal void NotifySessionChanged()
@@ -75,22 +106,31 @@ namespace BetterTogether.Bridge
             {
                 Disconnect("starting iroh host");
                 EnsureEngineCreated(TransportBackend.IrohP2p);
+                if (Engine == null || Engine.IsDisposed)
+                {
+                    SetNotice("开房失败: 原生联机引擎初始化失败");
+                    return false;
+                }
+
                 Session.ActiveBackend = TransportBackend.IrohP2p;
-                string ticket = Engine!.HostRoom(roomName, roomPin, hostName);
-                Session.ActiveTicket = ticket;
-                Session.ActiveRoomPin = roomPin;
-                Session.ConnectionState = ConnectionState.Hosting;
-                Session.LocalPlayerId = 1;
-                Session.HostPlayerId = 1;
-                Session.StatusNotice = string.Empty;
-                PlayerSync.ForceSendCurrentScene();
+                Session.ConnectionState = ConnectionState.Connecting;
+                Session.StatusNotice = "正在创建房间并连接中继...";
+
+                int reqId = ++_hostRequestSeq;
+                NativeEngine engineRef = Engine;
+                _pendingHostReqId = reqId;
+                _pendingHostRoomName = roomName;
+                _pendingHostPin = roomPin;
+                _pendingHostEngine = engineRef;
+                _pendingHostTask = Task.Run(() => engineRef.HostRoom(roomName, roomPin, hostName));
+
                 OnSessionChanged?.Invoke();
-                Log.LogInfo($"Hosting iroh room '{roomName}' (ticket len={ticket.Length})");
                 return true;
             }
             catch (Exception ex)
             {
                 Log.LogError($"HostIrohRoom failed: {ex.Message}");
+                Session.ConnectionState = ConnectionState.Idle;
                 SetNotice($"开房失败: {ex.Message}");
                 return false;
             }
@@ -114,6 +154,77 @@ namespace BetterTogether.Bridge
                 Log.LogError($"JoinIrohRoom failed: {ex.Message}");
                 Session.ConnectionState = ConnectionState.Idle;
                 SetNotice($"加入失败: {ex.Message}");
+                return false;
+            }
+        }
+
+        public bool HostDirectLanRoom(string roomName, string roomPin, string hostName)
+        {
+            try
+            {
+                Disconnect("starting direct lan host");
+                EnsureEngineCreated(TransportBackend.DirectLan);
+                if (Engine == null || Engine.IsDisposed)
+                {
+                    SetNotice("开房失败: 原生联机引擎初始化失败");
+                    return false;
+                }
+
+                Session.ActiveBackend = TransportBackend.DirectLan;
+                string addr = Engine.HostRoom(roomName, roomPin, hostName);
+                Session.ActiveTicket = addr;
+                Session.ActiveRoomPin = roomPin;
+                Session.ConnectionState = ConnectionState.Hosting;
+                Session.LocalPlayerId = 1;
+                Session.HostPlayerId = 1;
+                Session.StatusNotice = string.Empty;
+                PlayerSync.ForceSendCurrentScene();
+                Log.LogInfo($"Hosting Direct LAN room '{roomName}' at {addr}");
+                OnIrohRoomHosted?.Invoke(addr);
+                OnSessionChanged?.Invoke();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.LogError($"HostDirectLanRoom failed: {ex.Message}");
+                Session.ConnectionState = ConnectionState.Idle;
+                SetNotice($"局域网开房失败: {ex.Message}");
+                return false;
+            }
+        }
+
+        public bool JoinDirectLanRoom(string ipOrAddr, string? roomPinOverride, string playerName)
+        {
+            try
+            {
+                string trimmed = (ipOrAddr ?? string.Empty).Trim();
+                if (string.IsNullOrEmpty(trimmed))
+                {
+                    SetNotice("请先输入主机局域网 IP（如 192.168.1.23）");
+                    return false;
+                }
+
+                Config.LastDirectIp.Value = trimmed;
+                Disconnect("joining direct lan room");
+                EnsureEngineCreated(TransportBackend.DirectLan);
+                if (Engine == null || Engine.IsDisposed)
+                {
+                    SetNotice("加入失败: 原生联机引擎初始化失败");
+                    return false;
+                }
+
+                Session.ActiveBackend = TransportBackend.DirectLan;
+                Session.ConnectionState = ConnectionState.Connecting;
+                Session.StatusNotice = $"正在直连 {trimmed}...";
+                Engine.JoinRoom(trimmed, roomPinOverride, playerName);
+                OnSessionChanged?.Invoke();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.LogError($"JoinDirectLanRoom failed: {ex.Message}");
+                Session.ConnectionState = ConnectionState.Idle;
+                SetNotice($"局域网加入失败: {ex.Message}");
                 return false;
             }
         }
@@ -196,7 +307,11 @@ namespace BetterTogether.Bridge
 
         private void DisconnectEngineOnly(string reason)
         {
-            if (Engine != null && !Engine.IsDisposed)
+            // Invalidate any in-flight async HostIrohRoom task without blocking Unity's main thread.
+            _hostRequestSeq++;
+            bool hostBusy = _pendingHostTask != null && !_pendingHostTask.IsCompleted;
+
+            if (!hostBusy && Engine != null && !Engine.IsDisposed)
             {
                 Engine.Disconnect(reason);
                 // Immediately drain any Disconnected command emitted by tearing down the old session
@@ -231,11 +346,14 @@ namespace BetterTogether.Bridge
             var opts = new EngineOptions
             {
                 Backend = backend,
-                UseRelay = Config.UseRelay.Value,
-                EnableLanDiscovery = backend == TransportBackend.IrohP2p && Config.EnableLanDiscovery.Value,
-                AutoReconnect = backend == TransportBackend.IrohP2p && Config.AutoReconnect.Value,
+                UseRelay = backend == TransportBackend.IrohP2p && Config.UseRelay.Value,
+                EnableLanDiscovery = backend != TransportBackend.SteamSockets && Config.EnableLanDiscovery.Value,
+                AutoReconnect = backend != TransportBackend.SteamSockets && Config.AutoReconnect.Value,
                 InterpolationDelayMs = (uint)Mathf.Clamp(Config.InterpolationDelayMs.Value, 15, 250),
-                MaxPlayers = 4,
+                MaxPlayers = (byte)Mathf.Clamp(Config.MaxPlayers.Value, 2, 16),
+                DirectLanPort = (ushort)Mathf.Clamp(Config.DirectLanPort.Value, 1024, 65535),
+                LanDiscoveryPort = (ushort)Mathf.Clamp(Config.LanDiscoveryPort.Value, 1024, 65535),
+                PeerTimeoutMs = (uint)Mathf.Clamp(Config.PeerTimeoutMs.Value, 3000, 120000),
             };
 
             try
@@ -260,11 +378,61 @@ namespace BetterTogether.Bridge
 
         private void Update()
         {
+            // 0. Poll non-blocking HostIrohRoom task without ever blocking Unity's main thread
+            if (_pendingHostTask != null)
+            {
+                if (!_pendingHostTask.IsCompleted)
+                    return;
+
+                Task<string> completed = _pendingHostTask;
+                NativeEngine? hostEng = _pendingHostEngine;
+                int completedReqId = _pendingHostReqId;
+                _pendingHostTask = null;
+                _pendingHostEngine = null;
+
+                bool cancelled = completedReqId != _hostRequestSeq || hostEng == null || hostEng != Engine || hostEng.IsDisposed;
+                if (cancelled)
+                {
+                    if (!completed.IsFaulted && hostEng != null && !hostEng.IsDisposed)
+                    {
+                        try { hostEng.Disconnect("cancelled host"); } catch { }
+                    }
+                    else
+                    {
+                        _ = completed.Exception;
+                    }
+                    return;
+                }
+
+                if (completed.IsFaulted)
+                {
+                    string err = completed.Exception?.GetBaseException().Message ?? "unknown error";
+                    Log.LogError($"HostIrohRoom async failed: {err}");
+                    Session.ConnectionState = ConnectionState.Idle;
+                    SetNotice($"开房失败: {err}");
+                    return;
+                }
+
+                string ticket = completed.Result;
+                Session.ActiveTicket = ticket;
+                Session.ActiveRoomPin = _pendingHostPin;
+                Session.ConnectionState = ConnectionState.Hosting;
+                Session.LocalPlayerId = 1;
+                Session.HostPlayerId = 1;
+                Session.StatusNotice = string.Empty;
+                PlayerSync.ForceSendCurrentScene();
+                Log.LogInfo($"Hosting iroh room '{_pendingHostRoomName}' (ticket len={ticket.Length})");
+                OnIrohRoomHosted?.Invoke(ticket);
+                OnSessionChanged?.Invoke();
+            }
+
             if (Engine == null || Engine.IsDisposed)
             {
                 SteamAdapter.Tick(null);
                 return;
             }
+
+            long t0 = Stopwatch.GetTimestamp();
 
             // 1. Collect local game events from thin C# bridge controllers
             PlayerSync.TickCollect();
@@ -272,9 +440,11 @@ namespace BetterTogether.Bridge
             EnemySync.TickCollect();
             WorldSaveSync.Tick();
             AudioAndMap.TickCollect();
+            long t1 = Stopwatch.GetTimestamp();
 
             // 2. FFI Call #1: Push all local events in a single batched buffer
-            if (_outboundEvents.Count > 0)
+            int pushedCount = _outboundEvents.Count;
+            if (pushedCount > 0)
             {
                 try
                 {
@@ -286,6 +456,7 @@ namespace BetterTogether.Bridge
                 }
                 _outboundEvents.Clear();
             }
+            long t2 = Stopwatch.GetTimestamp();
 
             // 3. Pump Steam Networking Sockets adapter if active
             SteamAdapter.Tick(Engine);
@@ -301,6 +472,7 @@ namespace BetterTogether.Bridge
                 Log.LogWarning($"Engine.Tick error: {ex.Message}");
                 _inboundCommands.Clear();
             }
+            long t3 = Stopwatch.GetTimestamp();
 
             // 5. Update cached lightweight status snapshot (preserve pending Steam lobby creation state)
             EngineStatus st = Engine.GetStatus();
@@ -313,20 +485,78 @@ namespace BetterTogether.Bridge
             Session.PathKind = st.PathKind;
             if (st.LocalPlayerId != 0) Session.LocalPlayerId = st.LocalPlayerId;
             if (st.HostPlayerId != 0) Session.HostPlayerId = st.HostPlayerId;
-            if (st.RttMs > 0) Session.RttMs = st.RttMs;
+            if (st.State == ConnectionState.Connected || st.State == ConnectionState.Hosting)
+                Session.RttMs = st.RttMs;
 
             // 6. Dispatch inbound Rust commands onto Unity objects
             bool sessionDirty = false;
-            for (int i = 0; i < _inboundCommands.Count; i++)
+            int recvCount = _inboundCommands.Count;
+            try
             {
-                if (DispatchCommand(_inboundCommands[i]))
-                    sessionDirty = true;
+                for (int i = 0; i < recvCount; i++)
+                {
+                    BridgeCommandKind k = _inboundCommands[i].Kind;
+                    if (k == BridgeCommandKind.RemotePlayerPose) _perfPlayerPoses++;
+                    else if (k == BridgeCommandKind.RemoteEnemyPose) _perfEnemyPoses++;
+                    else if (k == BridgeCommandKind.RemoteEnemyFsmState) _perfEnemyFsms++;
+                    else if (k == BridgeCommandKind.RemoteVfxSpawn) _perfVfxSpawns++;
+                    try
+                    {
+                        if (DispatchCommand(_inboundCommands[i]))
+                            sessionDirty = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        Log?.LogWarning($"DispatchCommand({k}) failed: {ex.Message}");
+                    }
+                }
             }
-            _inboundCommands.Clear();
+            finally
+            {
+                _inboundCommands.Clear();
+            }
 
             // 7. Apply lightweight per-frame visual maintenance
             PlayerSync.TickApply();
             AudioAndMap.TickApply();
+            long t4 = Stopwatch.GetTimestamp();
+
+            if (Session.IsActive && Session.RemotePeers.Count > 0)
+            {
+                double tickToMs = 1000.0 / Stopwatch.Frequency;
+                double collectMs = (t1 - t0) * tickToMs;
+                double pushMs = (t2 - t1) * tickToMs;
+                double rustTickMs = (t3 - t2) * tickToMs;
+                double dispatchMs = (t4 - t3) * tickToMs;
+                double totalMs = (t4 - t0) * tickToMs;
+
+                _perfFrames++;
+                _perfCollectMs += collectMs;
+                _perfPushMs += pushMs;
+                _perfTickMs += rustTickMs;
+                _perfDispatchMs += dispatchMs;
+                if (totalMs > _perfMaxFrameMs) _perfMaxFrameMs = totalMs;
+                _perfEventsSent += pushedCount;
+                _perfCmdsRecv += recvCount;
+
+                float nowU = Time.unscaledTime;
+                if (_perfWindowStart <= 0f) _perfWindowStart = nowU;
+                float elapsed = nowU - _perfWindowStart;
+                if (elapsed >= 3.0f && _perfFrames > 0)
+                {
+                    double inv = 1.0 / _perfFrames;
+                    double fps = _perfFrames / elapsed;
+                    Log.LogInfo(
+                        $"[PERF] {(Session.IsHost ? "Host" : "Guest")} fps={fps:F1} rtt={Session.RttMs}ms | " +
+                        $"mod_avg={(_perfCollectMs + _perfPushMs + _perfTickMs + _perfDispatchMs) * inv:F2}ms max={_perfMaxFrameMs:F2}ms " +
+                        $"(collect={_perfCollectMs * inv:F2} rust_push={_perfPushMs * inv:F2} rust_tick={_perfTickMs * inv:F2} dispatch={_perfDispatchMs * inv:F2}) | " +
+                        $"ev={_perfEventsSent} cmd={_perfCmdsRecv} (pPose={_perfPlayerPoses} ePose={_perfEnemyPoses} eFsm={_perfEnemyFsms} vfx={_perfVfxSpawns})");
+                    _perfWindowStart = nowU;
+                    _perfFrames = 0;
+                    _perfCollectMs = _perfPushMs = _perfTickMs = _perfDispatchMs = _perfMaxFrameMs = 0;
+                    _perfEventsSent = _perfCmdsRecv = _perfVfxSpawns = _perfEnemyPoses = _perfEnemyFsms = _perfPlayerPoses = 0;
+                }
+            }
 
             if (sessionDirty)
                 OnSessionChanged?.Invoke();
@@ -349,7 +579,9 @@ namespace BetterTogether.Bridge
                     Session.HostPlayerId = cmd.SecondaryPlayerId;
                     Session.ConnectionState = ConnectionState.Connected;
                     Session.StatusNotice = string.Empty;
-                    Session.RemotePeers.Clear();
+                    Session.ClearRemotePeers();
+                    VfxSync.Reset();
+                    AudioAndMap.Reset();
                     if (cmd.Peers != null)
                     {
                         for (int i = 0; i < cmd.Peers.Count; i++)
@@ -373,27 +605,49 @@ namespace BetterTogether.Bridge
                     }
                     PlayerSync.ForceSendCurrentScene();
                     PlayerSync.RefreshAvatarVisibilities();
+                    Log.LogInfo($"Connected to room (local=#{Session.LocalPlayerId}, host=#{Session.HostPlayerId}, peers={Session.RemotePeers.Count})");
                     return true;
 
                 case BridgeCommandKind.Disconnected:
+                {
+                    string reason = string.IsNullOrEmpty(cmd.TextA) ? "已断开连接" : cmd.TextA;
+                    bool isReconnecting = reason.IndexOf("reconnecting", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (isReconnecting)
+                    {
+                        Session.StatusNotice = reason;
+                        Session.ClearRemotePeers();
+                        VfxSync.Reset();
+                        AudioAndMap.Reset();
+                        return true;
+                    }
+
                     // Ignore stale teardown notifications if a new session is already active or connecting
                     if (Engine != null && !Engine.IsDisposed && Engine.GetStatus().State != ConnectionState.Idle)
                         return false;
-                    Session.StatusNotice = string.IsNullOrEmpty(cmd.TextA) ? "已断开连接" : cmd.TextA;
-                    if (!Session.StatusNotice.Contains("reconnecting"))
-                    {
-                        ResetAllSyncState();
-                        Session.ClearSession();
-                    }
+
+                    Session.StatusNotice = reason;
+                    ResetAllSyncState();
+                    Session.ClearSession();
+                    if (Session.ActiveBackend == TransportBackend.SteamSockets)
+                        SteamAdapter.LeaveLobbyIfAny();
                     return true;
+                }
 
                 case BridgeCommandKind.ErrorNotice:
-                    Session.StatusNotice = cmd.TextA ?? string.Empty;
+                    SetNotice(cmd.TextA ?? string.Empty);
+                    WorldSaveSync.OnRemoteErrorNotice(Session.StatusNotice);
+                    Log.LogWarning($"Network notice: {Session.StatusNotice}");
                     return true;
 
                 case BridgeCommandKind.PeerJoined:
                     if (cmd.Peer.PlayerId != Session.LocalPlayerId)
                     {
+                        if (Session.RemotePeers.TryGetValue(cmd.Peer.PlayerId, out RemotePeerState? oldPeer) &&
+                            oldPeer.Avatar != null)
+                        {
+                            Destroy(oldPeer.Avatar.gameObject);
+                            oldPeer.Avatar = null;
+                        }
                         Session.RemotePeers[cmd.Peer.PlayerId] = new RemotePeerState
                         {
                             PlayerId = cmd.Peer.PlayerId,
@@ -402,6 +656,7 @@ namespace BetterTogether.Bridge
                             SceneId = cmd.Peer.SceneId,
                         };
                         PlayerSync.RefreshAvatarVisibilities();
+                        Log.LogInfo($"Peer joined: #{cmd.Peer.PlayerId} '{cmd.Peer.Name}' (scene='{cmd.Peer.SceneName}')");
                     }
                     return true;
 
@@ -409,6 +664,7 @@ namespace BetterTogether.Bridge
                     Session.HostPlayerId = cmd.SecondaryPlayerId;
                     if (Session.RemotePeers.TryGetValue(cmd.PlayerId, out RemotePeerState? peer))
                     {
+                        Log.LogInfo($"Peer left: #{cmd.PlayerId} '{peer.Name}'");
                         if (peer.Avatar != null) Destroy(peer.Avatar.gameObject);
                         Session.RemotePeers.Remove(cmd.PlayerId);
                     }

@@ -5,3 +5,4 @@
 silksong-coop-linux-client(2)/
 csharp/**/bin/
 csharp/**/obj/
+/.decompiled/

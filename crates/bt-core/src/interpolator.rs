@@ -83,9 +83,18 @@ impl SnapshotInterpolator {
             if diff.abs() > 0.5 {
                 // Hard re-sync on large clock jump / pause
                 self.clock_offset_sec = measured_offset;
+            } else if diff < 0.0 {
+                // A fresher (less-delayed) packet arrived: pull down immediately so a
+                // scene-load backlog or TCP burst never locks in 100-200ms of stale render lag.
+                if diff < -0.015 {
+                    self.clock_offset_sec = measured_offset;
+                } else {
+                    self.clock_offset_sec += diff * 0.5;
+                }
             } else {
-                // Smooth low-pass clock tracking
-                self.clock_offset_sec += diff * 0.08;
+                // Delayed/jittered packet: drift upward very slowly so brief stutters
+                // don't push the render clock into the past.
+                self.clock_offset_sec += diff * 0.015;
             }
         }
 
@@ -277,5 +286,32 @@ mod tests {
         let pose = interp.sample(1.10).unwrap();
         assert_eq!(pose.x, 50.0);
         assert_eq!(pose.scale_x, -1.0);
+    }
+
+    #[test]
+    fn recovers_immediately_from_scene_load_burst_backlog() {
+        let mut interp = SnapshotInterpolator::new(0.03, 0.1, 256.0);
+        // Simulate 10 packets queued over 300ms during Guest's scene load, all drained in one tick at t=50.30
+        for i in 0..10u32 {
+            interp.push(
+                MotionSnapshot {
+                    seq: i + 1,
+                    timestamp_ms: 10_000 + i * 33,
+                    x: (i as f32) * 1.0,
+                    y: 0.0,
+                    vx: 30.0,
+                    vy: 0.0,
+                    scale_x: 1.0,
+                },
+                50.30,
+            );
+        }
+        // Newest packet is at remote 10.297s (x=9.0). With 0.03s render delay, pose must be ~8.0..9.0, NOT stuck at ~2.0!
+        let pose = interp.sample(50.30).unwrap();
+        assert!(
+            pose.x >= 7.5 && pose.x <= 9.2,
+            "expected prompt recovery near newest pose ~8.1, got x={}",
+            pose.x
+        );
     }
 }

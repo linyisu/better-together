@@ -6,6 +6,8 @@ namespace BetterTogether.Bridge.Patches
 {
     /// <summary>
     /// Guarantees local save files have identical SHA-256 while playing as Guest on Host's save.
+    /// Verified against decompiled GameManager.cs (v1.0.30000): intercepts all 4 disk-write paths
+    /// (`SaveGame`, `SaveGameData`, `CreateRestorePoint`, and `DoSaveRestorePoint`).
     /// </summary>
     [HarmonyPatch(typeof(GameManager), nameof(GameManager.SaveGame),
         new[] { typeof(int), typeof(Action<bool>), typeof(bool), typeof(AutoSaveName) })]
@@ -23,19 +25,68 @@ namespace BetterTogether.Bridge.Patches
         }
     }
 
+    [HarmonyPatch(typeof(GameManager), nameof(GameManager.SaveGameData),
+        new[] { typeof(int), typeof(SaveGameData), typeof(bool), typeof(Action<bool>) })]
+    internal static class GuestDiskSaveGameDataGuardPatch
+    {
+        private static bool Prefix(Action<bool>? ogCallback)
+        {
+            var rt = BridgeRuntime.Instance;
+            if (rt != null && rt.WorldSaveSync.DiskSaveGuardActive)
+            {
+                ogCallback?.Invoke(true);
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(GameManager), nameof(GameManager.CreateRestorePoint),
+        new[] { typeof(int), typeof(AutoSaveName), typeof(Action<bool>) })]
+    internal static class GuestDiskCreateRestorePointGuardPatch
+    {
+        private static bool Prefix(Action<bool>? callback)
+        {
+            var rt = BridgeRuntime.Instance;
+            if (rt != null && rt.WorldSaveSync.DiskSaveGuardActive)
+            {
+                callback?.Invoke(true);
+                return false;
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(GameManager), "DoSaveRestorePoint",
+        new[] { typeof(int), typeof(AutoSaveName), typeof(SaveGameData), typeof(Action<bool>) })]
+    internal static class GuestDiskDoSaveRestorePointGuardPatch
+    {
+        private static bool Prefix(Action<bool>? callback)
+        {
+            var rt = BridgeRuntime.Instance;
+            if (rt != null && rt.WorldSaveSync.DiskSaveGuardActive)
+            {
+                callback?.Invoke(true);
+                return false;
+            }
+            return true;
+        }
+    }
+
     [HarmonyPatch]
     internal static class SceneDataPersistentBoolPatch
     {
         private static MethodBase? TargetMethod()
         {
-            Type? nested = typeof(SceneData).GetNestedType("PersistentBoolCollection", BindingFlags.NonPublic | BindingFlags.Public);
-            return nested?.GetMethod("SetValue", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            return typeof(SceneData.PersistentItemDataCollection<bool, SceneData.SerializableBoolData>)
+                .GetMethod("SetValue", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
         }
 
-        private static void Postfix(PersistentItemData<bool> itemData)
+        private static void Postfix(object __instance, PersistentItemData<bool> itemData)
         {
             var rt = BridgeRuntime.Instance;
             if (rt == null || !rt.Session.IsActive || itemData == null) return;
+            if (SceneData.instance == null || !ReferenceEquals(__instance, SceneData.instance.PersistentBools)) return;
             rt.WorldSaveSync.EmitPersistentBool(itemData.SceneName, itemData.ID, itemData.Value);
         }
     }
@@ -45,14 +96,17 @@ namespace BetterTogether.Bridge.Patches
     {
         private static MethodBase? TargetMethod()
         {
-            Type? nested = typeof(SceneData).GetNestedType("PersistentIntCollection", BindingFlags.NonPublic | BindingFlags.Public);
-            return nested?.GetMethod("SetValue", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            return typeof(SceneData.PersistentItemDataCollection<int, SceneData.SerializableIntData>)
+                .GetMethod("SetValue", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
         }
 
-        private static void Postfix(PersistentItemData<int> itemData)
+        private static void Postfix(object __instance, PersistentItemData<int> itemData)
         {
             var rt = BridgeRuntime.Instance;
             if (rt == null || !rt.Session.IsActive || itemData == null) return;
+            // SceneData.geoRocks shares the same PersistentItemDataCollection<int, SerializableIntData> type;
+            // only replicate actual PersistentInts world flags.
+            if (SceneData.instance == null || !ReferenceEquals(__instance, SceneData.instance.PersistentInts)) return;
             rt.WorldSaveSync.EmitPersistentInt(itemData.SceneName, itemData.ID, itemData.Value);
         }
     }

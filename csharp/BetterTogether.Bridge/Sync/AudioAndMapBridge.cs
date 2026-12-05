@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using BetterTogether.Native;
 using UnityEngine;
 
@@ -10,6 +11,9 @@ namespace BetterTogether.Bridge.Sync
     /// </summary>
     public sealed class AudioAndMapBridge
     {
+        private static readonly FieldInfo? GameMapCompassIconField =
+            typeof(GameMap).GetField("compassIcon", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
         private readonly BridgeRuntime _runtime;
         private readonly Dictionary<string, AudioClip> _clipCache = new Dictionary<string, AudioClip>(64);
         private readonly Dictionary<uint, GameObject> _quickPins = new Dictionary<uint, GameObject>();
@@ -132,21 +136,23 @@ namespace BetterTogether.Bridge.Sync
 
         private void EnsureCompassRefs()
         {
-            if (_quickCompassRef == null)
+            // Prefer Silksong's GameManager.instance.gameMap singleton instead of hardcoded GameObject.Find names
+            var gameMap = GameManager.instance != null ? GameManager.instance.gameMap : null;
+            if (_quickCompassRef == null && gameMap != null && GameMapCompassIconField != null)
             {
-                var quickMap = GameObject.Find("Game_Map_Hornet(Clone)");
-                if (quickMap != null)
-                {
-                    var t = quickMap.transform.Find("Compass Icon");
-                    if (t != null) _quickCompassRef = t.gameObject;
-                }
+                _quickCompassRef = GameMapCompassIconField.GetValue(gameMap) as GameObject;
             }
-            if (_wideCompassRef == null)
+            if (_quickCompassRef == null && gameMap != null)
             {
-                var wideMap = GameObject.Find("Wide Map(Clone)");
-                if (wideMap != null)
+                var t = gameMap.transform.Find("Compass Icon");
+                if (t != null) _quickCompassRef = t.gameObject;
+            }
+            if (_wideCompassRef == null && gameMap != null && gameMap.transform.parent != null)
+            {
+                var wide = gameMap.transform.parent.Find("Wide Map(Clone)");
+                if (wide != null)
                 {
-                    var t = wideMap.transform.Find("Compass Icon");
+                    var t = wide.Find("Compass Icon");
                     if (t != null) _wideCompassRef = t.gameObject;
                 }
             }

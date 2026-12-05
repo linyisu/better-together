@@ -1,7 +1,11 @@
 <Project>
   <PropertyGroup>
     <SilksongGameDir Condition="'$(SilksongGameDir)' == '' and '$(SILKSONG_GAME_DIR)' != ''">$(SILKSONG_GAME_DIR)</SilksongGameDir>
-    <SilksongGameDir Condition="'$(SilksongGameDir)' == ''">/home/linyisu/.local/share/Steam/steamapps/common/Hollow Knight Silksong</SilksongGameDir>
+    <SilksongGameDir Condition="'$(SilksongGameDir)' == '' and '$(HOME)' != '' and Exists('$(HOME)/.local/share/Steam/steamapps/common/Hollow Knight Silksong')">$(HOME)/.local/share/Steam/steamapps/common/Hollow Knight Silksong</SilksongGameDir>
+    <SilksongGameDir Condition="'$(SilksongGameDir)' == '' and '$(HOME)' != '' and Exists('$(HOME)/.steam/steam/steamapps/common/Hollow Knight Silksong')">$(HOME)/.steam/steam/steamapps/common/Hollow Knight Silksong</SilksongGameDir>
+    <SilksongGameDir Condition="'$(SilksongGameDir)' == '' and '$(HOME)' != '' and Exists('$(HOME)/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Hollow Knight Silksong')">$(HOME)/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Hollow Knight Silksong</SilksongGameDir>
+    <SilksongGameDir Condition="'$(SilksongGameDir)' == '' and '$(HOME)' != ''">$(HOME)/.local/share/Steam/steamapps/common/Hollow Knight Silksong</SilksongGameDir>
+    <SilksongGameDir Condition="'$(SilksongGameDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Hollow Knight Silksong</SilksongGameDir>
     <ManagedDir>$(SilksongGameDir)/Hollow Knight Silksong_Data/Managed</ManagedDir>
     <BepInExCoreDir>$(SilksongGameDir)/BepInEx/core</BepInExCoreDir>
     <BepInExPluginDir>$(SilksongGameDir)/BepInEx/plugins/BetterTogether</BepInExPluginDir>

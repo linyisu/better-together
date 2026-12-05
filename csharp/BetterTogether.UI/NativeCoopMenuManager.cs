@@ -2,8 +2,10 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Threading.Tasks;
 using BepInEx.Logging;
 using BetterTogether.Bridge;
+using BetterTogether.Bridge.Sync;
 using BetterTogether.Native;
 using GlobalEnums;
 using UnityEngine;
@@ -70,14 +72,26 @@ namespace BetterTogether.UI
         private ManualLogSource _log = null!;
         private UIManager? _ui;
         private bool _isTransitioning;
+        private float _transitionStartedAt;
         private bool _openedFromPause;
         private bool _pendingPopAfterTransition;
+        private bool _lobbyDirty;
         private bool _sessionSubscribed;
         private bool _lobbyCenteredOnce;
         private bool _settingsCenteredOnce;
+        private Coroutine? _titleFadeRoutine;
 
         private int _lastBackFrame = -100;
         private float _lastBackTime = -10f;
+        private int _lastActionFrame = -100;
+        private float _lastActionTime = -10f;
+        private int _copyCount;
+        private Task<string>? _pendingClipboardJoinTask;
+        private bool _pendingClipboardJoinIsDirectLan;
+        private bool _isEditingIp;
+        private int _ipEditStartedFrame = -100;
+        private string _ipInputBuffer = string.Empty;
+        private Task<string>? _pendingIpPasteTask;
         private float _lastLifecycleCheckTime;
         private float _lastHudRefreshTime;
 
@@ -102,6 +116,7 @@ namespace BetterTogether.UI
 
         private RectTransform? _slotMode;
         private RectTransform? _slotPrimary;
+        private RectTransform? _slotDirectIp;
         private RectTransform? _slotSecondary;
         private RectTransform? _slotLanJoin;
         private RectTransform? _slotWarpPeer;
@@ -110,6 +125,7 @@ namespace BetterTogether.UI
 
         private MenuButton? _rowMode;
         private MenuButton? _rowPrimary;
+        private MenuButton? _rowDirectIp;
         private MenuButton? _rowSecondary;
         private MenuButton? _rowLanJoin;
         private MenuButton? _rowWarpPeer;
@@ -159,7 +175,11 @@ namespace BetterTogether.UI
         {
             SceneManager.activeSceneChanged -= OnActiveSceneChanged;
             if (BridgeRuntime.Instance != null && _sessionSubscribed)
+            {
                 BridgeRuntime.Instance.OnSessionChanged -= OnSessionStateChanged;
+                BridgeRuntime.Instance.OnIrohRoomHosted -= OnIrohRoomHosted;
+                BridgeRuntime.Instance.OnGameplayEntryStarting -= OnGameplayEntryStarting;
+            }
             if (Instance == this) Instance = null;
         }
 
@@ -167,9 +187,52 @@ namespace BetterTogether.UI
 
         private void OnActiveSceneChanged(Scene oldScene, Scene newScene)
         {
+            // Automatically close any open Coop overlay when transitioning into a gameplay scene
+            if (IsAnyCoopScreenOpen && GameManager.instance != null && !GameManager.instance.IsMenuScene())
+            {
+                CloseAllCoopScreensForGameplay(unpauseIfNeeded: false);
+            }
+
             // Force immediate re-check on scene transitions (e.g. Menu_Credits -> Menu_Title, Quit_To_Menu -> Menu_Title)
             _lastLifecycleCheckTime = -10f;
             EnsureLifecycleHealthy(UIManager.instance);
+        }
+
+        public void CloseAllCoopScreensForGameplay(bool unpauseIfNeeded)
+        {
+            if (_isEditingIp) ExitIpEditMode(cancelled: true);
+            bool wasFromPause = _openedFromPause;
+            StopAllCoroutines();
+            _titleFadeRoutine = null;
+            _isTransitioning = false;
+            _pendingPopAfterTransition = false;
+            _lobbyDirty = false;
+            _screenStack.Clear();
+
+            if (_settingsScreen != null && _settingsScreen.gameObject.activeSelf)
+                _settingsScreen.gameObject.SetActive(false);
+            if (_coopScreen != null && _coopScreen.gameObject.activeSelf)
+                _coopScreen.gameObject.SetActive(false);
+
+            EventSystem.current?.SetSelectedGameObject(null);
+
+            if (unpauseIfNeeded && wasFromPause && GameManager.instance != null && GameManager.instance.isPaused)
+            {
+                // Run on GameManager so StopAllCoroutines on NativeCoopMenuManager never interrupts unpausing.
+                GameManager.instance.StartCoroutine(GameManager.instance.PauseGameToggle(false));
+            }
+        }
+
+        private void OnGameplayEntryStarting(bool unpauseIfNeeded)
+        {
+            if (IsAnyCoopScreenOpen)
+            {
+                CloseAllCoopScreensForGameplay(unpauseIfNeeded);
+            }
+            else if (unpauseIfNeeded && GameManager.instance != null && GameManager.instance.isPaused)
+            {
+                GameManager.instance.StartCoroutine(GameManager.instance.PauseGameToggle(false));
+            }
         }
 
         internal void OnUIManagerReady(UIManager ui)
@@ -186,6 +249,53 @@ namespace BetterTogether.UI
 
         private void Update()
         {
+            // 0. Transition timeout failsafe: if a yielded UIManager coroutine ever threw, never permanently lock UI input/ESC.
+            if (_isTransitioning && Time.unscaledTime - _transitionStartedAt > 3.5f)
+            {
+                _log.LogWarning("Coop menu transition timed out; recovering UI input and state.");
+                _isTransitioning = false;
+                _pendingPopAfterTransition = false;
+                InputHandler.Instance?.StartUIInput();
+            }
+
+            // 0b. Inline Direct LAN IP text input capture
+            if (_isEditingIp)
+            {
+                TickInlineIpEditor();
+                return;
+            }
+
+            // 0c. Poll non-blocking clipboard read for "Join from Clipboard"
+            if (_pendingClipboardJoinTask != null && _pendingClipboardJoinTask.IsCompleted)
+            {
+                Task<string> task = _pendingClipboardJoinTask;
+                bool isDirect = _pendingClipboardJoinIsDirectLan;
+                _pendingClipboardJoinTask = null;
+                var rt = BridgeRuntime.Instance;
+                if (rt != null)
+                {
+                    string clip = task.IsFaulted ? string.Empty : (task.Result ?? string.Empty).Trim();
+                    if (task.IsFaulted)
+                        _ = task.Exception;
+
+                    if (string.IsNullOrEmpty(clip))
+                    {
+                        rt.SetNotice(isDirect
+                            ? NativeTextHelper.T("剪贴板为空，请先复制主机 IP（如 192.168.1.23）", "Clipboard empty")
+                            : NativeTextHelper.T("剪贴板为空，请先复制 BT1-... 房码", "Clipboard empty"));
+                    }
+                    else if (isDirect)
+                    {
+                        _ipInputBuffer = clip;
+                        rt.JoinDirectLanRoom(clip, rt.Config.DefaultRoomPin.Value, rt.Config.PlayerName.Value);
+                    }
+                    else
+                    {
+                        rt.JoinIrohRoom(clip, rt.Config.DefaultRoomPin.Value, rt.Config.PlayerName.Value);
+                    }
+                }
+            }
+
             // 1. Continuous self-healing lifecycle check (never stops working after Credits or Save-Quit!)
             if (Time.unscaledTime - _lastLifecycleCheckTime >= 0.2f)
             {
@@ -229,21 +339,31 @@ namespace BetterTogether.UI
             if (!_sessionSubscribed)
             {
                 rt.OnSessionChanged += OnSessionStateChanged;
+                rt.OnIrohRoomHosted += OnIrohRoomHosted;
+                rt.OnGameplayEntryStarting += OnGameplayEntryStarting;
+                _ipInputBuffer = rt.Config.LastDirectIp.Value ?? string.Empty;
                 _sessionSubscribed = true;
             }
 
             // Detect UIManager replacement (happens after Menu_Credits or Quit_To_Menu!)
             if (_ui != ui)
             {
+                bool wasTransitioning = _isTransitioning;
                 StopAllCoroutines();
+                _titleFadeRoutine = null;
+                if (wasTransitioning)
+                    InputHandler.Instance?.StartUIInput();
                 if (_buttonTemplate != null) Destroy(_buttonTemplate);
                 if (_horizOptionTemplate != null) Destroy(_horizOptionTemplate);
                 _ui = ui;
                 _screenStack.Clear();
                 _isTransitioning = false;
                 _pendingPopAfterTransition = false;
+                _lobbyDirty = false;
                 _lobbyCenteredOnce = false;
                 _settingsCenteredOnce = false;
+                _lastValidLobbySelection = null;
+                _lastValidSettingsSelection = null;
                 _coopScreen = null;
                 _settingsScreen = null;
                 _buttonTemplate = null;
@@ -281,10 +401,33 @@ namespace BetterTogether.UI
             }
         }
 
+        private void OnIrohRoomHosted(string ticket)
+        {
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || string.IsNullOrEmpty(ticket)) return;
+            _copyCount = 1;
+            ClipboardHelper.SetText(ticket, _log);
+            if (rt.Session.ActiveBackend == TransportBackend.DirectLan)
+            {
+                rt.SetNotice(NativeTextHelper.T(
+                    $"局域网地址 {ticket} 已复制到剪贴板",
+                    $"LAN address {ticket} copied to clipboard"));
+            }
+            else
+            {
+                rt.SetNotice(NativeTextHelper.T("房间码已复制到剪贴板", "Room code copied to clipboard"));
+            }
+        }
+
         private void OnSessionStateChanged()
         {
-            if (_coopScreen != null && _screenStack.Count > 0 && _screenStack.Peek() == CoopScreenId.Lobby && !_isTransitioning)
-                RebuildLobbyRows(reselectIfHidden: true);
+            if (_coopScreen != null && _screenStack.Count > 0 && _screenStack.Peek() == CoopScreenId.Lobby)
+            {
+                if (_isTransitioning)
+                    _lobbyDirty = true;
+                else
+                    RebuildLobbyRows(reselectIfHidden: true);
+            }
             RefreshInGameHudTextOnly();
         }
 
@@ -432,6 +575,7 @@ namespace BetterTogether.UI
 
             (_slotMode, _rowMode) = SpawnLobbyButtonSlot("BT_Mode", OnToggleModeClicked, isProceed: false);
             (_slotPrimary, _rowPrimary) = SpawnLobbyButtonSlot("BT_Primary", OnPrimaryClicked, isProceed: false);
+            (_slotDirectIp, _rowDirectIp) = SpawnLobbyButtonSlot("BT_DirectIp", OnDirectIpClicked, isProceed: false);
             (_slotSecondary, _rowSecondary) = SpawnLobbyButtonSlot("BT_Secondary", OnSecondaryClicked, isProceed: false);
             (_slotLanJoin, _rowLanJoin) = SpawnLobbyButtonSlot("BT_LanJoin", OnLanJoinClicked, isProceed: false);
             (_slotWarpPeer, _rowWarpPeer) = SpawnLobbyButtonSlot("BT_WarpPeer", OnWarpPeerClicked, isProceed: false);
@@ -524,16 +668,8 @@ namespace BetterTogether.UI
 
             var cfg = BridgeRuntime.Instance!.Config;
             string[] onOff = { NativeTextHelper.T("关闭", "OFF"), NativeTextHelper.T("开启", "ON") };
-            string[] bossSteps =
-            {
-                NativeTextHelper.T("不缩放", "1.0x"),
-                "+0.5x", "+1.0x", "+1.5x", "+2.0x", "+3.0x"
-            };
-            string[] enemySteps =
-            {
-                NativeTextHelper.T("不缩放", "1.0x"),
-                "+0.5x", "+1.0x", "+1.5x", "+2.0x"
-            };
+            string[] bossSteps = FormatScaleStepLabels(BossHpSteps);
+            string[] enemySteps = FormatScaleStepLabels(EnemyHpSteps);
 
             _settingsRowRecords.Clear();
             _settingsVisibleSelectables.Clear();
@@ -729,9 +865,15 @@ namespace BetterTogether.UI
                 Vector3 leftStartWorld = leftTitleRt.TransformPoint(new Vector3(leftTitleRt.rect.xMin, leftTitleRt.rect.center.y, 0f));
                 Vector3 leftStartInSlot = slotRt.InverseTransformPoint(leftStartWorld);
 
-                // Right visual edge: optionText center + native 95px right-arrow span (immune to hidden cursor scale!)
+                // Right visual edge: measure opt.rightCursor when available, fallback to optionText + 95px
                 Vector3 optCenterInSlot = slotRt.InverseTransformPoint(optTxtRt.TransformPoint(optTxtRt.rect.center));
                 float rightEndX = optCenterInSlot.x + 95f;
+                if (opt.rightCursor != null && opt.rightCursor.transform is RectTransform rightCursorRt)
+                {
+                    Vector3 rcPos = slotRt.InverseTransformPoint(rightCursorRt.TransformPoint(rightCursorRt.rect.center));
+                    if (rcPos.x > optCenterInSlot.x + 10f)
+                        rightEndX = rcPos.x + Mathf.Abs(rightCursorRt.rect.width) * 0.5f;
+                }
 
                 float midX = (leftStartInSlot.x + rightEndX) * 0.5f;
                 float midY = (leftStartInSlot.y + optCenterInSlot.y) * 0.5f;
@@ -750,7 +892,7 @@ namespace BetterTogether.UI
             Canvas.ForceUpdateCanvases();
             LayoutRebuilder.ForceRebuildLayoutImmediate(_coopContentColumn);
 
-            RectTransform?[] slots = { _slotMode, _slotPrimary, _slotSecondary, _slotLanJoin, _slotWarpPeer, _slotOpenSettings, _slotDisconnect };
+            RectTransform?[] slots = { _slotMode, _slotPrimary, _slotDirectIp, _slotSecondary, _slotLanJoin, _slotWarpPeer, _slotOpenSettings, _slotDisconnect };
             Vector3 sharedOffset = Vector3.zero;
             bool measured = false;
 
@@ -1062,8 +1204,9 @@ namespace BetterTogether.UI
             var es = EventSystem.current;
             if (es == null || _screenStack.Count == 0) return;
 
+            // Respect native UI input locks (e.g., Steam Overlay or StopUIInput during modal transitions).
             if (!es.sendNavigationEvents)
-                es.sendNavigationEvents = true;
+                return;
 
             CoopScreenId top = _screenStack.Peek();
             MenuScreen? activeScreen = top == CoopScreenId.Settings ? _settingsScreen : _coopScreen;
@@ -1129,6 +1272,12 @@ namespace BetterTogether.UI
             _lastBackFrame = Time.frameCount;
             _lastBackTime = Time.unscaledTime;
 
+            if (_isEditingIp)
+            {
+                ExitIpEditMode(cancelled: true);
+                return;
+            }
+
             if (_isTransitioning)
             {
                 _pendingPopAfterTransition = true;
@@ -1182,7 +1331,9 @@ namespace BetterTogether.UI
         {
             var ui = _ui!;
             _isTransitioning = true;
+            _transitionStartedAt = Time.unscaledTime;
             _pendingPopAfterTransition = false;
+            _lobbyDirty = false;
 
             InputHandler.Instance?.StopUIInput();
 
@@ -1192,13 +1343,15 @@ namespace BetterTogether.UI
             if (!fromPause)
             {
                 if (ui.gameTitle != null)
-                    StartCoroutine(FadeSpriteAlpha(ui.gameTitle, 0f, 0.2f));
+                {
+                    if (_titleFadeRoutine != null) StopCoroutine(_titleFadeRoutine);
+                    _titleFadeRoutine = StartCoroutine(FadeSpriteAlpha(ui.gameTitle, 0f, 0.2f));
+                }
                 if (ui.subtitleFSM != null)
                     ui.subtitleFSM.SendEvent("FADE OUT");
                 if (ui.mainMenuScreen != null)
                 {
                     ui.mainMenuScreen.interactable = false;
-                    ui.mainMenuScreen.blocksRaycasts = false;
                     yield return StartCoroutine(ui.FadeOutCanvasGroup(ui.mainMenuScreen, true));
                 }
             }
@@ -1222,6 +1375,11 @@ namespace BetterTogether.UI
             InputHandler.Instance?.StartUIInput();
 
             _isTransitioning = false;
+            if (_lobbyDirty && _screenStack.Count > 0 && _screenStack.Peek() == CoopScreenId.Lobby)
+            {
+                _lobbyDirty = false;
+                RebuildLobbyRows(reselectIfHidden: true);
+            }
             ConsumePendingPopIfQueued();
         }
 
@@ -1233,7 +1391,9 @@ namespace BetterTogether.UI
         {
             var ui = _ui!;
             _isTransitioning = true;
+            _transitionStartedAt = Time.unscaledTime;
             _pendingPopAfterTransition = false;
+            _lobbyDirty = false;
 
             InputHandler.Instance?.StopUIInput();
             EventSystem.current?.SetSelectedGameObject(null);
@@ -1256,11 +1416,14 @@ namespace BetterTogether.UI
                 CenterAllSettingsRowVisuals();
                 LinkVerticalNavigationLoop(_settingsVisibleSelectables);
 
-                Selectable target = preselect != null && preselect.gameObject.activeInHierarchy
+                Selectable? target = preselect != null && preselect.gameObject.activeInHierarchy
                     ? preselect
-                    : _settingsVisibleSelectables[0];
-                toScreen.defaultHighlight = target;
-                _lastValidSettingsSelection = target;
+                    : (_settingsVisibleSelectables.Count > 0 ? _settingsVisibleSelectables[0] : (Selectable?)_settingsBackBtn);
+                if (target != null)
+                {
+                    toScreen.defaultHighlight = target;
+                    _lastValidSettingsSelection = target;
+                }
             }
             else
             {
@@ -1268,11 +1431,14 @@ namespace BetterTogether.UI
                 CenterColumnBetweenFleurAndBack(_coopScreen, _coopContentColumn, _coopBackBtn);
                 CenterAllLobbyRowVisuals();
 
-                Selectable target = preselect != null && preselect.gameObject.activeInHierarchy
+                Selectable? target = preselect != null && preselect.gameObject.activeInHierarchy
                     ? preselect
-                    : _lobbyVisibleSelectables[0];
-                toScreen.defaultHighlight = target;
-                _lastValidLobbySelection = target;
+                    : (_lobbyVisibleSelectables.Count > 0 ? _lobbyVisibleSelectables[0] : (Selectable?)_coopBackBtn);
+                if (target != null)
+                {
+                    toScreen.defaultHighlight = target;
+                    _lastValidLobbySelection = target;
+                }
             }
 
             // UIManager.ShowMenu calls toScreen.HighlightDefault() ONCE at the exact native fade frame!
@@ -1280,6 +1446,11 @@ namespace BetterTogether.UI
             InputHandler.Instance?.StartUIInput();
 
             _isTransitioning = false;
+            if (_lobbyDirty && _screenStack.Count > 0 && _screenStack.Peek() == CoopScreenId.Lobby)
+            {
+                _lobbyDirty = false;
+                RebuildLobbyRows(reselectIfHidden: true);
+            }
             ConsumePendingPopIfQueued();
         }
 
@@ -1287,7 +1458,14 @@ namespace BetterTogether.UI
         {
             var ui = _ui!;
             _isTransitioning = true;
+            _transitionStartedAt = Time.unscaledTime;
             _pendingPopAfterTransition = false;
+
+            if (_titleFadeRoutine != null)
+            {
+                StopCoroutine(_titleFadeRoutine);
+                _titleFadeRoutine = null;
+            }
 
             InputHandler.Instance?.StopUIInput();
             EventSystem.current?.SetSelectedGameObject(null);
@@ -1325,7 +1503,17 @@ namespace BetterTogether.UI
                 if (_mainMenuList != null && _mainMenuEntry != null)
                     LastSelectedField?.SetValue(_mainMenuList, _mainMenuEntry);
 
+                // Ensure blocksRaycasts is restored before/after GoToMainMenu (FadeInCanvasGroup(alwaysActive:false) does not restore it!)
+                if (ui.mainMenuScreen != null)
+                    ui.mainMenuScreen.blocksRaycasts = true;
+
                 yield return StartCoroutine(ui.GoToMainMenu());
+
+                if (ui.mainMenuScreen != null)
+                {
+                    ui.mainMenuScreen.interactable = true;
+                    ui.mainMenuScreen.blocksRaycasts = true;
+                }
                 RepairMainMenuNavigation();
             }
 
@@ -1359,6 +1547,7 @@ namespace BetterTogether.UI
 
             bool showMode = false;
             bool showPrimary = false;
+            bool showDirectIp = false;
             bool showSecondary = false;
             bool showLan = false;
             bool showWarp = false;
@@ -1367,18 +1556,44 @@ namespace BetterTogether.UI
 
             if (!s.IsActive && s.ConnectionState != ConnectionState.Connecting)
             {
-                bool isSteam = cfg.PreferredBackend.Value == TransportBackend.SteamSockets;
+                TransportBackend backend = cfg.PreferredBackend.Value;
+                bool isSteam = backend == TransportBackend.SteamSockets;
+                bool isDirectLan = backend == TransportBackend.DirectLan;
+
                 showMode = true;
-                NativeTextHelper.SetLabel(_rowMode!.gameObject, isSteam
-                    ? NativeTextHelper.T("联机方式：Steam 好友", "MODE: STEAM FRIENDS")
-                    : NativeTextHelper.T("联机方式：房码 / 局域网", "MODE: ROOM CODE / LAN"));
+                NativeTextHelper.SetLabel(_rowMode!.gameObject, isDirectLan
+                    ? NativeTextHelper.T("联机方式：局域网直连 (IP)", "MODE: DIRECT LAN (IP)")
+                    : (isSteam
+                        ? NativeTextHelper.T("联机方式：Steam 好友", "MODE: STEAM FRIENDS")
+                        : NativeTextHelper.T("联机方式：房码 / 局域网", "MODE: ROOM CODE / LAN")));
 
                 showPrimary = true;
-                NativeTextHelper.SetLabel(_rowPrimary!.gameObject, isSteam
-                    ? NativeTextHelper.T("创建 Steam 房间", "CREATE STEAM LOBBY")
-                    : NativeTextHelper.T("创建房间并复制房码", "HOST ROOM & COPY CODE"));
+                NativeTextHelper.SetLabel(_rowPrimary!.gameObject, isDirectLan
+                    ? NativeTextHelper.T("创建局域网房间 (复制 IP)", "HOST DIRECT LAN (COPY IP)")
+                    : (isSteam
+                        ? NativeTextHelper.T("创建 Steam 房间", "CREATE STEAM LOBBY")
+                        : NativeTextHelper.T("创建房间并复制房码", "HOST ROOM & COPY CODE")));
 
-                if (isSteam)
+                if (isDirectLan)
+                {
+                    showDirectIp = true;
+                    UpdateDirectIpRowLabel();
+
+                    showSecondary = true;
+                    NativeTextHelper.SetLabel(_rowSecondary!.gameObject,
+                        NativeTextHelper.T("从剪贴板 IP 加入", "JOIN IP FROM CLIPBOARD"));
+
+                    if (s.DiscoveredLanRooms.Count > 0)
+                    {
+                        _selectedLanIdx %= s.DiscoveredLanRooms.Count;
+                        var lan = s.DiscoveredLanRooms[_selectedLanIdx];
+                        showLan = true;
+                        NativeTextHelper.SetLabel(_rowLanJoin!.gameObject, NativeTextHelper.T(
+                            $"加入局域网：{lan.HostName} ({lan.PlayerCount}/{lan.MaxPlayers})",
+                            $"JOIN LAN: {lan.HostName} ({lan.PlayerCount}/{lan.MaxPlayers})"));
+                    }
+                }
+                else if (isSteam)
                 {
                     if (s.DiscoveredSteamLobbies.Count > 0)
                     {
@@ -1419,24 +1634,30 @@ namespace BetterTogether.UI
             }
             else
             {
+                bool inMenu = GameManager.instance != null && GameManager.instance.IsMenuScene();
                 showPrimary = true;
                 if (s.IsHost)
                 {
                     NativeTextHelper.SetLabel(_rowPrimary!.gameObject,
                         s.ActiveBackend == TransportBackend.SteamSockets
                             ? NativeTextHelper.T("邀请 Steam 好友", "INVITE STEAM FRIENDS")
-                            : NativeTextHelper.T("复制房间码", "COPY ROOM CODE"));
+                            : (s.ActiveBackend == TransportBackend.DirectLan
+                                ? NativeTextHelper.T($"复制局域网 IP ({s.ActiveTicket})", $"COPY LAN IP ({s.ActiveTicket})")
+                                : NativeTextHelper.T("复制房间码", "COPY ROOM CODE")));
                 }
                 else
                 {
                     NativeTextHelper.SetLabel(_rowPrimary!.gameObject,
                         NativeTextHelper.T("载入房主存档并汇合", "LOAD HOST SAVE & WARP"));
-                    showSecondary = true;
-                    NativeTextHelper.SetLabel(_rowSecondary!.gameObject,
-                        NativeTextHelper.T("仅同步世界进度", "SYNC WORLD ONLY"));
+                    if (!inMenu)
+                    {
+                        showSecondary = true;
+                        NativeTextHelper.SetLabel(_rowSecondary!.gameObject,
+                            NativeTextHelper.T("仅同步世界进度", "SYNC WORLD ONLY"));
+                    }
                 }
 
-                if (s.RemotePeers.Count > 0)
+                if (!inMenu && s.RemotePeers.Count > 0)
                 {
                     var peer = GetSelectedPeer(s);
                     if (peer != null)
@@ -1459,6 +1680,7 @@ namespace BetterTogether.UI
 
             SetSlotActive(_slotMode, showMode);
             SetSlotActive(_slotPrimary, showPrimary);
+            SetSlotActive(_slotDirectIp, showDirectIp);
             SetSlotActive(_slotSecondary, showSecondary);
             SetSlotActive(_slotLanJoin, showLan);
             SetSlotActive(_slotWarpPeer, showWarp);
@@ -1468,6 +1690,7 @@ namespace BetterTogether.UI
             _lobbyVisibleSelectables.Clear();
             if (showMode && _rowMode != null) _lobbyVisibleSelectables.Add(_rowMode);
             if (showPrimary && _rowPrimary != null) _lobbyVisibleSelectables.Add(_rowPrimary);
+            if (showDirectIp && _rowDirectIp != null) _lobbyVisibleSelectables.Add(_rowDirectIp);
             if (showSecondary && _rowSecondary != null) _lobbyVisibleSelectables.Add(_rowSecondary);
             if (showLan && _rowLanJoin != null) _lobbyVisibleSelectables.Add(_rowLanJoin);
             if (showWarp && _rowWarpPeer != null) _lobbyVisibleSelectables.Add(_rowWarpPeer);
@@ -1502,12 +1725,48 @@ namespace BetterTogether.UI
             if (rt == null) return;
             var s = rt.Session;
 
+            if (_isEditingIp)
+            {
+                _bottomNoteText.text = NativeTextHelper.T(
+                    "键入主机 IP（如 192.168.1.23 或 IP:端口） · Enter 连接 · Ctrl+V 粘贴 · ESC 取消",
+                    "Type Host IP (e.g. 192.168.1.23) · Enter Join · Ctrl+V Paste · ESC Cancel");
+                return;
+            }
+
             if (s.IsActive)
             {
                 string role = s.IsHost ? NativeTextHelper.T("房主", "Host") : NativeTextHelper.T("客机", "Guest");
-                string path = s.PathKind == ConnectionPathKind.Direct ? "P2P" : (s.ActiveBackend == TransportBackend.SteamSockets ? "Steam SDR" : "Relay");
+                string path = s.ActiveBackend == TransportBackend.DirectLan
+                    ? "LAN Direct"
+                    : (s.PathKind == ConnectionPathKind.Direct ? "P2P" : (s.ActiveBackend == TransportBackend.SteamSockets ? "Steam SDR" : "Relay"));
                 string guard = rt.WorldSaveSync.DiskSaveGuardActive ? NativeTextHelper.T(" · 存档写保护已开启", " · Save Protected") : string.Empty;
-                string extra = string.IsNullOrEmpty(s.StatusNotice) ? string.Empty : $"  ·  {s.StatusNotice}";
+                string extra;
+                if (!string.IsNullOrEmpty(s.StatusNotice))
+                {
+                    extra = $"  ·  {s.StatusNotice}";
+                }
+                else if (!s.IsHost)
+                {
+                    bool hostInMenu = !s.RemotePeers.TryGetValue(s.HostPlayerId, out var hostPeer)
+                        || WorldSaveSyncBridge.IsMenuSceneName(hostPeer.SceneName);
+                    bool localInMenu = GameManager.instance != null && GameManager.instance.IsMenuScene();
+                    if (hostInMenu)
+                    {
+                        extra = NativeTextHelper.T("  ·  等待房主进入存档", "  ·  Waiting for host to enter game");
+                    }
+                    else if (localInMenu)
+                    {
+                        extra = NativeTextHelper.T("  ·  房主已在游戏中，点「载入房主存档并汇合」进入", "  ·  Host in-game — click Load Host Save & Warp");
+                    }
+                    else
+                    {
+                        extra = string.Empty;
+                    }
+                }
+                else
+                {
+                    extra = string.Empty;
+                }
                 _bottomNoteText.text = $"{role}  ·  {s.TotalPlayerCount}P  ·  {path} {s.RttMs}ms{guard}{extra}";
             }
             else
@@ -1534,20 +1793,189 @@ namespace BetterTogether.UI
         // 9. Lobby Button Actions
         // =====================================================================
 
+        private bool ShouldIgnoreActionClick(float cooldownSec = 0.22f)
+        {
+            if (_isTransitioning || _screenStack.Count == 0 || _screenStack.Peek() != CoopScreenId.Lobby)
+                return true;
+            if (Time.frameCount == _lastActionFrame || Time.unscaledTime - _lastActionTime < cooldownSec)
+                return true;
+            _lastActionFrame = Time.frameCount;
+            _lastActionTime = Time.unscaledTime;
+            return false;
+        }
+
         private void OnToggleModeClicked()
         {
+            if (ShouldIgnoreActionClick(0.15f)) return;
             var rt = BridgeRuntime.Instance;
             if (rt == null) return;
-            rt.Config.PreferredBackend.Value =
-                rt.Config.PreferredBackend.Value == TransportBackend.IrohP2p
-                    ? TransportBackend.SteamSockets
-                    : TransportBackend.IrohP2p;
+            rt.Config.PreferredBackend.Value = rt.Config.PreferredBackend.Value switch
+            {
+                TransportBackend.IrohP2p => TransportBackend.DirectLan,
+                TransportBackend.DirectLan => TransportBackend.SteamSockets,
+                _ => TransportBackend.IrohP2p,
+            };
             rt.SetNotice(string.Empty);
-            RebuildLobbyRows(reselectIfHidden: true);
+        }
+
+        private void OnDirectIpClicked()
+        {
+            if (ShouldIgnoreActionClick(0.20f)) return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null) return;
+            if (string.IsNullOrEmpty(_ipInputBuffer))
+                _ipInputBuffer = rt.Config.LastDirectIp.Value ?? string.Empty;
+
+            _isEditingIp = true;
+            _ipEditStartedFrame = Time.frameCount;
+            if (EventSystem.current != null)
+                EventSystem.current.sendNavigationEvents = false;
+            UpdateDirectIpRowLabel();
+            RefreshBottomNoteTextOnly();
+        }
+
+        private void UpdateDirectIpRowLabel()
+        {
+            if (_rowDirectIp == null) return;
+            if (_isEditingIp)
+            {
+                string caret = ((int)(Time.unscaledTime * 2f) % 2 == 0) ? "_" : " ";
+                NativeTextHelper.SetLabel(_rowDirectIp.gameObject, NativeTextHelper.T(
+                    $"输入主机 IP：{_ipInputBuffer}{caret}",
+                    $"HOST IP: {_ipInputBuffer}{caret}"));
+            }
+            else
+            {
+                string shown = string.IsNullOrWhiteSpace(_ipInputBuffer)
+                    ? NativeTextHelper.T("点击输入 (例 192.168.1.23)", "CLICK TO TYPE IP")
+                    : _ipInputBuffer;
+                NativeTextHelper.SetLabel(_rowDirectIp.gameObject, NativeTextHelper.T(
+                    $"输入主机 IP：{shown}",
+                    $"HOST IP: {shown}"));
+            }
+        }
+
+        private void ExitIpEditMode(bool cancelled)
+        {
+            _isEditingIp = false;
+            _pendingIpPasteTask = null;
+            if (EventSystem.current != null)
+                EventSystem.current.sendNavigationEvents = true;
+
+            var rt = BridgeRuntime.Instance;
+            if (!cancelled && rt != null)
+            {
+                string target = _ipInputBuffer.Trim();
+                rt.Config.LastDirectIp.Value = target;
+                UpdateDirectIpRowLabel();
+                if (!string.IsNullOrEmpty(target))
+                {
+                    rt.JoinDirectLanRoom(target, rt.Config.DefaultRoomPin.Value, rt.Config.PlayerName.Value);
+                    return;
+                }
+                rt.SetNotice(NativeTextHelper.T("请输入有效的主机局域网 IP", "Please enter a valid host IP"));
+            }
+            else
+            {
+                UpdateDirectIpRowLabel();
+                RefreshBottomNoteTextOnly();
+            }
+
+            if (_rowDirectIp != null && _rowDirectIp.gameObject.activeInHierarchy)
+                UIManager.HighlightSelectableNoSound(_rowDirectIp);
+        }
+
+        private void TickInlineIpEditor()
+        {
+            // Poll async Ctrl+V paste result
+            if (_pendingIpPasteTask != null && _pendingIpPasteTask.IsCompleted)
+            {
+                Task<string> t = _pendingIpPasteTask;
+                _pendingIpPasteTask = null;
+                if (!t.IsFaulted && !string.IsNullOrWhiteSpace(t.Result))
+                {
+                    string pasted = t.Result.Trim();
+                    var sb = new System.Text.StringBuilder(Math.Min(pasted.Length, 64));
+                    for (int i = 0; i < pasted.Length && sb.Length < 64; i++)
+                    {
+                        char c = pasted[i];
+                        if (IsAllowedIpChar(c)) sb.Append(c);
+                    }
+                    if (sb.Length > 0)
+                        _ipInputBuffer = sb.ToString();
+                }
+            }
+
+            if (Time.frameCount == _ipEditStartedFrame)
+                return;
+
+            // Cancel on ESC
+            if (Input.GetKeyDown(KeyCode.Escape))
+            {
+                _lastBackFrame = Time.frameCount;
+                _lastBackTime = Time.unscaledTime;
+                ExitIpEditMode(cancelled: true);
+                return;
+            }
+
+            // Confirm & connect on Enter
+            if (Input.GetKeyDown(KeyCode.Return) || Input.GetKeyDown(KeyCode.KeypadEnter))
+            {
+                _lastActionFrame = Time.frameCount;
+                _lastActionTime = Time.unscaledTime;
+                ExitIpEditMode(cancelled: false);
+                return;
+            }
+
+            // Paste on Ctrl+V
+            bool ctrl = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
+            if (ctrl && Input.GetKeyDown(KeyCode.V))
+            {
+                if (_pendingIpPasteTask == null || _pendingIpPasteTask.IsCompleted)
+                    _pendingIpPasteTask = ClipboardHelper.GetTextAsync(_log);
+                return;
+            }
+
+            // Process typed characters (numbers, dots, colons, hostnames, backspace)
+            string typed = Input.inputString;
+            if (!string.IsNullOrEmpty(typed))
+            {
+                for (int i = 0; i < typed.Length; i++)
+                {
+                    char c = typed[i];
+                    if (c == '\b')
+                    {
+                        if (_ipInputBuffer.Length > 0)
+                            _ipInputBuffer = _ipInputBuffer.Substring(0, _ipInputBuffer.Length - 1);
+                    }
+                    else if (c == '\r' || c == '\n')
+                    {
+                        _lastActionFrame = Time.frameCount;
+                        _lastActionTime = Time.unscaledTime;
+                        ExitIpEditMode(cancelled: false);
+                        return;
+                    }
+                    else if (IsAllowedIpChar(c) && _ipInputBuffer.Length < 64)
+                    {
+                        _ipInputBuffer += c;
+                    }
+                }
+            }
+
+            UpdateDirectIpRowLabel();
+        }
+
+        private static bool IsAllowedIpChar(char c)
+        {
+            return (c >= '0' && c <= '9')
+                || (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || c == '.' || c == ':' || c == '-' || c == '[' || c == ']';
         }
 
         private void OnPrimaryClicked()
         {
+            if (ShouldIgnoreActionClick(0.28f)) return;
             var rt = BridgeRuntime.Instance;
             if (rt == null) return;
             var s = rt.Session;
@@ -1562,10 +1990,13 @@ namespace BetterTogether.UI
                 {
                     rt.HostSteamRoom(room, pin);
                 }
-                else if (rt.HostIrohRoom(room, pin, player))
+                else if (rt.Config.PreferredBackend.Value == TransportBackend.DirectLan)
                 {
-                    ClipboardHelper.SetText(s.ActiveTicket, _log);
-                    rt.SetNotice(NativeTextHelper.T("房间码已复制到剪贴板", "Room code copied to clipboard"));
+                    rt.HostDirectLanRoom(room, pin, player);
+                }
+                else
+                {
+                    rt.HostIrohRoom(room, pin, player);
                 }
             }
             else if (s.IsHost)
@@ -1576,20 +2007,32 @@ namespace BetterTogether.UI
                 }
                 else if (!string.IsNullOrEmpty(s.ActiveTicket))
                 {
+                    _copyCount++;
                     ClipboardHelper.SetText(s.ActiveTicket, _log);
-                    rt.SetNotice(NativeTextHelper.T("房间码已复制到剪贴板", "Room code copied to clipboard"));
+                    if (s.ActiveBackend == TransportBackend.DirectLan)
+                    {
+                        rt.SetNotice(NativeTextHelper.T(
+                            $"局域网地址 {s.ActiveTicket} 已复制 (#{_copyCount})",
+                            $"LAN address {s.ActiveTicket} copied (#{_copyCount})"));
+                    }
+                    else
+                    {
+                        rt.SetNotice(NativeTextHelper.T(
+                            $"房间码已复制到剪贴板 (#{_copyCount})",
+                            $"Room code copied (#{_copyCount})"));
+                    }
                 }
             }
             else
             {
+                // Keep Coop Lobby open with live status feedback until HostSaveData arrives and triggers gameplay entry.
                 rt.WorldSaveSync.RequestHostSave(HostSaveSyncMode.FullHostSave);
             }
-
-            RebuildLobbyRows(reselectIfHidden: true);
         }
 
         private void OnSecondaryClicked()
         {
+            if (ShouldIgnoreActionClick(0.28f)) return;
             var rt = BridgeRuntime.Instance;
             if (rt == null) return;
 
@@ -1607,53 +2050,60 @@ namespace BetterTogether.UI
                 }
                 else
                 {
-                    string clip = ClipboardHelper.GetText(_log).Trim();
-                    if (string.IsNullOrEmpty(clip))
-                        rt.SetNotice(NativeTextHelper.T("剪贴板为空，请先复制 BT1-... 房码", "Clipboard empty"));
-                    else
-                        rt.JoinIrohRoom(clip, rt.Config.DefaultRoomPin.Value, rt.Config.PlayerName.Value);
+                    if (_pendingClipboardJoinTask == null || _pendingClipboardJoinTask.IsCompleted)
+                    {
+                        _pendingClipboardJoinIsDirectLan =
+                            rt.Config.PreferredBackend.Value == TransportBackend.DirectLan;
+                        rt.SetNotice(NativeTextHelper.T("正在读取剪贴板...", "Reading clipboard..."));
+                        _pendingClipboardJoinTask = ClipboardHelper.GetTextAsync(_log);
+                    }
                 }
             }
             else if (!rt.Session.IsHost)
             {
+                // Keep Coop Lobby open until HostSaveData arrives (prevents blank-screen softlock if rejected/timed out).
                 rt.WorldSaveSync.RequestHostSave(HostSaveSyncMode.HostWorldOnly);
             }
-
-            RebuildLobbyRows(reselectIfHidden: true);
         }
 
         private void OnLanJoinClicked()
         {
+            if (ShouldIgnoreActionClick(0.28f)) return;
             var rt = BridgeRuntime.Instance;
             if (rt == null || rt.Session.DiscoveredLanRooms.Count == 0) return;
             var lan = rt.Session.DiscoveredLanRooms[_selectedLanIdx % rt.Session.DiscoveredLanRooms.Count];
-            rt.JoinIrohRoom(lan.Ticket, rt.Config.DefaultRoomPin.Value, rt.Config.PlayerName.Value);
-            RebuildLobbyRows(reselectIfHidden: true);
+            if (lan.Ticket.StartsWith("LAN:", StringComparison.OrdinalIgnoreCase))
+                rt.JoinDirectLanRoom(lan.Ticket, rt.Config.DefaultRoomPin.Value, rt.Config.PlayerName.Value);
+            else
+                rt.JoinIrohRoom(lan.Ticket, rt.Config.DefaultRoomPin.Value, rt.Config.PlayerName.Value);
         }
 
         private void OnWarpPeerClicked()
         {
+            if (ShouldIgnoreActionClick(0.28f)) return;
             var rt = BridgeRuntime.Instance;
             if (rt == null) return;
             var peer = GetSelectedPeer(rt.Session);
             if (peer == null) return;
-            rt.WorldSaveSync.RequestTeleportTo(peer.PlayerId);
-            _selectedPeerIdx++;
-            RebuildLobbyRows(reselectIfHidden: true);
+            // Keep Coop Lobby open until teleport is accepted/executed (same-scene or after TeleportResponse arrives).
+            if (rt.WorldSaveSync.RequestTeleportTo(peer.PlayerId))
+                _selectedPeerIdx++;
         }
 
         private void OnOpenSettingsClicked()
         {
+            if (ShouldIgnoreActionClick(0.15f)) return;
             PushCoopSettings();
         }
 
         private void OnDisconnectClicked()
         {
+            if (ShouldIgnoreActionClick(0.25f)) return;
             var rt = BridgeRuntime.Instance;
             if (rt == null) return;
+            _copyCount = 0;
             rt.Disconnect("user disconnect");
             rt.SetNotice(string.Empty);
-            RebuildLobbyRows(reselectIfHidden: true);
         }
 
         // =====================================================================
@@ -1678,7 +2128,7 @@ namespace BetterTogether.UI
             rt.sizeDelta = new Vector2(520f, 40f);
 
             var txt = go.GetComponent<Text>() ?? go.AddComponent<Text>();
-            txt.font = _nativeFont;
+            txt.font = _nativeFont != null ? _nativeFont : Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
             txt.fontSize = Mathf.Max(34, Mathf.RoundToInt(_nativeButtonFontSize * 0.76f));
             txt.alignment = TextAnchor.UpperLeft;
             txt.color = new Color(0.94f, 0.95f, 0.97f, 0.88f);
@@ -1698,16 +2148,22 @@ namespace BetterTogether.UI
         {
             if (_inGameHudText == null) return;
             var rt = BridgeRuntime.Instance;
-            bool inMenu = GameManager.instance != null && GameManager.instance.IsMenuScene();
-            bool show = rt != null && rt.Session.IsActive && !inMenu && _screenStack.Count == 0 && !_isTransitioning;
+            var gm = GameManager.instance;
+            bool inMenu = gm != null && gm.IsMenuScene();
+            bool isPaused = gm != null && gm.isPaused;
+            bool show = rt != null && rt.Session.IsActive && !inMenu && !isPaused && _screenStack.Count == 0 && !_isTransitioning;
             if (_inGameHudText.gameObject.activeSelf != show)
                 _inGameHudText.gameObject.SetActive(show);
 
             if (!show || rt == null) return;
             var s = rt.Session;
-            _inGameHudText.text = NativeTextHelper.T(
+            string baseHud = NativeTextHelper.T(
                 $"联机 {s.TotalPlayerCount}P · {s.RttMs}ms",
                 $"Coop {s.TotalPlayerCount}P · {s.RttMs}ms");
+            bool showToast = !string.IsNullOrEmpty(s.StatusNotice)
+                && s.StatusNoticeUpdatedAt > 0f
+                && Time.unscaledTime - s.StatusNoticeUpdatedAt <= 5.5f;
+            _inGameHudText.text = showToast ? $"{baseHud}  |  {s.StatusNotice}" : baseHud;
         }
 
         // =====================================================================
@@ -1852,6 +2308,18 @@ namespace BetterTogether.UI
             EntriesField.SetValue(list, updated);
         }
 
+        private static string[] FormatScaleStepLabels(float[] steps)
+        {
+            var labels = new string[steps.Length];
+            for (int i = 0; i < steps.Length; i++)
+            {
+                labels[i] = steps[i] <= 0.001f
+                    ? NativeTextHelper.T("不缩放", "1.0x")
+                    : $"+{steps[i]:0.0}x";
+            }
+            return labels;
+        }
+
         private static PauseMenuButton? FindPauseOptionsButton(Transform pauseRoot)
         {
             var pmbs = pauseRoot.GetComponentsInChildren<PauseMenuButton>(true);
@@ -1859,9 +2327,11 @@ namespace BetterTogether.UI
             {
                 var p = pmbs[i];
                 if (p == null) continue;
-                int bType = PauseButtonTypeField != null ? Convert.ToInt32(PauseButtonTypeField.GetValue(p)) : -1;
-                if (bType == 1 || p.gameObject.name.IndexOf("Options", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (p.pauseButtonType == PauseMenuButton.PauseButtonType.Options ||
+                    p.gameObject.name.IndexOf("Options", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
                     return p;
+                }
             }
             return null;
         }

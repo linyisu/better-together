@@ -20,7 +20,12 @@ pub struct LanBroadcaster {
 }
 
 impl LanBroadcaster {
-    pub fn start(rt: &Handle, initial: LanAnnouncement) -> Self {
+    pub fn start(rt: &Handle, initial: LanAnnouncement, discovery_port: u16) -> Self {
+        let port = if discovery_port == 0 {
+            LAN_DISCOVERY_PORT
+        } else {
+            discovery_port
+        };
         let announcement = Arc::new(Mutex::new(initial));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let shared = Arc::clone(&announcement);
@@ -32,7 +37,7 @@ impl LanBroadcaster {
             if socket.set_broadcast(true).is_err() {
                 return;
             }
-            let dest = SocketAddrV4::new(Ipv4Addr::BROADCAST, LAN_DISCOVERY_PORT);
+            let dest = SocketAddrV4::new(Ipv4Addr::BROADCAST, port);
             let mut ticker = tokio::time::interval(BROADCAST_INTERVAL);
 
             loop {
@@ -81,16 +86,21 @@ pub struct LanScanner {
 }
 
 impl LanScanner {
-    pub fn start(rt: &Handle) -> Self {
+    pub fn start(rt: &Handle, discovery_port: u16) -> Self {
+        let port = if discovery_port == 0 {
+            LAN_DISCOVERY_PORT
+        } else {
+            discovery_port
+        };
         let rooms: Arc<Mutex<HashMap<String, (LanAnnouncement, Instant)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let shared = Arc::clone(&rooms);
 
         rt.spawn(async move {
-            let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, LAN_DISCOVERY_PORT);
+            let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
             let Ok(socket) = UdpSocket::bind(bind_addr).await else {
-                debug!("LAN discovery scanner could not bind UDP :{LAN_DISCOVERY_PORT}");
+                debug!("LAN discovery scanner could not bind UDP :{port}");
                 return;
             };
             let mut buf = [0u8; 2048];

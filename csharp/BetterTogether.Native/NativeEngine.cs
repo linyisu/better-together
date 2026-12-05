@@ -22,6 +22,9 @@ namespace BetterTogether.Native
         public bool AutoReconnect;
         public uint InterpolationDelayMs;
         public byte MaxPlayers;
+        public ushort DirectLanPort;
+        public ushort LanDiscoveryPort;
+        public uint PeerTimeoutMs;
 
         public static EngineOptions Default => new EngineOptions
         {
@@ -31,6 +34,9 @@ namespace BetterTogether.Native
             AutoReconnect = true,
             InterpolationDelayMs = 60,
             MaxPlayers = 4,
+            DirectLanPort = 27102,
+            LanDiscoveryPort = 27101,
+            PeerTimeoutMs = 15000,
         };
     }
 
@@ -53,6 +59,9 @@ namespace BetterTogether.Native
                 auto_reconnect = options.AutoReconnect,
                 interpolation_delay_ms = options.InterpolationDelayMs,
                 max_players = options.MaxPlayers,
+                direct_lan_port = options.DirectLanPort,
+                lan_discovery_port = options.LanDiscoveryPort,
+                peer_timeout_ms = options.PeerTimeoutMs,
             };
             _handle = NativeMethods.bt_engine_create(cfg);
             if (_handle == null)

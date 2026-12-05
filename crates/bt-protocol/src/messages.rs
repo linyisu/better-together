@@ -8,8 +8,8 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// ALPN identifier negotiated over QUIC / iroh.
 pub const ALPN: &[u8] = b"better-together/silksong/1";
 
-/// Maximum accepted reliable frame size (2 MiB, sufficient for compressed host saves).
-pub const MAX_RELIABLE_FRAME_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum accepted reliable frame size (8 MiB, sufficient for late-game compressed/uncompressed host saves).
+pub const MAX_RELIABLE_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum safe unreliable QUIC datagram payload size.
 pub const MAX_DATAGRAM_BYTES: usize = 1200;
@@ -305,6 +305,11 @@ pub enum WirePacket {
         x: f32,
         y: f32,
     },
+    /// Targeted user-facing error/status notice (e.g. host not in gameplay when save/teleport requested).
+    PeerNotice {
+        target_player_id: PlayerId,
+        message: String,
+    },
 }
 
 impl WirePacket {
@@ -378,7 +383,8 @@ impl WirePacket {
             Self::HostSaveRequest { target_host_id, .. } => ForwardScope::Targeted(*target_host_id),
             Self::HostSaveData { target_player_id, .. }
             | Self::TeleportRequest { target_player_id }
-            | Self::TeleportResponse { target_player_id, .. } => {
+            | Self::TeleportResponse { target_player_id, .. }
+            | Self::PeerNotice { target_player_id, .. } => {
                 ForwardScope::Targeted(*target_player_id)
             }
         }

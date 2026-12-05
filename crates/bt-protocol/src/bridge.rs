@@ -136,6 +136,10 @@ pub enum BridgeEvent {
         x: f32,
         y: f32,
     },
+    SendPeerNotice {
+        target_player_id: PlayerId,
+        message: String,
+    },
 }
 
 /// Interpolated 2D pose output calculated in Rust for a remote player or enemy.

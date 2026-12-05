@@ -123,6 +123,8 @@ namespace BetterTogether.Native
 
     /// <summary>
     ///  Opaque engine handle owned by the C# host process.
+    ///  Internally synchronized via `Mutex` so background Host/Join or Steam callback threads
+    ///  can never create aliased `&amp;mut` references or UB across the FFI boundary.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe partial struct BtEngine
@@ -171,6 +173,18 @@ namespace BetterTogether.Native
         ///  Maximum players per room (2..=16).
         /// </summary>
         public byte max_players;
+        /// <summary>
+        ///  Direct LAN TCP host/connect default port (0 = default 27102).
+        /// </summary>
+        public ushort direct_lan_port;
+        /// <summary>
+        ///  LAN UDP discovery port (0 = default 27101).
+        /// </summary>
+        public ushort lan_discovery_port;
+        /// <summary>
+        ///  Peer heartbeat timeout in milliseconds (0 = default 15000).
+        /// </summary>
+        public uint peer_timeout_ms;
     }
 
     /// <summary>

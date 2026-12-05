@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,13 +26,16 @@ pub struct IrohConfig {
     pub use_relay: bool,
     /// Maximum time to wait for the endpoint to obtain a home relay URL before returning the ticket.
     pub online_wait_timeout: Duration,
+    /// Maximum time to wait for QUIC connection establishment when dialing a Host.
+    pub connect_timeout: Duration,
 }
 
 impl Default for IrohConfig {
     fn default() -> Self {
         Self {
             use_relay: true,
-            online_wait_timeout: Duration::from_secs(3),
+            online_wait_timeout: Duration::from_secs(2),
+            connect_timeout: Duration::from_secs(12),
         }
     }
 }
@@ -50,6 +53,7 @@ pub struct IrohTransport {
     peers: Arc<Mutex<HashMap<PeerHandle, PeerLink>>>,
     events_rx: Mutex<mpsc::UnboundedReceiver<TransportEvent>>,
     shutdown_tx: watch::Sender<bool>,
+    closed: AtomicBool,
 }
 
 impl IrohTransport {
@@ -133,6 +137,7 @@ impl IrohTransport {
                 peers,
                 events_rx: Mutex::new(events_rx),
                 shutdown_tx,
+                closed: AtomicBool::new(false),
             },
             ticket,
         ))
@@ -149,15 +154,42 @@ impl IrohTransport {
             let _ = tokio::time::timeout(config.online_wait_timeout, endpoint.online()).await;
         }
 
-        let conn = endpoint
-            .connect(ticket.addr.clone(), ALPN)
-            .await
-            .map_err(|e| CoreError::Transport(format!("iroh connect failed: {e}")))?;
+        let conn = match tokio::time::timeout(
+            config.connect_timeout,
+            endpoint.connect(ticket.addr.clone(), ALPN),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(e)) => {
+                endpoint.close().await;
+                return Err(CoreError::Transport(format!("iroh connect failed: {e}")));
+            }
+            Err(_) => {
+                endpoint.close().await;
+                return Err(CoreError::Transport(format!(
+                    "连接超时 ({}s)，请检查房码是否有效或网络/中继状态",
+                    config.connect_timeout.as_secs()
+                )));
+            }
+        };
 
-        let (send, recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| CoreError::Transport(format!("open reliable stream failed: {e}")))?;
+        let (send, recv) = match tokio::time::timeout(Duration::from_secs(5), conn.open_bi()).await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                conn.close(1u32.into(), b"open-bi-failed");
+                endpoint.close().await;
+                return Err(CoreError::Transport(format!(
+                    "open reliable stream failed: {e}"
+                )));
+            }
+            Err(_) => {
+                conn.close(1u32.into(), b"open-bi-timeout");
+                endpoint.close().await;
+                return Err(CoreError::Transport("reliable stream open timed out".into()));
+            }
+        };
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -179,6 +211,7 @@ impl IrohTransport {
             peers,
             events_rx: Mutex::new(events_rx),
             shutdown_tx,
+            closed: AtomicBool::new(false),
         })
     }
 
@@ -194,26 +227,31 @@ impl Transport for IrohTransport {
         channel: ChannelKind,
         envelope: &WireEnvelope,
     ) -> Result<(), CoreError> {
-        let guard = self
-            .peers
-            .lock()
-            .map_err(|_| CoreError::InvalidState("peers lock poisoned".into()))?;
-        let Some(link) = guard.get(&handle) else {
-            return Err(CoreError::Transport(format!("peer {handle:?} not connected")));
-        };
-
+        // Encode/compress outside the peers lock so large frames (e.g. HostSaveData) don't block other peers.
         match channel {
             ChannelKind::Reliable => {
                 let frame = encode_reliable_frame(envelope)?;
+                let guard = self
+                    .peers
+                    .lock()
+                    .map_err(|_| CoreError::InvalidState("peers lock poisoned".into()))?;
+                let Some(link) = guard.get(&handle) else {
+                    return Err(CoreError::Transport(format!("peer {handle:?} not connected")));
+                };
                 link.reliable_tx
                     .send(frame)
                     .map_err(|_| CoreError::Transport("reliable writer channel closed".into()))?;
             }
             ChannelKind::Unreliable => {
                 let datagram = encode_datagram(envelope)?;
+                let guard = self
+                    .peers
+                    .lock()
+                    .map_err(|_| CoreError::InvalidState("peers lock poisoned".into()))?;
+                let Some(link) = guard.get(&handle) else {
+                    return Err(CoreError::Transport(format!("peer {handle:?} not connected")));
+                };
                 if let Err(e) = link.conn.send_datagram(Bytes::from(datagram)) {
-                    // Best-effort channel: fall back to reliable only if datagrams are unsupported,
-                    // otherwise drop silently on transient congestion.
                     debug!(?handle, "datagram drop/error: {e}");
                 }
             }
@@ -276,6 +314,9 @@ impl Transport for IrohTransport {
     }
 
     fn shutdown(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let _ = self.shutdown_tx.send(true);
         if let Ok(mut guard) = self.peers.lock() {
             for (_, link) in guard.drain() {
@@ -286,6 +327,12 @@ impl Transport for IrohTransport {
         self.rt.spawn(async move {
             ep.close().await;
         });
+    }
+}
+
+impl Drop for IrohTransport {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using BetterTogether.Bridge.Patches;
 using BetterTogether.Native;
 using UnityEngine;
 
@@ -11,9 +12,14 @@ namespace BetterTogether.Bridge.Sync
     /// </summary>
     public sealed class VfxSyncBridge
     {
+        private const int MaxLocalTracked = 24;
+        private const int MaxRemoteGhosts = 24;
+        private const float MinSpawnIntervalSec = 0.05f;
+
         private readonly BridgeRuntime _runtime;
         private uint _nextInstanceId = 1;
         private float _lastTrackTime;
+        private float _lastLocalSpawnEmitTime;
 
         private readonly Dictionary<string, GameObject> _prefabCache = new Dictionary<string, GameObject>(64);
         private readonly List<TrackedLocalVfx> _localActive = new List<TrackedLocalVfx>(32);
@@ -61,8 +67,13 @@ namespace BetterTogether.Bridge.Sync
             if (!_prefabCache.ContainsKey(prefabName))
                 _prefabCache[prefabName] = prefab;
 
-            // Only replicate VFX/projectiles originating close to local Hornet
-            if ((position - hero.transform.position).sqrMagnitude > 144f) return;
+            // Only replicate VFX/projectiles originating close to local Hornet (tightened radius + rate cap
+            // so ambient biome particles/pollen/dust cannot flood TCP or trigger remote Instantiate storms).
+            if ((position - hero.transform.position).sqrMagnitude > 36f) return;
+            float now = Time.unscaledTime;
+            if (_localActive.Count >= MaxLocalTracked || (now - _lastLocalSpawnEmitTime) < MinSpawnIntervalSec)
+                return;
+            _lastLocalSpawnEmitTime = now;
 
             uint id = _nextInstanceId++;
             Vector3 sc = spawned.transform.localScale;
@@ -73,7 +84,7 @@ namespace BetterTogether.Bridge.Sync
                 InstanceId = id,
                 Go = spawned,
                 LastPos = position,
-                SpawnTime = Time.unscaledTime,
+                SpawnTime = now,
             });
 
             _runtime.EnqueueEvent(new BridgeEvent
@@ -151,6 +162,7 @@ namespace BetterTogether.Bridge.Sync
             float x, float y, float rotZ, float scaleX, float scaleY)
         {
             if (sceneId != _runtime.Session.CurrentSceneId) return;
+            if (_remoteGhosts.Count >= MaxRemoteGhosts) return;
             if (!_prefabCache.TryGetValue(prefabName, out GameObject? prefab) || prefab == null)
                 return;
 
@@ -158,12 +170,34 @@ namespace BetterTogether.Bridge.Sync
             if (_remoteGhosts.TryGetValue(key, out var existing) && existing.Go != null)
                 UnityEngine.Object.Destroy(existing.Go);
 
-            GameObject ghost = UnityEngine.Object.Instantiate(prefab, new Vector3(x, y, 0.01f), Quaternion.Euler(0f, 0f, rotZ));
-            ghost.name = $"BT_VfxGhost_{playerId}_{instanceId}";
-            ghost.transform.localScale = new Vector3(scaleX, scaleY, 1f);
-            StripGhostComponents(ghost);
-            ghost.SetActive(true);
+            var localHero = _runtime.PlayerSync.LocalHero;
+            float z = localHero != null ? localHero.transform.position.z : prefab.transform.position.z;
 
+            // Instantiate under an inactive staging parent with ObjectPoolVfxPatch suppressed so
+            // stripped gameplay scripts (PlayMakerFSM / Enemy / Projectile Awake) NEVER run or ping-pong back!
+            bool prevSuppress = ObjectPoolVfxPatch.Suppress;
+            ObjectPoolVfxPatch.Suppress = true;
+            GameObject? ghost = null;
+            var staging = new GameObject("_BT_VfxStaging");
+            staging.SetActive(false);
+            try
+            {
+                ghost = UnityEngine.Object.Instantiate(prefab, staging.transform);
+                ghost.name = $"BT_VfxGhost_{playerId}_{instanceId}";
+                StripGhostComponentsImmediate(ghost);
+                ghost.transform.SetParent(null, false);
+                ghost.transform.position = new Vector3(x, y, z);
+                ghost.transform.rotation = Quaternion.Euler(0f, 0f, rotZ);
+                ghost.transform.localScale = new Vector3(scaleX, scaleY, 1f);
+                ghost.SetActive(true);
+            }
+            finally
+            {
+                UnityEngine.Object.Destroy(staging);
+                ObjectPoolVfxPatch.Suppress = prevSuppress;
+            }
+
+            if (ghost == null) return;
             _remoteGhosts[key] = new RemoteGhostVfx
             {
                 Go = ghost,
@@ -175,7 +209,7 @@ namespace BetterTogether.Bridge.Sync
         {
             if (sceneId != _runtime.Session.CurrentSceneId) return;
             if (!_remoteGhosts.TryGetValue((playerId, instanceId), out var ghost) || ghost.Go == null) return;
-            ghost.Go.transform.position = new Vector3(x, y, 0.01f);
+            ghost.Go.transform.position = new Vector3(x, y, ghost.Go.transform.position.z);
             ghost.Go.transform.rotation = Quaternion.Euler(0f, 0f, rotZ);
             var sc = ghost.Go.transform.localScale;
             ghost.Go.transform.localScale = new Vector3(scaleX, sc.y, sc.z);
@@ -192,16 +226,17 @@ namespace BetterTogether.Bridge.Sync
             }
         }
 
-        private static void StripGhostComponents(GameObject root)
+        private static void StripGhostComponentsImmediate(GameObject root)
         {
-            foreach (var col in root.GetComponentsInChildren<Collider2D>(true)) UnityEngine.Object.Destroy(col);
-            foreach (var rb in root.GetComponentsInChildren<Rigidbody2D>(true)) UnityEngine.Object.Destroy(rb);
+            foreach (var col in root.GetComponentsInChildren<Collider2D>(true)) UnityEngine.Object.DestroyImmediate(col);
+            foreach (var rb in root.GetComponentsInChildren<Rigidbody2D>(true)) UnityEngine.Object.DestroyImmediate(rb);
+            foreach (var audio in root.GetComponentsInChildren<AudioSource>(true)) UnityEngine.Object.DestroyImmediate(audio);
             foreach (var mb in root.GetComponentsInChildren<MonoBehaviour>(true))
             {
                 if (mb == null) continue;
                 string tn = mb.GetType().Name;
                 if (tn.StartsWith("tk2d", StringComparison.Ordinal)) continue;
-                UnityEngine.Object.Destroy(mb);
+                UnityEngine.Object.DestroyImmediate(mb);
             }
         }
     }

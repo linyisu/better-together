@@ -1,10 +1,17 @@
-use std::path::Path;
+use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/lib.rs");
 
-    let out_dir = Path::new("../../csharp/BetterTogether.Native");
-    std::fs::create_dir_all(out_dir).expect("failed to create C# Native binding directory");
+    let manifest_dir = PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"),
+    );
+    let out_dir = manifest_dir
+        .join("..")
+        .join("..")
+        .join("csharp")
+        .join("BetterTogether.Native");
+    std::fs::create_dir_all(&out_dir).expect("failed to create C# Native binding directory");
 
     csbindgen::Builder::default()
         .input_extern_file("src/lib.rs")

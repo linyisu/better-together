@@ -1,13 +1,20 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
+use std::sync::Mutex;
 
 use bt_core::{ConnectionState, CoopEngine, EngineConfig, TransportBackendKind};
 use bt_protocol::{decode_raw, encode_raw, BridgeEventBatch, NetEntityId, SceneId};
 
-/// Opaque engine handle owned by the C# host process.
-pub struct BtEngine {
+struct BtEngineInner {
     engine: CoopEngine,
     last_error: String,
+}
+
+/// Opaque engine handle owned by the C# host process.
+/// Internally synchronized via `Mutex` so background Host/Join or Steam callback threads
+/// can never create aliased `&mut` references or UB across the FFI boundary.
+pub struct BtEngine {
+    inner: Mutex<BtEngineInner>,
 }
 
 /// Owned byte buffer returned across the FFI boundary.
@@ -56,6 +63,12 @@ pub struct BtEngineConfig {
     pub interpolation_delay_ms: u32,
     /// Maximum players per room (2..=16).
     pub max_players: u8,
+    /// Direct LAN TCP host/connect default port (0 = default 27102).
+    pub direct_lan_port: u16,
+    /// LAN UDP discovery port (0 = default 27101).
+    pub lan_discovery_port: u16,
+    /// Peer heartbeat timeout in milliseconds (0 = default 15000).
+    pub peer_timeout_ms: u32,
 }
 
 /// Lightweight stack-allocated status snapshot for Unity UI polling.
@@ -72,27 +85,50 @@ pub struct BtStatus {
     pub rtt_ms: u32,
 }
 
+fn lock_inner(handle: *mut BtEngine) -> Option<std::sync::MutexGuard<'static, BtEngineInner>> {
+    let eng = unsafe { handle.as_ref() }?;
+    Some(eng.inner.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Create a new Better-Together engine instance. Returns null on fatal initialization failure.
 #[no_mangle]
 pub extern "C" fn bt_engine_create(config: BtEngineConfig) -> *mut BtEngine {
     let result = catch_unwind(|| {
         let backend = match config.backend {
             1 => TransportBackendKind::SteamSockets,
+            2 => TransportBackendKind::DirectLan,
             _ => TransportBackendKind::IrohP2p,
         };
+        let defaults = EngineConfig::default();
         let cfg = EngineConfig {
             backend,
             use_relay: config.use_relay,
             enable_lan_discovery: config.enable_lan_discovery,
             auto_reconnect: config.auto_reconnect,
-            peer_timeout_ms: 15_000,
+            peer_timeout_ms: if config.peer_timeout_ms == 0 {
+                defaults.peer_timeout_ms
+            } else {
+                u64::from(config.peer_timeout_ms.clamp(3_000, 120_000))
+            },
             interpolation_delay_ms: config.interpolation_delay_ms.clamp(10, 500),
             max_players: config.max_players.clamp(2, 16),
+            direct_lan_port: if config.direct_lan_port == 0 {
+                defaults.direct_lan_port
+            } else {
+                config.direct_lan_port
+            },
+            lan_discovery_port: if config.lan_discovery_port == 0 {
+                defaults.lan_discovery_port
+            } else {
+                config.lan_discovery_port
+            },
         };
         CoopEngine::new(cfg).map(|engine| {
             Box::into_raw(Box::new(BtEngine {
-                engine,
-                last_error: String::new(),
+                inner: Mutex::new(BtEngineInner {
+                    engine,
+                    last_error: String::new(),
+                }),
             }))
         })
     });
@@ -111,7 +147,8 @@ pub extern "C" fn bt_engine_destroy(handle: *mut BtEngine) {
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let boxed = unsafe { Box::from_raw(handle) };
-        boxed.engine.shutdown();
+        let inner = boxed.inner.into_inner().unwrap_or_else(|e| e.into_inner());
+        inner.engine.shutdown();
     }));
 }
 
@@ -127,11 +164,10 @@ pub extern "C" fn bt_engine_host_room(
     host_name_ptr: *const u8,
     host_name_len: usize,
 ) -> BtBuffer {
-    let Some(state) = (unsafe { handle.as_mut() }) else {
-        return BtBuffer::empty();
-    };
-
     let res = catch_unwind(AssertUnwindSafe(|| {
+        let Some(mut state) = lock_inner(handle) else {
+            return BtBuffer::empty();
+        };
         let room_name = unsafe { read_utf8(room_name_ptr, room_name_len) };
         let room_pin = unsafe { read_utf8(room_pin_ptr, room_pin_len) };
         let host_name = unsafe { read_utf8(host_name_ptr, host_name_len) };
@@ -149,7 +185,9 @@ pub extern "C" fn bt_engine_host_room(
     }));
 
     res.unwrap_or_else(|_| {
-        state.last_error = "panic in bt_engine_host_room".into();
+        if let Some(mut state) = lock_inner(handle) {
+            state.last_error = "panic in bt_engine_host_room".into();
+        }
         BtBuffer::empty()
     })
 }
@@ -166,11 +204,10 @@ pub extern "C" fn bt_engine_join_room(
     player_name_ptr: *const u8,
     player_name_len: usize,
 ) -> i32 {
-    let Some(state) = (unsafe { handle.as_mut() }) else {
-        return -1;
-    };
-
     let res = catch_unwind(AssertUnwindSafe(|| {
+        let Some(mut state) = lock_inner(handle) else {
+            return -1;
+        };
         let ticket = unsafe { read_utf8(ticket_ptr, ticket_len) };
         let pin = unsafe { read_utf8(pin_ptr, pin_len) };
         let player_name = unsafe { read_utf8(player_name_ptr, player_name_len) };
@@ -189,7 +226,9 @@ pub extern "C" fn bt_engine_join_room(
     }));
 
     res.unwrap_or_else(|_| {
-        state.last_error = "panic in bt_engine_join_room".into();
+        if let Some(mut state) = lock_inner(handle) {
+            state.last_error = "panic in bt_engine_join_room".into();
+        }
         -99
     })
 }
@@ -201,10 +240,10 @@ pub extern "C" fn bt_engine_disconnect(
     reason_ptr: *const u8,
     reason_len: usize,
 ) {
-    let Some(state) = (unsafe { handle.as_mut() }) else {
-        return;
-    };
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(mut state) = lock_inner(handle) else {
+            return;
+        };
         let reason = unsafe { read_utf8(reason_ptr, reason_len) };
         state
             .engine
@@ -220,14 +259,14 @@ pub extern "C" fn bt_engine_push_events(
     batch_ptr: *const u8,
     batch_len: usize,
 ) -> i32 {
-    let Some(state) = (unsafe { handle.as_mut() }) else {
-        return -1;
-    };
     if batch_ptr.is_null() || batch_len == 0 {
         return 0;
     }
 
     let res = catch_unwind(AssertUnwindSafe(|| {
+        let Some(mut state) = lock_inner(handle) else {
+            return -1;
+        };
         let slice = unsafe { std::slice::from_raw_parts(batch_ptr, batch_len) };
         match decode_raw::<BridgeEventBatch>(slice) {
             Ok(batch) => {
@@ -242,7 +281,9 @@ pub extern "C" fn bt_engine_push_events(
     }));
 
     res.unwrap_or_else(|_| {
-        state.last_error = "panic in bt_engine_push_events".into();
+        if let Some(mut state) = lock_inner(handle) {
+            state.last_error = "panic in bt_engine_push_events".into();
+        }
         -99
     })
 }
@@ -251,11 +292,10 @@ pub extern "C" fn bt_engine_push_events(
 /// Returns a postcard-encoded `BridgeCommandBatch` (or empty `BtBuffer` if no commands).
 #[no_mangle]
 pub extern "C" fn bt_engine_tick(handle: *mut BtEngine, now_ms: u64) -> BtBuffer {
-    let Some(state) = (unsafe { handle.as_mut() }) else {
-        return BtBuffer::empty();
-    };
-
     let res = catch_unwind(AssertUnwindSafe(|| {
+        let Some(mut state) = lock_inner(handle) else {
+            return BtBuffer::empty();
+        };
         let batch = state.engine.tick(now_ms);
         if batch.commands.is_empty() {
             return BtBuffer::empty();
@@ -270,7 +310,9 @@ pub extern "C" fn bt_engine_tick(handle: *mut BtEngine, now_ms: u64) -> BtBuffer
     }));
 
     res.unwrap_or_else(|_| {
-        state.last_error = "panic in bt_engine_tick".into();
+        if let Some(mut state) = lock_inner(handle) {
+            state.last_error = "panic in bt_engine_tick".into();
+        }
         BtBuffer::empty()
     })
 }
@@ -278,41 +320,53 @@ pub extern "C" fn bt_engine_tick(handle: *mut BtEngine, now_ms: u64) -> BtBuffer
 /// Query current connection/session status without heap allocation.
 #[no_mangle]
 pub extern "C" fn bt_engine_get_status(handle: *mut BtEngine) -> BtStatus {
-    let Some(state) = (unsafe { handle.as_ref() }) else {
-        return BtStatus {
-            state: ConnectionState::Idle as u8,
-            ..BtStatus::default()
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(state) = lock_inner(handle) else {
+            return BtStatus {
+                state: ConnectionState::Idle as u8,
+                ..BtStatus::default()
+            };
         };
-    };
 
-    let s = state.engine.status();
-    BtStatus {
-        state: s.state as u8,
-        path_kind: s.path_kind as u8,
-        local_player_id: s.local_player_id.0,
-        host_player_id: s.host_player_id.0,
-        peer_count: s.peer_count,
-        rtt_ms: s.rtt_ms,
-    }
+        let s = state.engine.status();
+        BtStatus {
+            state: s.state as u8,
+            path_kind: s.path_kind as u8,
+            local_player_id: s.local_player_id.0,
+            host_player_id: s.host_player_id.0,
+            peer_count: s.peer_count,
+            rtt_ms: s.rtt_ms,
+        }
+    }))
+    .unwrap_or(BtStatus {
+        state: ConnectionState::Idle as u8,
+        ..BtStatus::default()
+    })
 }
 
 /// Fetch the last error message as UTF-8 bytes (caller must free with `bt_free_buffer`).
 #[no_mangle]
 pub extern "C" fn bt_engine_last_error(handle: *mut BtEngine) -> BtBuffer {
-    let Some(state) = (unsafe { handle.as_ref() }) else {
-        return BtBuffer::empty();
-    };
-    if state.last_error.is_empty() {
-        return BtBuffer::empty();
-    }
-    BtBuffer::from_vec(state.last_error.as_bytes().to_vec())
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(state) = lock_inner(handle) else {
+            return BtBuffer::empty();
+        };
+        if state.last_error.is_empty() {
+            return BtBuffer::empty();
+        }
+        BtBuffer::from_vec(state.last_error.as_bytes().to_vec())
+    }))
+    .unwrap_or_else(|_| BtBuffer::empty())
 }
 
 /// Compute the deterministic `SceneId` matching `bt_protocol::SceneId::from_name`.
 #[no_mangle]
 pub extern "C" fn bt_compute_scene_id(scene_ptr: *const u8, scene_len: usize) -> u32 {
-    let scene = unsafe { read_utf8(scene_ptr, scene_len) };
-    SceneId::from_name(&scene).0
+    catch_unwind(AssertUnwindSafe(|| {
+        let scene = unsafe { read_utf8(scene_ptr, scene_len) };
+        SceneId::from_name(&scene).0
+    }))
+    .unwrap_or(0)
 }
 
 /// Compute the deterministic `NetEntityId` matching `bt_protocol::NetEntityId::from_spawn`.
@@ -326,28 +380,31 @@ pub extern "C" fn bt_compute_entity_id(
     spawn_y: f32,
     ordinal: u16,
 ) -> u32 {
-    let scene = unsafe { read_utf8(scene_ptr, scene_len) };
-    let kind = unsafe { read_utf8(kind_ptr, kind_len) };
-    NetEntityId::from_spawn(&scene, &kind, spawn_x, spawn_y, ordinal).0
+    catch_unwind(AssertUnwindSafe(|| {
+        let scene = unsafe { read_utf8(scene_ptr, scene_len) };
+        let kind = unsafe { read_utf8(kind_ptr, kind_len) };
+        NetEntityId::from_spawn(&scene, &kind, spawn_x, spawn_y, ordinal).0
+    }))
+    .unwrap_or(0)
 }
 
 /// Free a `BtBuffer` previously returned by any `bt_*` FFI function.
 #[no_mangle]
 pub extern "C" fn bt_free_buffer(buf: BtBuffer) {
     if !buf.ptr.is_null() && buf.cap > 0 {
-        unsafe {
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
             let _ = Vec::from_raw_parts(buf.ptr, buf.len, buf.cap);
-        }
+        }));
     }
 }
 
 /// Notify the SteamSockets transport bridge that a Steam peer connected.
 #[no_mangle]
 pub extern "C" fn bt_engine_steam_on_peer_connected(handle: *mut BtEngine, peer_steam_id: u64) {
-    let Some(state) = (unsafe { handle.as_ref() }) else {
-        return;
-    };
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(state) = lock_inner(handle) else {
+            return;
+        };
         state.engine.steam_on_peer_connected(peer_steam_id);
     }));
 }
@@ -360,10 +417,10 @@ pub extern "C" fn bt_engine_steam_on_peer_disconnected(
     reason_ptr: *const u8,
     reason_len: usize,
 ) {
-    let Some(state) = (unsafe { handle.as_ref() }) else {
-        return;
-    };
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(state) = lock_inner(handle) else {
+            return;
+        };
         let reason = unsafe { read_utf8(reason_ptr, reason_len) };
         state
             .engine
@@ -380,13 +437,13 @@ pub extern "C" fn bt_engine_steam_on_packet(
     payload_ptr: *const u8,
     payload_len: usize,
 ) -> i32 {
-    let Some(state) = (unsafe { handle.as_mut() }) else {
-        return -1;
-    };
     if payload_ptr.is_null() || payload_len == 0 {
         return 0;
     }
     let res = catch_unwind(AssertUnwindSafe(|| {
+        let Some(mut state) = lock_inner(handle) else {
+            return -1;
+        };
         let slice = unsafe { std::slice::from_raw_parts(payload_ptr, payload_len) };
         match state
             .engine
@@ -405,10 +462,10 @@ pub extern "C" fn bt_engine_steam_on_packet(
 /// Drain outbound frames queued for Steamworks.NET (`SteamOutboundBatch` postcard-encoded).
 #[no_mangle]
 pub extern "C" fn bt_engine_steam_poll_outbound(handle: *mut BtEngine) -> BtBuffer {
-    let Some(state) = (unsafe { handle.as_mut() }) else {
-        return BtBuffer::empty();
-    };
     let res = catch_unwind(AssertUnwindSafe(|| {
+        let Some(mut state) = lock_inner(handle) else {
+            return BtBuffer::empty();
+        };
         let batch = state.engine.steam_poll_outbound();
         if batch.frames.is_empty() {
             return BtBuffer::empty();
@@ -446,6 +503,9 @@ mod tests {
             auto_reconnect: false,
             interpolation_delay_ms: 20,
             max_players: 4,
+            direct_lan_port: 0,
+            lan_discovery_port: 0,
+            peer_timeout_ms: 0,
         };
 
         let host = bt_engine_create(cfg);

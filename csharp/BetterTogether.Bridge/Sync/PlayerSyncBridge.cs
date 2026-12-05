@@ -21,11 +21,15 @@ namespace BetterTogether.Bridge.Sync
         private string _lastSceneName = string.Empty;
         private uint _motionSeq;
         private float _lastMotionSentTime;
+        private Vector2 _lastSentPos;
+        private float _lastSentScaleX;
+        private float _lastMotionForceTime = -10f;
         private float _localFlashTimer;
         private Color _localBaseColor = Color.white;
 
         private readonly Dictionary<ParticleSystem, bool> _trackedParticles = new Dictionary<ParticleSystem, bool>(16);
         private readonly List<(ParticleSystem ps, string path)> _trackedParticleList = new List<(ParticleSystem, string)>(16);
+        private readonly Dictionary<uint, float> _avatarRetryAfter = new Dictionary<uint, float>(8);
 
         public HeroController? LocalHero => _cachedHero;
 
@@ -38,8 +42,13 @@ namespace BetterTogether.Bridge.Sync
         {
             _lastSceneName = string.Empty;
             _motionSeq = 0;
+            _lastMotionForceTime = -10f;
+            _cachedHero = null;
+            _cachedRb = null;
+            _cachedHeroSprite = null;
             _trackedParticles.Clear();
             _trackedParticleList.Clear();
+            _avatarRetryAfter.Clear();
         }
 
         public void ForceSendCurrentScene()
@@ -49,6 +58,7 @@ namespace BetterTogether.Bridge.Sync
             _lastSceneName = sceneName;
             _runtime.Session.CurrentSceneName = sceneName;
             _runtime.Session.CurrentSceneId = NativeEngine.ComputeSceneId(sceneName);
+            RefreshHeroCache();
 
             _runtime.EnqueueEvent(new BridgeEvent
             {
@@ -95,21 +105,31 @@ namespace BetterTogether.Bridge.Sync
                 Vector2 vel = _cachedRb != null ? _cachedRb.linearVelocity : Vector2.zero;
                 float scaleX = _cachedHero.transform.localScale.x < 0f ? -1f : 1f;
 
-                _runtime.EnqueueEvent(new BridgeEvent
+                float dx = pos.x - _lastSentPos.x;
+                float dy = pos.y - _lastSentPos.y;
+                bool moved = (dx * dx + dy * dy) > 0.000025f || vel.sqrMagnitude > 0.0001f || scaleX != _lastSentScaleX;
+                if (moved || (now - _lastMotionForceTime) >= 0.5f)
                 {
-                    Kind = BridgeEventKind.LocalPlayerMotion,
-                    SceneId = _runtime.Session.CurrentSceneId,
-                    Snapshot = new MotionSnapshot
+                    _lastSentPos = new Vector2(pos.x, pos.y);
+                    _lastSentScaleX = scaleX;
+                    _lastMotionForceTime = now;
+
+                    _runtime.EnqueueEvent(new BridgeEvent
                     {
-                        Seq = ++_motionSeq,
-                        TimestampMs = (uint)(Time.unscaledTime * 1000f),
-                        X = pos.x,
-                        Y = pos.y,
-                        Vx = vel.x,
-                        Vy = vel.y,
-                        ScaleX = scaleX,
-                    },
-                });
+                        Kind = BridgeEventKind.LocalPlayerMotion,
+                        SceneId = _runtime.Session.CurrentSceneId,
+                        Snapshot = new MotionSnapshot
+                        {
+                            Seq = ++_motionSeq,
+                            TimestampMs = (uint)(Time.unscaledTime * 1000f),
+                            X = pos.x,
+                            Y = pos.y,
+                            Vx = vel.x,
+                            Vy = vel.y,
+                            ScaleX = scaleX,
+                        },
+                    });
+                }
             }
 
             // 2. Track local Hornet child ParticleSystem transitions (zero allocations)
@@ -218,12 +238,15 @@ namespace BetterTogether.Bridge.Sync
             {
                 if (_cachedHeroSprite != null)
                 {
-                    _localBaseColor = Color.white;
+                    if (_localFlashTimer <= 0f)
+                        _localBaseColor = _cachedHeroSprite.color;
                     _cachedHeroSprite.color = new Color(1.0f, 0.94f, 0.65f, 1.0f);
                     _localFlashTimer = 0.14f;
                 }
 
-                if (_cachedRb != null && _runtime.Config.EnableSparringHitbox.Value)
+                bool canNudge = !_cachedHero.controlReqlinquished &&
+                                (PlayerData.instance == null || !PlayerData.instance.atBench);
+                if (canNudge && _cachedRb != null && _runtime.Config.EnableSparringHitbox.Value)
                 {
                     float rad = direction * Mathf.Deg2Rad;
                     Vector2 impulse = new Vector2(Mathf.Cos(rad), Mathf.Sin(rad) * 0.4f) * 5.5f;
@@ -232,10 +255,10 @@ namespace BetterTogether.Bridge.Sync
                 return;
             }
 
-            // Otherwise flash the remote avatar who got hit
+            // Otherwise flash the remote avatar who got hit (spark + audio already played once above)
             if (_runtime.Session.RemotePeers.TryGetValue(targetPlayerId, out var peer) && peer.Avatar != null)
             {
-                peer.Avatar.TriggerSparVisual(pos, direction);
+                peer.Avatar.FlashSparOnly();
             }
         }
 
@@ -257,16 +280,32 @@ namespace BetterTogether.Bridge.Sync
                 return null;
             if (peer.Avatar != null) return peer.Avatar;
 
+            float now = Time.unscaledTime;
+            if (_avatarRetryAfter.TryGetValue(playerId, out float nextTry) && now < nextTry)
+                return null;
+
             if (_cachedHero == null) RefreshHeroCache();
             if (_cachedHero == null) return null;
 
-            peer.Avatar = RemotePlayerAvatar.Create(playerId, peer.Name, _cachedHero);
-            return peer.Avatar;
+            try
+            {
+                peer.Avatar = RemotePlayerAvatar.Create(playerId, peer.Name, _cachedHero);
+                _avatarRetryAfter.Remove(playerId);
+                return peer.Avatar;
+            }
+            catch (Exception ex)
+            {
+                _avatarRetryAfter[playerId] = now + 3.0f;
+                _runtime.Log.LogError($"Failed to create RemotePlayerAvatar for #{playerId} '{peer.Name}': {ex}");
+                return null;
+            }
         }
 
         private void RefreshHeroCache()
         {
-            _cachedHero = HeroController.SilentInstance ?? HeroController.instance;
+            // Strictly use SilentInstance (O(1) static field read) — NEVER `HeroController.instance`,
+            // which runs FindFirstObjectByType<HeroController>() every frame (~3.5ms) in Menu_Title!
+            _cachedHero = HeroController.SilentInstance;
             if (_cachedHero == null)
             {
                 _cachedRb = null;
