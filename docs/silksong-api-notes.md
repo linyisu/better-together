@@ -90,13 +90,26 @@
 
 ---
 
-## 5. 角色动画、VFX、音效、地图与原版 UI 钩子
+## 5. 角色动画、VFX、染色、音效、地图与原版 UI 钩子
 
-- 动画：`tk2dSpriteAnimator.Play(tk2dSpriteAnimationClip, float, float)`（`TeamCherry.TK2D.dll`）
-- 音效：`AudioSource.PlayOneShot(AudioClip, float)`（`UnityEngine.AudioModule.dll`）
-- 对象池 VFX：`ObjectPool.Spawn(GameObject, Transform, Vector3, Quaternion, bool)`（`Assembly-CSharp.dll`）
-- 地图指南针：`GameManager.instance.gameMap` 字段 `compassIcon`（`Assembly-CSharp.dll`）
-- 原版 UI 菜单：`UIManager.Start/SceneInit/UIGoBack/UILeaveOptionsMenu/ContinueGame`、`MainMenuOptions.ConfigureNavigation`、`MenuButtonList.SetupActive`（字段 `entries`、`lastSelected`）、`PauseMenuButton.OnSubmit`（字段 `flashEffect`）、`MenuOptionHorizontal.UpdateSetting`、`MenuSelectable.OnCancel/ForceDeselect/PlaySubmitSound/PlayCancelSound`（字段 `eventTrigger`、`hasCancelEventTrigger`）、`MenuPreventDeselect.OnCancel`。
+- **动画 (`TeamCherry.TK2D.dll` & `HeroAnimationController.cs`)**：
+  - `tk2dSpriteAnimator.Play(tk2dSpriteAnimationClip, float, float)` 在 `clipStartTime == 0f && IsPlaying(clip)` 时会直接 early-return（no-op）。PlayMaker 动作（如 `tk2dPlayAnimationOptionalReset`，默认 `EveryFrame = true`）在 `sprintFSM` / `harpoonDashFSM` 中会每帧调用 `Play(clip)`，因此 Harmony 钩子必须通过 `Prefix` 过滤 no-op 重复调用。
+  - `HeroAnimationController.GetClip(string)` 查表顺序：`HeroControllerConfig.GetAnimationClip`（当前纹章覆盖库）→ 私有字段 `windyAnimLib` → `animator.GetClipByName`。
+- **对象池 VFX (`ObjectPool.cs` & `DashEffect.cs`)**：
+  - `ObjectPool.Spawn(GameObject prefab, Transform parent, Vector3 position, Quaternion rotation, bool stealActiveSpawned)` 的 `position` / `rotation` 参数是写入 `localPosition` / `localRotation` 的（带 `parent` 时如 `doubleJumpEffectPrefab.Spawn(transform, Vector3.zero)` 为局部零点），捕获坐标必须读 `__result.transform.position`。
+  - `HeroController.ThrowTool` / `HeroController.Dash` 在 `Spawn` 返回后才设置 `localScale.x` 翻转方向和调用 `DashEffect.Play()`；且 `AudioEvent.SpawnAndPlayOneShot` 也会走 `ObjectPool.Spawn` 生成无 `Renderer` 的纯音频对象，同步层需过滤非视觉对象并延迟到帧末捕获最终姿态。
+- **原生 HSV 染色 (`PoisonTintBase.cs` & `PoisonTintTk2dSprite.cs`)**：
+  - 原版 `tk2dSprite` Shader 支持关键词 `"CAN_HUESHIFT"` 与浮点属性 `_HueShift`（`PoisonTintBase.HueShiftPropId`，范围 `-1.0 ~ 1.0`），可零贴图无损旋转大黄蜂红斗篷色相而保持白面具和黑身体不变（需对独立材质实例设置，避免污染共享材质及与 `SpriteFlash` 冲突）。
+- **地图坐标 (`GameMap.cs`)**：
+  - `GameManager.instance.gameMap` 字段 `compassIcon` 仅在 `Gameplay.CompassTool.IsEquipped && displayingCompass`（装备指南针且打开地图）时才更新和显示。
+  - 无指南针实时坐标应调用 `GameMap.GetMapPosition(Vector2 positionInScene, GameMapScene scene, GameObject sceneObj, Vector2 scenePos, Vector2 sceneSize)`；王国全景缩略图范围换算对应 `GetCompassPositionLocalBounds(out MapZone)`。
+- **个人角色状态字段 (`PlayerData.cs`)**：
+  - 纹章与工具：`CurrentCrestID`、`PreviousCrestID`、`ToolEquips`（`ToolCrestsData`）、`ExtraToolEquips`（`FloatingCrestSlotsData`）、`Tools`（`ToolItemsData`）；
+  - 货币/血丝/养成：`geo`、`ShellShards`、`health`、`maxHealth`、`maxHealthBase`、`healthBlue`、`heartPieces`、`silk`、`silkMax`、`silkRegenMax`、`silkParts`、`silkSpoolParts`、`nailUpgrades`、`silkSpecialLevel`；
+  - 个人复活与死亡茧：`respawnScene`、`respawnMarkerName`、`respawnType`、`HeroCorpseScene`、`HeroCorpseMarkerGuid`、`HeroCorpseType`、`HeroCorpseMoneyPool`、`HeroDeathScenePos`、`IsSilkSpoolBroken`。
+- **音效**：`AudioSource.PlayOneShot(AudioClip, float)`（`UnityEngine.AudioModule.dll`）
+- **原版 UI 菜单**：`UIManager.Start/SceneInit/UIGoBack/UILeaveOptionsMenu/ContinueGame`、`MainMenuOptions.ConfigureNavigation`、`MenuButtonList.SetupActive`（字段 `entries`、`lastSelected`）、`PauseMenuButton.OnSubmit`（字段 `flashEffect`）、`MenuOptionHorizontal.UpdateSetting`、`MenuSelectable.OnCancel/ForceDeselect/PlaySubmitSound/PlayCancelSound`（字段 `eventTrigger`、`hasCancelEventTrigger`）、`MenuPreventDeselect.OnCancel`。
+  - 注意：原版菜单文字大多使用 `UnityEngine.UI.Text`（`UnityEngine.Font`），游戏内早期可能没有带有效材质的 `TMP_FontAsset`，世界空间文本（如队友头顶名牌）应先查 `TMP_Text.fontSharedMaterial ?? font.material`，再回退到 `UIManager` 的本地化 `Font` + `TextMesh`。
 
 ---
 
