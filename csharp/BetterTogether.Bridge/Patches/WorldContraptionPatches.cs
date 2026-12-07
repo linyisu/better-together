@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Reflection;
 using BetterTogether.Bridge.Interop;
 using BetterTogether.Bridge.Sync;
 using HarmonyLib;
@@ -21,6 +23,39 @@ namespace BetterTogether.Bridge.Patches
             var rt = BridgeRuntime.Instance;
             if (rt == null || !rt.Session.IsActive) return;
             rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Break);
+        }
+    }
+
+    [HarmonyPatch(typeof(Breakable), nameof(Breakable.Hit))]
+    internal static class BreakableHitProgressSyncPatch
+    {
+        private static void Prefix(Breakable __instance, out (bool Valid, int PrevHitsLeft, int HitsToBreak) __state)
+        {
+            if (__instance == null || __instance.IsBroken ||
+                GameInterop.BreakableHitsLeft == null || GameInterop.BreakableHitsToBreak == null)
+            {
+                __state = default;
+                return;
+            }
+            int toBreak = GameInterop.BreakableHitsToBreak(__instance);
+            int left = GameInterop.BreakableHitsLeft(__instance);
+            __state = (toBreak > 1 && left > 0, left, toBreak);
+        }
+
+        private static void Postfix(Breakable __instance, (bool Valid, int PrevHitsLeft, int HitsToBreak) __state)
+        {
+            if (!__state.Valid || __instance == null || __instance.IsBroken || GameInterop.BreakableHitsLeft == null)
+                return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+
+            int newLeft = GameInterop.BreakableHitsLeft(__instance);
+            if (newLeft < __state.PrevHitsLeft && newLeft > 0)
+            {
+                int hitsDone = Mathf.Clamp(__state.HitsToBreak - newLeft, 1, 60);
+                rt.Contraptions.OnLocalContraptionTriggered(
+                    __instance, (byte)(SceneObjectAction.HitProgressBase + hitsDone));
+            }
         }
     }
 
@@ -82,6 +117,30 @@ namespace BetterTogether.Bridge.Patches
         }
     }
 
+    [HarmonyPatch(typeof(SuspendedPlatformCut), nameof(SuspendedPlatformCut.Cut))]
+    internal static class SuspendedPlatformCutSyncPatch
+    {
+        private static void Prefix(SuspendedPlatformCut __instance, out bool __state)
+        {
+            __state = __instance != null &&
+                      GameInterop.SuspendedCutActivated != null &&
+                      !GameInterop.SuspendedCutActivated(__instance);
+        }
+
+        private static void Postfix(SuspendedPlatformCut __instance, bool __state)
+        {
+            if (!__state || __instance == null ||
+                GameInterop.SuspendedCutActivated == null ||
+                !GameInterop.SuspendedCutActivated(__instance))
+            {
+                return;
+            }
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Break);
+        }
+    }
+
     [HarmonyPatch(typeof(Lever), nameof(Lever.Hit))]
     internal static class LeverSyncPatch
     {
@@ -116,20 +175,116 @@ namespace BetterTogether.Bridge.Patches
         }
     }
 
-    [HarmonyPatch(typeof(Gate), nameof(Gate.Open))]
-    internal static class GateOpenSyncPatch
+    [HarmonyPatch(typeof(BridgeLever), "OnTriggerEnter2D")]
+    internal static class BridgeLeverSyncPatch
     {
-        private static void Prefix(Gate __instance, out bool __state)
+        private static void Prefix(BridgeLever __instance, out bool __state)
         {
-            __state = __instance != null && GameInterop.GateActivated != null && !GameInterop.GateActivated(__instance);
+            __state = __instance != null &&
+                      GameInterop.BridgeLeverActivated != null &&
+                      !GameInterop.BridgeLeverActivated(__instance);
         }
 
-        private static void Postfix(Gate __instance, bool __state)
+        private static void Postfix(BridgeLever __instance, bool __state)
         {
-            if (!__state || __instance == null || GameInterop.GateActivated == null || !GameInterop.GateActivated(__instance)) return;
+            if (!__state || __instance == null ||
+                GameInterop.BridgeLeverActivated == null ||
+                !GameInterop.BridgeLeverActivated(__instance))
+            {
+                return;
+            }
             var rt = BridgeRuntime.Instance;
             if (rt == null || !rt.Session.IsActive) return;
             rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Open);
+        }
+    }
+
+    [HarmonyPatch(typeof(HarpoonRingSlideLock), nameof(HarpoonRingSlideLock.HeroOnRing))]
+    internal static class HarpoonRingSlideLockSyncPatch
+    {
+        private static void Prefix(HarpoonRingSlideLock __instance, out bool __state)
+        {
+            __state = __instance != null &&
+                      (GameInterop.HarpoonRingIsComplete == null || !GameInterop.HarpoonRingIsComplete(__instance));
+        }
+
+        private static void Postfix(HarpoonRingSlideLock __instance, bool __state)
+        {
+            if (!__state || __instance == null) return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Open);
+        }
+    }
+
+    /// <summary>
+    /// Automatically hooks `Open()` across all shared `UnlockablePropBase` door/gate/platform/crane/bench
+    /// subclasses (`Gate`, `TimelineGate`, `MovePlatform`, `ExtenderPlatsController`, `CogEnergyTimeline`,
+    /// `BounceBalloonCrane`, `BellBench`) while excluding personal pogo `BounceBalloon`.
+    /// </summary>
+    [HarmonyPatch]
+    internal static class UnlockablePropOpenSyncPatch
+    {
+        private static IEnumerable<MethodBase> TargetMethods()
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            Assembly asm = typeof(UnlockablePropBase).Assembly;
+            foreach (Type t in asm.GetTypes())
+            {
+                if (t == null || t.IsAbstract || !typeof(UnlockablePropBase).IsAssignableFrom(t))
+                    continue;
+                if (t == typeof(BounceBalloon))
+                    continue;
+                MethodInfo? mi = t.GetMethod(nameof(UnlockablePropBase.Open), flags, null, Type.EmptyTypes, null);
+                if (mi != null)
+                    yield return mi;
+            }
+        }
+
+        private static void Prefix(UnlockablePropBase __instance, out bool __state)
+        {
+            if (__instance == null)
+            {
+                __state = false;
+                return;
+            }
+            if (__instance is Gate gate && GameInterop.GateActivated != null)
+            {
+                __state = !GameInterop.GateActivated(gate);
+                return;
+            }
+            __state = true;
+        }
+
+        private static void Postfix(UnlockablePropBase __instance, bool __state)
+        {
+            if (!__state || __instance == null) return;
+            if (__instance is Gate gate && GameInterop.GateActivated != null && !GameInterop.GateActivated(gate))
+                return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Open);
+        }
+    }
+
+    [HarmonyPatch(typeof(Trapdoor), "InternalOpenDoor", new[] { typeof(int), typeof(bool) })]
+    internal static class TrapdoorOpenSyncPatch
+    {
+        private static void Prefix(Trapdoor __instance, out bool __state)
+        {
+            __state = __instance != null &&
+                      (GameInterop.TrapdoorIsOpen == null || !GameInterop.TrapdoorIsOpen(__instance));
+        }
+
+        private static void Postfix(Trapdoor __instance, int direction, bool __state)
+        {
+            if (!__state || __instance == null) return;
+            if (GameInterop.TrapdoorIsOpen != null && !GameInterop.TrapdoorIsOpen(__instance))
+                return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            byte act = direction < 0 ? SceneObjectAction.OpenNegative : SceneObjectAction.Open;
+            rt.Contraptions.OnLocalContraptionTriggered(__instance, act);
         }
     }
 
@@ -162,72 +317,33 @@ namespace BetterTogether.Bridge.Patches
         }
     }
 
-    [HarmonyPatch(typeof(Breakable), nameof(Breakable.Hit))]
-    internal static class BreakableHitProgressSyncPatch
+    [HarmonyPatch(typeof(TempPressurePlate), "Activate")]
+    internal static class TempPressurePlateSyncPatch
     {
-        private static void Prefix(Breakable __instance, out (bool Valid, int PrevHitsLeft, int HitsToBreak) __state)
-        {
-            if (__instance == null || __instance.IsBroken ||
-                GameInterop.BreakableHitsLeft == null || GameInterop.BreakableHitsToBreak == null)
-            {
-                __state = default;
-                return;
-            }
-            int toBreak = GameInterop.BreakableHitsToBreak(__instance);
-            int left = GameInterop.BreakableHitsLeft(__instance);
-            __state = (toBreak > 1 && left > 0, left, toBreak);
-        }
-
-        private static void Postfix(Breakable __instance, (bool Valid, int PrevHitsLeft, int HitsToBreak) __state)
-        {
-            if (!__state.Valid || __instance == null || __instance.IsBroken || GameInterop.BreakableHitsLeft == null)
-                return;
-            var rt = BridgeRuntime.Instance;
-            if (rt == null || !rt.Session.IsActive) return;
-
-            int newLeft = GameInterop.BreakableHitsLeft(__instance);
-            if (newLeft < __state.PrevHitsLeft && newLeft > 0)
-            {
-                int hitsDone = Mathf.Clamp(__state.HitsToBreak - newLeft, 1, 60);
-                rt.Contraptions.OnLocalContraptionTriggered(
-                    __instance, (byte)(SceneObjectAction.HitProgressBase + hitsDone));
-            }
-        }
-    }
-
-    [HarmonyPatch(typeof(SuspendedPlatformCut), nameof(SuspendedPlatformCut.Cut))]
-    internal static class SuspendedPlatformCutSyncPatch
-    {
-        private static void Prefix(SuspendedPlatformCut __instance, out bool __state)
-        {
-            __state = __instance != null &&
-                      GameInterop.SuspendedCutActivated != null &&
-                      !GameInterop.SuspendedCutActivated(__instance);
-        }
-
-        private static void Postfix(SuspendedPlatformCut __instance, bool __state)
-        {
-            if (!__state || __instance == null ||
-                GameInterop.SuspendedCutActivated == null ||
-                !GameInterop.SuspendedCutActivated(__instance))
-            {
-                return;
-            }
-            var rt = BridgeRuntime.Instance;
-            if (rt == null || !rt.Session.IsActive) return;
-            rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Break);
-        }
-    }
-
-    [HarmonyPatch(typeof(BellBench), nameof(BellBench.Open))]
-    internal static class BellBenchOpenSyncPatch
-    {
-        private static void Postfix(BellBench __instance)
+        private static void Postfix(TempPressurePlate __instance)
         {
             if (__instance == null) return;
             var rt = BridgeRuntime.Instance;
             if (rt == null || !rt.Session.IsActive) return;
-            rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Open);
+            rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Activate);
+        }
+    }
+
+    [HarmonyPatch(typeof(WeaverLiftButton), "OnHit")]
+    internal static class WeaverLiftButtonSyncPatch
+    {
+        private static void Prefix(WeaverLiftButton __instance, out bool __state)
+        {
+            __state = __instance != null &&
+                      (GameInterop.WeaverLiftButtonIsActive == null || !GameInterop.WeaverLiftButtonIsActive(__instance));
+        }
+
+        private static void Postfix(WeaverLiftButton __instance, bool __state)
+        {
+            if (!__state || __instance == null) return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Activate);
         }
     }
 }

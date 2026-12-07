@@ -16,6 +16,7 @@ namespace BetterTogether.Bridge.Sync
         public const byte Break = 0;
         public const byte Activate = 1;
         public const byte Open = 2;
+        public const byte OpenNegative = 3;
         public const byte HitProgressBase = 100;
         public const byte HitProgressMaxCount = 60;
     }
@@ -93,6 +94,7 @@ namespace BetterTogether.Bridge.Sync
         private readonly Dictionary<string, List<PersistentIntItem>> _persistentInts = new Dictionary<string, List<PersistentIntItem>>(32);
         private readonly List<Lever> _levers = new List<Lever>(16);
         private readonly List<Lever_tk2d> _leversTk2d = new List<Lever_tk2d>(16);
+        private readonly List<BridgeLever> _bridgeLevers = new List<BridgeLever>(8);
         private readonly List<PersistentPressurePlate> _plates = new List<PersistentPressurePlate>(16);
         private readonly Dictionary<string, float> _lastTriggerByKey = new Dictionary<string, float>(32);
         private readonly List<PendingRemoteTrigger> _pendingTriggers = new List<PendingRemoteTrigger>(8);
@@ -115,6 +117,7 @@ namespace BetterTogether.Bridge.Sync
             _persistentInts.Clear();
             _levers.Clear();
             _leversTk2d.Clear();
+            _bridgeLevers.Clear();
             _plates.Clear();
             _lastTriggerByKey.Clear();
             _pendingTriggers.Clear();
@@ -505,6 +508,14 @@ namespace BetterTogether.Bridge.Sync
                 if (string.Equals(GameInterop.PlatePdBool(p), fieldName, StringComparison.Ordinal))
                     ActivatePressurePlate(p);
             }
+
+            for (int i = 0; i < _bridgeLevers.Count; i++)
+            {
+                var bl = _bridgeLevers[i];
+                if (bl == null) continue;
+                if (string.Equals(bl.playerDataBool, fieldName, StringComparison.Ordinal))
+                    ApplyBridgeLever(bl);
+            }
         }
 
         private bool ApplyContraptionAction(GameObject target, byte action)
@@ -606,8 +617,49 @@ namespace BetterTogether.Bridge.Sync
                 return true;
             }
 
+            var tempPlate = target.GetComponent<TempPressurePlate>();
+            if (tempPlate != null)
+            {
+                ActivateTempPressurePlate(tempPlate);
+                return true;
+            }
+
+            var bridgeLever = target.GetComponent<BridgeLever>();
+            if (bridgeLever != null)
+            {
+                ApplyBridgeLever(bridgeLever);
+                return true;
+            }
+
+            var harpoonRing = target.GetComponent<HarpoonRingSlideLock>();
+            if (harpoonRing != null)
+            {
+                if (GameInterop.HarpoonRingIsComplete == null || !GameInterop.HarpoonRingIsComplete(harpoonRing))
+                    harpoonRing.HeroOnRing();
+                return true;
+            }
+
+            var trapdoor = target.GetComponent<Trapdoor>();
+            if (trapdoor != null)
+            {
+                if (GameInterop.TrapdoorIsOpen == null || !GameInterop.TrapdoorIsOpen(trapdoor))
+                    trapdoor.OpenDoor(action == SceneObjectAction.OpenNegative ? -1 : 1);
+                return true;
+            }
+
+            var weaverBtn = target.GetComponent<WeaverLiftButton>();
+            if (weaverBtn != null)
+            {
+                if ((GameInterop.WeaverLiftButtonIsActive == null || !GameInterop.WeaverLiftButtonIsActive(weaverBtn)) &&
+                    GameInterop.WeaverLiftButtonOnHit != null)
+                {
+                    GameInterop.WeaverLiftButtonOnHit(weaverBtn);
+                }
+                return true;
+            }
+
             var unlockable = target.GetComponent<UnlockablePropBase>();
-            if (unlockable != null)
+            if (unlockable != null && unlockable is not BounceBalloon)
             {
                 unlockable.Open();
                 return true;
@@ -742,6 +794,10 @@ namespace BetterTogether.Bridge.Sync
             if (go.GetComponent<Breakable>() != null ||
                 go.GetComponent<Lever>() != null ||
                 go.GetComponent<Lever_tk2d>() != null ||
+                go.GetComponent<BridgeLever>() != null ||
+                go.GetComponent<HarpoonRingSlideLock>() != null ||
+                go.GetComponent<Trapdoor>() != null ||
+                go.GetComponent<WeaverLiftButton>() != null ||
                 go.GetComponent<UnlockablePropBase>() != null ||
                 go.GetComponent<BattleScene>() != null)
             {
@@ -1078,6 +1134,35 @@ namespace BetterTogether.Bridge.Sync
             }
         }
 
+        private static void ActivateTempPressurePlate(TempPressurePlate plate)
+        {
+            if (GameInterop.TempPlateIsActivated != null && GameInterop.TempPlateIsActivated(plate))
+                return;
+            if (GameInterop.PressurePlateStartDrop != null)
+            {
+                try { GameInterop.PressurePlateStartDrop(plate, true); } catch { }
+            }
+        }
+
+        private static void ApplyBridgeLever(BridgeLever lever)
+        {
+            if (GameInterop.BridgeLeverActivated != null)
+            {
+                if (GameInterop.BridgeLeverActivated(lever)) return;
+                GameInterop.BridgeLeverActivated(lever) = true;
+            }
+            if (GameInterop.BridgeLeverOpenBridge != null)
+            {
+                try
+                {
+                    var routine = GameInterop.BridgeLeverOpenBridge(lever);
+                    if (routine != null)
+                        lever.StartCoroutine(routine);
+                }
+                catch { }
+            }
+        }
+
         private static void TryPokePersistentFsm(PersistentBoolItem pbi)
         {
             PlayMakerFSM? fsm = GameInterop.PersistentBoolFsm != null ? GameInterop.PersistentBoolFsm(pbi) : null;
@@ -1138,6 +1223,21 @@ namespace BetterTogether.Bridge.Sync
                 var p = GameInterop.PlatePersistent(pp);
                 if (p != null) return p;
             }
+            else if (comp is HarpoonRingSlideLock hr && GameInterop.HarpoonRingPersistent != null)
+            {
+                var p = GameInterop.HarpoonRingPersistent(hr);
+                if (p != null) return p;
+            }
+            else if (comp is Trapdoor td && GameInterop.TrapdoorPersistent != null)
+            {
+                var p = GameInterop.TrapdoorPersistent(td);
+                if (p != null) return p;
+            }
+            else if (comp is WeaverLiftButton wlb && GameInterop.WeaverLiftButtonPersistent != null)
+            {
+                var p = GameInterop.WeaverLiftButtonPersistent(wlb);
+                if (p != null) return p;
+            }
             return comp.GetComponent<PersistentBoolItem>();
         }
 
@@ -1156,8 +1256,21 @@ namespace BetterTogether.Bridge.Sync
             IndexComponents<BreakablePole>(sceneName);
             IndexComponents<BreakablePoleSimple>(sceneName);
             IndexComponents<SuspendedPlatformCut>(sceneName);
+            IndexComponents<HarpoonRingSlideLock>(sceneName);
+            IndexComponents<TempPressurePlate>(sceneName);
+            IndexComponents<Trapdoor>(sceneName);
+            IndexComponents<WeaverLiftButton>(sceneName);
             IndexComponents<UnlockablePropBase>(sceneName);
             IndexComponents<PersistentActivator>(sceneName);
+
+            var bridgeLevers = UnityEngine.Object.FindObjectsByType<BridgeLever>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+            for (int i = 0; i < bridgeLevers.Length; i++)
+            {
+                var bl = bridgeLevers[i];
+                if (bl == null || !IsInScene(bl.gameObject, sceneName)) continue;
+                _bridgeLevers.Add(bl);
+                RegisterObjectKeys(bl.gameObject);
+            }
 
             // Index pure PlayMakerFSM contraptions carrying `Activated` (e.g. prologue `Moss Vine Cluster`,
             // multi-hit breakable walls, thread barriers) WITHOUT touching `FsmState.Actions`!

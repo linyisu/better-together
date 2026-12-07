@@ -101,6 +101,33 @@ namespace BetterTogether.Bridge.Interop
         public static readonly Action<PersistentPressurePlate>? PlateActivate =
             CompileVoidMethod<PersistentPressurePlate>("Activate");
 
+        public static readonly AccessTools.FieldRef<TempPressurePlate, bool>? TempPlateIsActivated =
+            TryFieldRef<TempPressurePlate, bool>("isActivated");
+        public static readonly Action<PressurePlateBase, bool>? PressurePlateStartDrop =
+            CompileBoolMethod<PressurePlateBase>("StartDrop");
+
+        public static readonly AccessTools.FieldRef<BridgeLever, bool>? BridgeLeverActivated =
+            TryFieldRef<BridgeLever, bool>("activated");
+        public static readonly Func<BridgeLever, System.Collections.IEnumerator?>? BridgeLeverOpenBridge =
+            CompileEnumeratorMethod<BridgeLever>("OpenBridge");
+
+        public static readonly AccessTools.FieldRef<HarpoonRingSlideLock, bool>? HarpoonRingIsComplete =
+            TryFieldRef<HarpoonRingSlideLock, bool>("isComplete");
+        public static readonly AccessTools.FieldRef<HarpoonRingSlideLock, PersistentBoolItem?>? HarpoonRingPersistent =
+            TryFieldRef<HarpoonRingSlideLock, PersistentBoolItem?>("persistent");
+
+        public static readonly AccessTools.FieldRef<Trapdoor, bool>? TrapdoorIsOpen =
+            TryFieldRef<Trapdoor, bool>("isOpen");
+        public static readonly AccessTools.FieldRef<Trapdoor, PersistentBoolItem?>? TrapdoorPersistent =
+            TryFieldRef<Trapdoor, PersistentBoolItem?>("persistent");
+
+        public static readonly AccessTools.FieldRef<WeaverLiftButton, bool>? WeaverLiftButtonIsActive =
+            TryFieldRef<WeaverLiftButton, bool>("isActive");
+        public static readonly AccessTools.FieldRef<WeaverLiftButton, PersistentBoolItem?>? WeaverLiftButtonPersistent =
+            TryFieldRef<WeaverLiftButton, PersistentBoolItem?>("persistent");
+        public static readonly Action<WeaverLiftButton>? WeaverLiftButtonOnHit =
+            CompileVoidMethod<WeaverLiftButton>("OnHit");
+
         public static readonly AccessTools.FieldRef<PersistentItem<bool>, PlayMakerFSM?>? PersistentBoolFsm =
             TryFieldRef<PersistentItem<bool>, PlayMakerFSM?>("fsm");
         public static readonly AccessTools.FieldRef<PersistentItem<bool>, bool>? PersistentBoolStarted =
@@ -165,6 +192,39 @@ namespace BetterTogether.Bridge.Interop
                 var inst = Expression.Parameter(typeof(T), "inst");
                 var call = Expression.Call(inst, mi);
                 return Expression.Lambda<Action<T>>(call, inst).Compile();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static Action<T, bool>? CompileBoolMethod<T>(string methodName) where T : class
+        {
+            try
+            {
+                MethodInfo? mi = typeof(T).GetMethod(methodName, AnyInstance, null, new[] { typeof(bool) }, null);
+                if (mi == null) return null;
+                var inst = Expression.Parameter(typeof(T), "inst");
+                var arg = Expression.Parameter(typeof(bool), "arg");
+                var call = Expression.Call(inst, mi, arg);
+                return Expression.Lambda<Action<T, bool>>(call, inst, arg).Compile();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static Func<T, System.Collections.IEnumerator?>? CompileEnumeratorMethod<T>(string methodName) where T : class
+        {
+            try
+            {
+                MethodInfo? mi = typeof(T).GetMethod(methodName, AnyInstance, null, Type.EmptyTypes, null);
+                if (mi == null || !typeof(System.Collections.IEnumerator).IsAssignableFrom(mi.ReturnType)) return null;
+                var inst = Expression.Parameter(typeof(T), "inst");
+                var call = Expression.Convert(Expression.Call(inst, mi), typeof(System.Collections.IEnumerator));
+                return Expression.Lambda<Func<T, System.Collections.IEnumerator?>>(call, inst).Compile();
             }
             catch
             {

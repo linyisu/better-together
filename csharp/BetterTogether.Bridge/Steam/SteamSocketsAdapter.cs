@@ -65,6 +65,12 @@ namespace BetterTogether.Bridge.Steam
         {
             try
             {
+                if (string.Equals(Environment.GetEnvironmentVariable("BT_DISABLE_STEAM"), "1", StringComparison.Ordinal))
+                {
+                    IsSteamAvailable = false;
+                    return;
+                }
+
                 if (!SteamAPI.IsSteamRunning())
                 {
                     IsSteamAvailable = false;

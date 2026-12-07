@@ -17,7 +17,11 @@ namespace BetterTogether.Bridge
 
         private void Awake()
         {
-            var cfg = new BridgeConfig(Config);
+            string? customCfgPath = Environment.GetEnvironmentVariable("BT_CONFIG_FILE");
+            var cfgFile = !string.IsNullOrWhiteSpace(customCfgPath)
+                ? new BepInEx.Configuration.ConfigFile(customCfgPath, saveOnInit: true)
+                : Config;
+            var cfg = new BridgeConfig(cfgFile);
 
             var root = new GameObject("BetterTogether_Runtime");
             DontDestroyOnLoad(root);

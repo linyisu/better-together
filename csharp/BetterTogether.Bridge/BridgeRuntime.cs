@@ -19,6 +19,12 @@ namespace BetterTogether.Bridge
     /// </summary>
     public sealed class BridgeRuntime : MonoBehaviour
     {
+        private bool _savedOriginalRunInBackground;
+        private bool _originalRunInBackground;
+        private bool _forcingRunInBackground;
+        private readonly bool _envForceRunInBackground =
+            string.Equals(Environment.GetEnvironmentVariable("BT_RUN_IN_BACKGROUND"), "1", StringComparison.Ordinal);
+
         public static BridgeRuntime? Instance { get; private set; }
 
         public BridgeConfig Config { get; private set; } = null!;
@@ -507,6 +513,27 @@ namespace BetterTogether.Bridge
 
         private void Update()
         {
+            // Keep Silksong running at full tick rate when unfocused during active multiplayer
+            // (prevents unfocused SceneOwner dropping to ~1.5 FPS when alt-tabbed or running two local instances!)
+            bool wantBackground = Session.IsActive || _envForceRunInBackground;
+            if (wantBackground)
+            {
+                if (!_savedOriginalRunInBackground)
+                {
+                    _originalRunInBackground = Application.runInBackground;
+                    _savedOriginalRunInBackground = true;
+                }
+                if (!Application.runInBackground)
+                    Application.runInBackground = true;
+                _forcingRunInBackground = true;
+            }
+            else if (_forcingRunInBackground)
+            {
+                _forcingRunInBackground = false;
+                if (_savedOriginalRunInBackground)
+                    Application.runInBackground = _originalRunInBackground;
+            }
+
             // -1. Flush Rust-side log lines that arrived since the last frame (thread hand-off)
             int drained = 0;
             while (drained < 64 && _rustLogQueue.TryDequeue(out var entry))
