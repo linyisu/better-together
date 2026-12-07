@@ -13,6 +13,25 @@ namespace BetterTogether.Bridge.Sync
     /// </summary>
     public sealed class PlayerSyncBridge
     {
+        private const float MaxContinuousMoveSpeed = 80f;
+        private const float StopRepeatDurationSec = 0.15f;
+        private const float MotionIdleHeartbeatSec = 0.5f;
+        private const float MoveEpsilonSq = 0.000025f;
+        private const int TrailCapacity = 4;
+
+        private struct TrailSample
+        {
+            public Vector2 Pos;
+            public float Time;
+        }
+
+        private sealed class ActiveSubAnimState
+        {
+            public tk2dSpriteAnimator? Animator;
+            public string LastClip = string.Empty;
+            public int LastFrame = -1;
+        }
+
         private readonly BridgeRuntime _runtime;
         private HeroController? _cachedHero;
         private Rigidbody2D? _cachedRb;
@@ -24,20 +43,25 @@ namespace BetterTogether.Bridge.Sync
         private Vector2 _lastSentPos;
         private float _lastSentScaleX;
         private float _lastMotionForceTime = -10f;
+        private float _stopRepeatUntil;
         private float _localFlashTimer;
         private Color _localBaseColor = Color.white;
+
+        private readonly TrailSample[] _trail = new TrailSample[TrailCapacity];
+        private int _trailCount;
+        private int _trailHead;
 
         private readonly Dictionary<ParticleSystem, bool> _trackedParticles = new Dictionary<ParticleSystem, bool>(16);
         private readonly List<(ParticleSystem ps, string path)> _trackedParticleList = new List<(ParticleSystem, string)>(16);
         private readonly Dictionary<uint, float> _avatarRetryAfter = new Dictionary<uint, float>(8);
+        private readonly Dictionary<string, ActiveSubAnimState> _activeSubAnims = new Dictionary<string, ActiveSubAnimState>(16);
+        private readonly List<string> _endedSubAnims = new List<string>(8);
 
         // Same-frame deduplication for PlayMaker actions like Tk2dPlayAnimationWait (Play + PlayFromFrame(0))
         private int _lastMainAnimFrameCount = -1;
         private string _lastMainAnimClip = string.Empty;
         private int _lastMainAnimStartFrame = -1;
         private float _lastMainAnimFps;
-        private int _lastSubAnimFrameCount = -1;
-        private string _lastSubAnimKey = string.Empty;
 
         public HeroController? LocalHero => _cachedHero;
 
@@ -51,18 +75,21 @@ namespace BetterTogether.Bridge.Sync
             _lastSceneName = string.Empty;
             _motionSeq = 0;
             _lastMotionForceTime = -10f;
+            _stopRepeatUntil = 0f;
+            _trailCount = 0;
+            _trailHead = 0;
             _cachedHero = null;
             _cachedRb = null;
             _cachedHeroSprite = null;
             _trackedParticles.Clear();
             _trackedParticleList.Clear();
             _avatarRetryAfter.Clear();
+            _activeSubAnims.Clear();
+            _endedSubAnims.Clear();
             _lastMainAnimFrameCount = -1;
             _lastMainAnimClip = string.Empty;
             _lastMainAnimStartFrame = -1;
             _lastMainAnimFps = 0f;
-            _lastSubAnimFrameCount = -1;
-            _lastSubAnimKey = string.Empty;
         }
 
         public void ForceSendCurrentScene()
@@ -117,15 +144,32 @@ namespace BetterTogether.Bridge.Sync
             {
                 _lastMotionSentTime = now;
                 Vector3 pos = _cachedHero.transform.position;
-                Vector2 vel = _cachedRb != null ? _cachedRb.linearVelocity : Vector2.zero;
-                float scaleX = _cachedHero.transform.localScale.x < 0f ? -1f : 1f;
+                Vector2 pos2 = new Vector2(pos.x, pos.y);
+                RecordTrailSample(pos2, now);
 
-                float dx = pos.x - _lastSentPos.x;
-                float dy = pos.y - _lastSentPos.y;
-                bool moved = (dx * dx + dy * dy) > 0.000025f || vel.sqrMagnitude > 0.0001f || scaleX != _lastSentScaleX;
-                if (moved || (now - _lastMotionForceTime) >= 0.5f)
+                // Compute velocity from position trail (captures moving platforms, FSM SetPosition2D, etc.)
+                Vector2 vel = SampleVelocityFromTrail();
+                if (vel.sqrMagnitude <= 0.0001f && _cachedRb != null)
                 {
-                    _lastSentPos = new Vector2(pos.x, pos.y);
+                    Vector2 rbVel = _cachedRb.linearVelocity;
+                    if (rbVel.sqrMagnitude <= MaxContinuousMoveSpeed * MaxContinuousMoveSpeed)
+                        vel = rbVel;
+                }
+
+                float scaleX = _cachedHero.transform.localScale.x < 0f ? -1f : 1f;
+                float dx = pos2.x - _lastSentPos.x;
+                float dy = pos2.y - _lastSentPos.y;
+                bool moved = (dx * dx + dy * dy) > MoveEpsilonSq || vel.sqrMagnitude > 0.0001f || scaleX != _lastSentScaleX;
+
+                if (moved)
+                {
+                    _stopRepeatUntil = now + StopRepeatDurationSec;
+                }
+
+                bool shouldSend = moved || now < _stopRepeatUntil || (now - _lastMotionForceTime) >= MotionIdleHeartbeatSec;
+                if (shouldSend)
+                {
+                    _lastSentPos = pos2;
                     _lastSentScaleX = scaleX;
                     _lastMotionForceTime = now;
 
@@ -136,13 +180,39 @@ namespace BetterTogether.Bridge.Sync
                         Snapshot = new MotionSnapshot
                         {
                             Seq = ++_motionSeq,
-                            TimestampMs = (uint)(Time.unscaledTime * 1000f),
-                            X = pos.x,
-                            Y = pos.y,
+                            TimestampMs = (uint)(now * 1000f),
+                            X = pos2.x,
+                            Y = pos2.y,
                             Vx = vel.x,
                             Vy = vel.y,
                             ScaleX = scaleX,
                         },
+                    });
+                }
+            }
+
+            // 1b. Emit explicit stop notifications for sub-animations that disabled/finished
+            if (_activeSubAnims.Count > 0)
+            {
+                _endedSubAnims.Clear();
+                foreach (var kv in _activeSubAnims)
+                {
+                    var anim = kv.Value.Animator;
+                    if (anim == null || !anim.gameObject.activeInHierarchy || !anim.Playing)
+                        _endedSubAnims.Add(kv.Key);
+                }
+                for (int i = 0; i < _endedSubAnims.Count; i++)
+                {
+                    string rel = _endedSubAnims[i];
+                    _activeSubAnims.Remove(rel);
+                    _runtime.EnqueueEvent(new BridgeEvent
+                    {
+                        Kind = BridgeEventKind.LocalPlayerSubAnim,
+                        SceneId = _runtime.Session.CurrentSceneId,
+                        TextA = rel,
+                        TextB = string.Empty,
+                        BoolA = false,
+                        FloatA = 0f,
                     });
                 }
             }
@@ -245,11 +315,19 @@ namespace BetterTogether.Bridge.Sync
             if (string.IsNullOrEmpty(relPath)) return;
 
             int fc = Time.frameCount;
-            string dedupeKey = relPath + "|" + clipName;
-            if (fc == _lastSubAnimFrameCount && dedupeKey == _lastSubAnimKey)
+            if (!_activeSubAnims.TryGetValue(relPath, out var state))
+            {
+                state = new ActiveSubAnimState
+                {
+                    Animator = animTransform.GetComponent<tk2dSpriteAnimator>(),
+                };
+                _activeSubAnims[relPath] = state;
+            }
+
+            if (state.LastFrame == fc && state.LastClip == clipName)
                 return;
-            _lastSubAnimFrameCount = fc;
-            _lastSubAnimKey = dedupeKey;
+            state.LastFrame = fc;
+            state.LastClip = clipName;
 
             _runtime.EnqueueEvent(new BridgeEvent
             {
@@ -260,6 +338,29 @@ namespace BetterTogether.Bridge.Sync
                 BoolA = true,
                 FloatA = durationSec,
             });
+        }
+
+        private void RecordTrailSample(Vector2 pos, float time)
+        {
+            _trail[_trailHead] = new TrailSample { Pos = pos, Time = time };
+            _trailHead = (_trailHead + 1) % TrailCapacity;
+            if (_trailCount < TrailCapacity) _trailCount++;
+        }
+
+        private Vector2 SampleVelocityFromTrail()
+        {
+            if (_trailCount < 2) return Vector2.zero;
+            int newestIdx = (_trailHead - 1 + TrailCapacity) % TrailCapacity;
+            int oldestIdx = _trailCount == TrailCapacity ? _trailHead : 0;
+            TrailSample newest = _trail[newestIdx];
+            TrailSample oldest = _trail[oldestIdx];
+            float dt = newest.Time - oldest.Time;
+            if (dt <= 0.001f) return Vector2.zero;
+
+            Vector2 vel = (newest.Pos - oldest.Pos) / dt;
+            if (vel.sqrMagnitude > MaxContinuousMoveSpeed * MaxContinuousMoveSpeed)
+                return Vector2.zero; // Teleport: zero velocity so interpolator doesn't overshoot
+            return vel;
         }
 
         public void ApplyLocalCloakHue()
@@ -430,17 +531,7 @@ namespace BetterTogether.Bridge.Sync
             try
             {
                 string id = PlayerData.instance != null ? PlayerData.instance.CurrentCrestID : string.Empty;
-                return id switch
-                {
-                    "Hunter_v3" or "Hunter_v2" or "Hunter" => ToolCrestId.HunterV3,
-                    "Reaper" => ToolCrestId.Reaper,
-                    "Wanderer" => ToolCrestId.Wanderer,
-                    "Warrior" => ToolCrestId.Warrior,
-                    "Witch" => ToolCrestId.Witch,
-                    "Toolmaster" => ToolCrestId.Toolmaster,
-                    "Spell" => ToolCrestId.Spell,
-                    _ => ToolCrestId.Unknown,
-                };
+                return CrestCatalog.FromName(id);
             }
             catch
             {

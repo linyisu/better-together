@@ -522,7 +522,10 @@ namespace BetterTogether.Bridge.Sync
                 // Immediately refresh live doors/vines/levers/gates already loaded in the current scene!
                 _runtime.Contraptions.ApplyRemoteWorldFlag(flag);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                _runtime.Log.LogDebug($"HandleRemoteWorldFlag({flag.Kind}:{flag.Key}) failed: {ex.Message}");
+            }
             finally
             {
                 _suppressFlagEmit = false;

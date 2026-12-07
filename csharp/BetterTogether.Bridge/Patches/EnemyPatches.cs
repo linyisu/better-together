@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq.Expressions;
 using System.Reflection;
+using BetterTogether.Bridge.Interop;
 using BetterTogether.Bridge.Sync;
 using GlobalEnums;
 using HarmonyLib;
@@ -154,8 +155,9 @@ namespace BetterTogether.Bridge.Patches
         private static void Postfix(BattleScene __instance)
         {
             var rt = BridgeRuntime.Instance;
-            if (rt == null || !rt.Session.IsActive) return;
-            rt.EnemySync.OnLocalBattleWave(__instance, __instance.currentWave, completed: false);
+            if (rt == null || !rt.Session.IsActive || __instance == null) return;
+            bool completed = GameInterop.BattleCompleted != null && GameInterop.BattleCompleted(__instance);
+            rt.EnemySync.OnLocalBattleWave(__instance, __instance.currentWave, completed);
         }
     }
 

@@ -97,8 +97,12 @@ namespace BetterTogether.Bridge.Sync
         private readonly List<SubAnimEntry> _subAnimList = new List<SubAnimEntry>(32);
 
         private GameObject? _sparHitboxGo;
+        private Collider2D? _sparCollider;
         private GameObject? _nameplateGo;
         private Material? _nameplateMatInstance;
+        private float _nameplateY = 1.65f;
+        private float _lastNameplateRetryTime = -10f;
+        private float _lastAppliedHueShift;
         private float _flashTimer;
         private Color _baseSpriteColor = new Color(0.95f, 0.97f, 1.0f, 0.96f);
 
@@ -182,6 +186,7 @@ namespace BetterTogether.Bridge.Sync
             CacheCrestLibraries(templateHero);
             CloneVisualSubtree(templateHero.transform);
             BuildSparringHitbox(templateHero);
+            IgnoreCollisionWithHero(templateHero);
             BuildNativeTmpNameplate(templateHero);
             SetVisible(false);
         }
@@ -214,6 +219,7 @@ namespace BetterTogether.Bridge.Sync
 
         public void ApplyCloakHue(float hueShift)
         {
+            _lastAppliedHueShift = hueShift;
             ApplyCloakHueToSprite(_sprite, hueShift);
             if (_nameplateGo != null)
             {
@@ -439,6 +445,18 @@ namespace BetterTogether.Bridge.Sync
                     if (entry.Go != null) entry.Go.SetActive(false);
                 }
             }
+
+            if (_nameplateGo == null && now - _lastNameplateRetryTime >= 1.0f)
+            {
+                _lastNameplateRetryTime = now;
+                var hero = BridgeRuntime.Instance?.PlayerSync.LocalHero;
+                if (hero != null)
+                {
+                    BuildNativeTmpNameplate(hero);
+                    if (_nameplateGo != null)
+                        ApplyCloakHue(_lastAppliedHueShift);
+                }
+            }
         }
 
         private void BuildSparringHitbox(HeroController templateHero)
@@ -464,6 +482,7 @@ namespace BetterTogether.Bridge.Sync
             var col = _sparHitboxGo.AddComponent<BoxCollider2D>();
             col.isTrigger = true;
             col.size = boxSize;
+            _sparCollider = col;
 
             var responder = _sparHitboxGo.AddComponent<SparringHitResponder>();
             responder.TargetPlayerId = PlayerId;
@@ -473,14 +492,31 @@ namespace BetterTogether.Bridge.Sync
             _sparHitboxGo.SetActive(sparEnabled);
         }
 
+        private void IgnoreCollisionWithHero(HeroController templateHero)
+        {
+            if (_sparCollider == null || templateHero == null) return;
+            try
+            {
+                var heroCols = templateHero.GetComponentsInChildren<Collider2D>(true);
+                for (int i = 0; i < heroCols.Length; i++)
+                {
+                    if (heroCols[i] != null)
+                        Physics2D.IgnoreCollision(_sparCollider, heroCols[i], true);
+                }
+            }
+            catch { }
+        }
+
         private void BuildNativeTmpNameplate(HeroController templateHero)
         {
             try
             {
+                if (_nameplateGo != null) return;
                 float nameplateY = 1.65f;
                 var heroBox = templateHero.GetComponent<BoxCollider2D>();
                 if (heroBox != null && heroBox.size.y > 0.2f)
                     nameplateY = heroBox.offset.y + heroBox.size.y * 0.5f + 0.85f;
+                _nameplateY = nameplateY;
 
                 ResolveGameTmpFont();
                 if (_cachedGameTmpFont != null && _cachedGameTmpMat != null)
@@ -547,12 +583,10 @@ namespace BetterTogether.Bridge.Sync
                     _nameplateGo = npGo;
                     return;
                 }
-
-                BridgeRuntime.Instance?.Log?.LogWarning("No TMP_FontAsset or UI Font found yet; skipping overhead nameplate.");
             }
             catch (Exception ex)
             {
-                BridgeRuntime.Instance?.Log?.LogWarning($"BuildNativeTmpNameplate skipped: {ex.Message}");
+                BridgeRuntime.Instance?.Log?.LogDebug($"BuildNativeTmpNameplate deferred: {ex.Message}");
             }
         }
 
@@ -882,18 +916,7 @@ namespace BetterTogether.Bridge.Sync
                 {
                     if (crest == null) continue;
                     AllDiscoveredCrests.Add(crest);
-                    string n = crest.name ?? string.Empty;
-                    ToolCrestId mapped = n switch
-                    {
-                        "Hunter_v3" or "Hunter_v2" or "Hunter" => ToolCrestId.HunterV3,
-                        "Reaper" => ToolCrestId.Reaper,
-                        "Wanderer" => ToolCrestId.Wanderer,
-                        "Warrior" => ToolCrestId.Warrior,
-                        "Witch" => ToolCrestId.Witch,
-                        "Toolmaster" => ToolCrestId.Toolmaster,
-                        "Spell" => ToolCrestId.Spell,
-                        _ => ToolCrestId.Unknown,
-                    };
+                    ToolCrestId mapped = CrestCatalog.FromName(crest.name);
                     if (mapped != ToolCrestId.Unknown && !CrestCache.ContainsKey(mapped))
                         CrestCache[mapped] = crest;
                 }

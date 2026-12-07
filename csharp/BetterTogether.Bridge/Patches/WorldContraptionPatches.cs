@@ -1,4 +1,5 @@
 using System;
+using BetterTogether.Bridge.Interop;
 using BetterTogether.Bridge.Sync;
 using HarmonyLib;
 using UnityEngine;
@@ -26,17 +27,14 @@ namespace BetterTogether.Bridge.Patches
     [HarmonyPatch(typeof(BreakableObject), "OnTriggerEnter2D")]
     internal static class BreakableObjectSyncPatch
     {
-        private static readonly AccessTools.FieldRef<BreakableObject, bool>? ActivatedRef =
-            AccessTools.FieldRefAccess<BreakableObject, bool>("activated");
-
         private static void Prefix(BreakableObject __instance, out bool __state)
         {
-            __state = __instance != null && ActivatedRef != null && !ActivatedRef(__instance);
+            __state = __instance != null && GameInterop.BreakableObjectActivated != null && !GameInterop.BreakableObjectActivated(__instance);
         }
 
         private static void Postfix(BreakableObject __instance, bool __state)
         {
-            if (!__state || __instance == null || ActivatedRef == null || !ActivatedRef(__instance)) return;
+            if (!__state || __instance == null || GameInterop.BreakableObjectActivated == null || !GameInterop.BreakableObjectActivated(__instance)) return;
             var rt = BridgeRuntime.Instance;
             if (rt == null || !rt.Session.IsActive) return;
             rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Break);
@@ -46,17 +44,14 @@ namespace BetterTogether.Bridge.Patches
     [HarmonyPatch(typeof(BreakableInfectedVine), "OnTriggerEnter2D")]
     internal static class BreakableInfectedVineSyncPatch
     {
-        private static readonly AccessTools.FieldRef<BreakableInfectedVine, bool>? ActivatedRef =
-            AccessTools.FieldRefAccess<BreakableInfectedVine, bool>("activated");
-
         private static void Prefix(BreakableInfectedVine __instance, out bool __state)
         {
-            __state = __instance != null && ActivatedRef != null && !ActivatedRef(__instance);
+            __state = __instance != null && GameInterop.BreakableVineActivated != null && !GameInterop.BreakableVineActivated(__instance);
         }
 
         private static void Postfix(BreakableInfectedVine __instance, bool __state)
         {
-            if (!__state || __instance == null || ActivatedRef == null || !ActivatedRef(__instance)) return;
+            if (!__state || __instance == null || GameInterop.BreakableVineActivated == null || !GameInterop.BreakableVineActivated(__instance)) return;
             var rt = BridgeRuntime.Instance;
             if (rt == null || !rt.Session.IsActive) return;
             rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Break);
@@ -90,17 +85,14 @@ namespace BetterTogether.Bridge.Patches
     [HarmonyPatch(typeof(Lever), nameof(Lever.Hit))]
     internal static class LeverSyncPatch
     {
-        private static readonly AccessTools.FieldRef<Lever, bool>? ActivatedRef =
-            AccessTools.FieldRefAccess<Lever, bool>("activated");
-
         private static void Prefix(Lever __instance, out bool __state)
         {
-            __state = __instance != null && ActivatedRef != null && !ActivatedRef(__instance);
+            __state = __instance != null && GameInterop.LeverActivated != null && !GameInterop.LeverActivated(__instance);
         }
 
         private static void Postfix(Lever __instance, bool __state)
         {
-            if (!__state || __instance == null || ActivatedRef == null || !ActivatedRef(__instance)) return;
+            if (!__state || __instance == null || GameInterop.LeverActivated == null || !GameInterop.LeverActivated(__instance)) return;
             var rt = BridgeRuntime.Instance;
             if (rt == null || !rt.Session.IsActive) return;
             rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Activate);
@@ -110,17 +102,14 @@ namespace BetterTogether.Bridge.Patches
     [HarmonyPatch(typeof(Lever_tk2d), nameof(Lever_tk2d.Hit))]
     internal static class LeverTk2dSyncPatch
     {
-        private static readonly AccessTools.FieldRef<Lever_tk2d, bool>? ActivatedRef =
-            AccessTools.FieldRefAccess<Lever_tk2d, bool>("activated");
-
         private static void Prefix(Lever_tk2d __instance, out bool __state)
         {
-            __state = __instance != null && ActivatedRef != null && !ActivatedRef(__instance);
+            __state = __instance != null && GameInterop.LeverTk2dActivated != null && !GameInterop.LeverTk2dActivated(__instance);
         }
 
         private static void Postfix(Lever_tk2d __instance, bool __state)
         {
-            if (!__state || __instance == null || ActivatedRef == null || !ActivatedRef(__instance)) return;
+            if (!__state || __instance == null || GameInterop.LeverTk2dActivated == null || !GameInterop.LeverTk2dActivated(__instance)) return;
             var rt = BridgeRuntime.Instance;
             if (rt == null || !rt.Session.IsActive) return;
             rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Activate);
@@ -130,17 +119,14 @@ namespace BetterTogether.Bridge.Patches
     [HarmonyPatch(typeof(Gate), nameof(Gate.Open))]
     internal static class GateOpenSyncPatch
     {
-        private static readonly AccessTools.FieldRef<Gate, bool>? ActivatedRef =
-            AccessTools.FieldRefAccess<Gate, bool>("activated");
-
         private static void Prefix(Gate __instance, out bool __state)
         {
-            __state = __instance != null && ActivatedRef != null && !ActivatedRef(__instance);
+            __state = __instance != null && GameInterop.GateActivated != null && !GameInterop.GateActivated(__instance);
         }
 
         private static void Postfix(Gate __instance, bool __state)
         {
-            if (!__state || __instance == null || ActivatedRef == null || !ActivatedRef(__instance)) return;
+            if (!__state || __instance == null || GameInterop.GateActivated == null || !GameInterop.GateActivated(__instance)) return;
             var rt = BridgeRuntime.Instance;
             if (rt == null || !rt.Session.IsActive) return;
             rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Open);
@@ -150,17 +136,14 @@ namespace BetterTogether.Bridge.Patches
     [HarmonyPatch(typeof(PersistentActivator), nameof(PersistentActivator.Activate))]
     internal static class PersistentActivatorSyncPatch
     {
-        private static readonly AccessTools.FieldRef<PersistentActivator, bool>? ActivatedRef =
-            AccessTools.FieldRefAccess<PersistentActivator, bool>("isActivated");
-
         private static void Prefix(PersistentActivator __instance, out bool __state)
         {
-            __state = __instance != null && ActivatedRef != null && !ActivatedRef(__instance);
+            __state = __instance != null && GameInterop.ActivatorIsActivated != null && !GameInterop.ActivatorIsActivated(__instance);
         }
 
         private static void Postfix(PersistentActivator __instance, bool __state)
         {
-            if (!__state || __instance == null || ActivatedRef == null || !ActivatedRef(__instance)) return;
+            if (!__state || __instance == null || GameInterop.ActivatorIsActivated == null || !GameInterop.ActivatorIsActivated(__instance)) return;
             var rt = BridgeRuntime.Instance;
             if (rt == null || !rt.Session.IsActive) return;
             rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Activate);

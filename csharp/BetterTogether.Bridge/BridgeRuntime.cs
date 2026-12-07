@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Threading.Tasks;
 using BepInEx.Logging;
+using BetterTogether.Bridge.Interop;
 using BetterTogether.Bridge.Steam;
 using BetterTogether.Bridge.Sync;
 using BetterTogether.Native;
@@ -158,6 +159,7 @@ namespace BetterTogether.Bridge
             OffscreenIndicators = new OffscreenIndicatorOverlay(this);
 
             EnsureEngineCreated(config.PreferredBackend.Value);
+            GameInterop.LogMissingBindings(log);
         }
 
         public void EnqueueEvent(in BridgeEvent ev)
@@ -400,8 +402,8 @@ namespace BetterTogether.Bridge
                     {
                         Engine.PushEvents(_outboundEvents);
                         _outboundEvents.Clear();
-                        SteamAdapter.Tick(Engine);
                         Engine.Tick((ulong)_clock.ElapsedMilliseconds, _inboundCommands);
+                        SteamAdapter.Tick(Engine);
                         _inboundCommands.Clear();
                     }
                 }
@@ -482,6 +484,15 @@ namespace BetterTogether.Bridge
             OffscreenIndicators.Reset();
         }
 
+        private void ResetTransientSyncSubsystems()
+        {
+            VfxSync.Reset();
+            EnemySync.Reset();
+            Contraptions.Reset();
+            AudioAndMap.Reset();
+            OffscreenIndicators.Reset();
+        }
+
         private void Update()
         {
             // -1. Flush Rust-side log lines that arrived since the last frame (thread hand-off)
@@ -504,7 +515,10 @@ namespace BetterTogether.Bridge
             if (_pendingHostTask != null)
             {
                 if (!_pendingHostTask.IsCompleted)
+                {
+                    SteamAdapter.Tick(null);
                     return;
+                }
 
                 Task<string> completed = _pendingHostTask;
                 NativeEngine? hostEng = _pendingHostEngine;
@@ -731,8 +745,7 @@ namespace BetterTogether.Bridge
                     Session.ConnectionState = ConnectionState.Connected;
                     Session.StatusNotice = string.Empty;
                     Session.ClearRemotePeers();
-                    VfxSync.Reset();
-                    AudioAndMap.Reset();
+                    ResetTransientSyncSubsystems();
                     if (cmd.Peers != null)
                     {
                         for (int i = 0; i < cmd.Peers.Count; i++)
@@ -769,8 +782,7 @@ namespace BetterTogether.Bridge
                     {
                         Session.StatusNotice = reason;
                         Session.ClearRemotePeers();
-                        VfxSync.Reset();
-                        AudioAndMap.Reset();
+                        ResetTransientSyncSubsystems();
                         return true;
                     }
 

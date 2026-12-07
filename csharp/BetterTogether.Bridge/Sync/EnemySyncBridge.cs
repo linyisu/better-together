@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Text;
+using BetterTogether.Bridge.Interop;
 using BetterTogether.Native;
 using GlobalEnums;
 using HarmonyLib;
@@ -56,19 +57,8 @@ namespace BetterTogether.Bridge.Sync
             public string SceneName = string.Empty;
         }
 
-        private const int NonOwnerProbeHp = 100000;
-
         private static readonly ConditionalWeakTable<HealthManager, EnemySpawnInfo> SpawnInfoTable =
             new ConditionalWeakTable<HealthManager, EnemySpawnInfo>();
-
-        private static readonly AccessTools.FieldRef<BattleScene, bool>? BattleStartedRef =
-            TryFieldRef<BattleScene, bool>("started");
-        private static readonly AccessTools.FieldRef<BattleScene, bool>? BattleCompletedRef =
-            TryFieldRef<BattleScene, bool>("completed");
-        private static readonly AccessTools.FieldRef<HealthManager, float>? EvasionByHitRef =
-            TryFieldRef<HealthManager, float>("evasionByHitRemaining");
-        private static readonly AccessTools.FieldRef<HealthManager, HealthManager>? SendDamageToRef =
-            TryFieldRef<HealthManager, HealthManager>("sendDamageTo");
 
         private static int _applyingRemoteDamageDepth;
         public static bool IsApplyingRemoteDamage => _applyingRemoteDamageDepth > 0;
@@ -77,6 +67,7 @@ namespace BetterTogether.Bridge.Sync
         private readonly Dictionary<uint, TrackedEnemy> _byId = new Dictionary<uint, TrackedEnemy>(64);
         private readonly Dictionary<HealthManager, TrackedEnemy> _byHm = new Dictionary<HealthManager, TrackedEnemy>(64);
         private readonly Dictionary<GameObject, TrackedEnemy> _byGo = new Dictionary<GameObject, TrackedEnemy>(64);
+        private readonly Dictionary<string, BattleScene> _battleScenesByName = new Dictionary<string, BattleScene>(8);
         private readonly List<TrackedEnemy> _list = new List<TrackedEnemy>(64);
         private readonly HashSet<uint> _deadInScene = new HashSet<uint>();
 
@@ -130,6 +121,7 @@ namespace BetterTogether.Bridge.Sync
             _byId.Clear();
             _byHm.Clear();
             _byGo.Clear();
+            _battleScenesByName.Clear();
             _list.Clear();
             _deadInScene.Clear();
             _ordinalCounts.Clear();
@@ -143,8 +135,12 @@ namespace BetterTogether.Bridge.Sync
         {
             if (go == null) return null;
             if (_byGo.TryGetValue(go, out var e)) return e;
-            Transform? p = go.transform.parent;
-            if (p != null && _byGo.TryGetValue(p.gameObject, out e)) return e;
+            var hm = go.GetComponentInParent<HealthManager>(true);
+            if (hm != null && _byHm.TryGetValue(hm, out e))
+            {
+                _byGo[go] = e;
+                return e;
+            }
             return null;
         }
 
@@ -292,10 +288,10 @@ namespace BetterTogether.Bridge.Sync
             uint sceneId = e.SceneId != 0 ? e.SceneId : _runtime.Session.CurrentSceneId;
 
             // Non-owner: let Silksong execute full local hit feel (flash, VFX, audio, silk gain, pogo bounce)
-            // while holding HP at a safe non-lethal probe value, then forward the exact post-scaling damage to SceneOwner!
+            // without killing the local enemy or mutating HP to a magic probe value, then forward exact damage.
             if (!_runtime.Session.IsSceneOwner(sceneId))
             {
-                HealthManager? forwarded = SendDamageToRef != null ? SendDamageToRef(hm) : null;
+                HealthManager? forwarded = GameInterop.HmSendDamageTo != null ? GameInterop.HmSendDamageTo(hm) : null;
                 state = new EnemyTakeDamageState
                 {
                     ForwardToOwner = true,
@@ -307,9 +303,6 @@ namespace BetterTogether.Bridge.Sync
                     OriginalHit = hit,
                 };
 
-                hm.hp = NonOwnerProbeHp;
-                if (forwarded != null)
-                    forwarded.hp = NonOwnerProbeHp;
                 hit.NonLethal = true;
                 return true;
             }
@@ -325,16 +318,22 @@ namespace BetterTogether.Bridge.Sync
 
             if (state.ForwardToOwner)
             {
-                int dealt = NonOwnerProbeHp - hm.hp;
-                hm.hp = Mathf.Max(1, state.SavedHp);
+                int dealt = state.SavedHp - hm.hp;
+                hm.hp = state.SavedHp;
 
                 if (state.SendDamageTo != null)
                 {
-                    int fwdDealt = NonOwnerProbeHp - state.SendDamageTo.hp;
-                    state.SendDamageTo.hp = Mathf.Max(1, state.SavedForwardedHp);
+                    int fwdDealt = state.SavedForwardedHp - state.SendDamageTo.hp;
+                    state.SendDamageTo.hp = state.SavedForwardedHp;
                     if (dealt <= 0 && fwdDealt > 0)
                         dealt = fwdDealt;
                 }
+
+                // If NonLethal clamped HP at 1 while raw damage exceeded remaining HP, preserve full raw damage
+                float rawMult = state.OriginalHit.Multiplier <= 0f ? 1f : state.OriginalHit.Multiplier;
+                int rawHitDamage = Mathf.RoundToInt(state.OriginalHit.DamageDealt * rawMult);
+                if (dealt > 0 && rawHitDamage > dealt && state.SavedHp <= rawHitDamage)
+                    dealt = rawHitDamage;
 
                 // If dealt <= 0, the enemy was genuinely immune to this attack locally (e.g. IsImmuneTo returned early)
                 if (dealt <= 0) return;
@@ -509,8 +508,8 @@ namespace BetterTogether.Bridge.Sync
             ApplyDamageScaling(e, ref hit);
 
             // Clear brief per-hit evasion window so simultaneous Host + Guest attacks never swallow each other
-            if (EvasionByHitRef != null)
-                EvasionByHitRef(e.Hm) = -1f;
+            if (GameInterop.HmEvasionByHitRemaining != null)
+                GameInterop.HmEvasionByHitRemaining(e.Hm) = -1f;
 
             e.ApplyingRemoteDamage = true;
             _applyingRemoteDamageDepth++;
@@ -557,14 +556,20 @@ namespace BetterTogether.Bridge.Sync
             ApplyRemoteDeath(entityId);
         }
 
-        private static BattleScene? FindBattleSceneByName(string battleObjName)
+        private BattleScene? FindBattleSceneByName(string battleObjName)
         {
+            if (_battleScenesByName.TryGetValue(battleObjName, out var cached) && cached != null)
+                return cached;
+
             var battles = UnityEngine.Object.FindObjectsByType<BattleScene>(
                 FindObjectsInactive.Include, FindObjectsSortMode.None);
             for (int i = 0; i < battles.Length; i++)
             {
-                if (battles[i] != null && battles[i].gameObject.name == battleObjName)
-                    return battles[i];
+                var b = battles[i];
+                if (b == null) continue;
+                _battleScenesByName[b.gameObject.name] = b;
+                if (b.gameObject.name == battleObjName)
+                    return b;
             }
             return null;
         }
@@ -579,12 +584,12 @@ namespace BetterTogether.Bridge.Sync
 
             try
             {
-                if (completed && BattleCompletedRef != null)
+                if (completed && GameInterop.BattleCompleted != null)
                 {
-                    BattleCompletedRef(battle) = true;
+                    GameInterop.BattleCompleted(battle) = true;
                     battle.gameObject.SetActive(false);
                 }
-                else if (BattleStartedRef != null && !BattleStartedRef(battle))
+                else if (GameInterop.BattleStarted != null && !GameInterop.BattleStarted(battle))
                 {
                     battle.StartBattle();
                 }
@@ -654,12 +659,12 @@ namespace BetterTogether.Bridge.Sync
             float raw = hit.DamageDealt * (hit.Multiplier <= 0f ? 1f : hit.Multiplier);
             float scaled = raw / divisor + e.FractionalDamageCarry;
             int finalInt = Mathf.FloorToInt(scaled);
-            e.FractionalDamageCarry = scaled - finalInt;
             if (finalInt < 1 && raw > 0f)
             {
-                // Keep hit-feel alive while preserving fractional accounting
-                finalInt = 0;
+                // Guarantee hit-confirm (at least 1 damage) while keeping exact long-run damage via signed carry
+                finalInt = 1;
             }
+            e.FractionalDamageCarry = scaled - finalInt;
             hit.DamageDealt = finalInt;
             hit.Multiplier = 1f;
         }

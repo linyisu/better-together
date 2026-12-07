@@ -1,9 +1,8 @@
 using System;
 using System.Collections.Generic;
-using System.Reflection;
+using BetterTogether.Bridge.Interop;
 using BetterTogether.Native;
 using GlobalEnums;
-using HarmonyLib;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -26,46 +25,7 @@ namespace BetterTogether.Bridge.Sync
     /// </summary>
     public sealed class WorldContraptionBridge
     {
-        private static readonly AccessTools.FieldRef<Breakable, PersistentBoolItem>? BreakablePersistentRef =
-            TryFieldRef<Breakable, PersistentBoolItem>("persistent");
-        private static readonly AccessTools.FieldRef<BreakableObject, bool>? BreakableObjectActivatedRef =
-            TryFieldRef<BreakableObject, bool>("activated");
-        private static readonly AccessTools.FieldRef<BreakableInfectedVine, bool>? BreakableVineActivatedRef =
-            TryFieldRef<BreakableInfectedVine, bool>("activated");
-        private static readonly AccessTools.FieldRef<Lever, bool>? LeverActivatedRef =
-            TryFieldRef<Lever, bool>("activated");
-        private static readonly AccessTools.FieldRef<Lever, PersistentBoolItem>? LeverPersistentRef =
-            TryFieldRef<Lever, PersistentBoolItem>("persistent");
-        private static readonly AccessTools.FieldRef<Lever, string>? LeverPdBoolRef =
-            TryFieldRef<Lever, string>("playerDataBool");
-        private static readonly AccessTools.FieldRef<Lever_tk2d, bool>? LeverTk2dActivatedRef =
-            TryFieldRef<Lever_tk2d, bool>("activated");
-        private static readonly AccessTools.FieldRef<Lever_tk2d, string>? LeverTk2dPdBoolRef =
-            TryFieldRef<Lever_tk2d, string>("setPlayerDataBool");
-        private static readonly AccessTools.FieldRef<Lever_tk2d, UnlockablePropBase[]>? LeverTk2dGatesRef =
-            TryFieldRef<Lever_tk2d, UnlockablePropBase[]>("connectedGates");
-        private static readonly AccessTools.FieldRef<Lever_tk2d, PlayMakerFSM[]>? LeverTk2dFsmGatesRef =
-            TryFieldRef<Lever_tk2d, PlayMakerFSM[]>("fsmGates");
-        private static readonly AccessTools.FieldRef<Lever_tk2d, string>? LeverTk2dFsmEventRef =
-            TryFieldRef<Lever_tk2d, string>("fsmActivateEvent");
-        private static readonly AccessTools.FieldRef<Lever_tk2d, Collider2D>? LeverTk2dColliderRef =
-            TryFieldRef<Lever_tk2d, Collider2D>("activeCollider");
-        private static readonly AccessTools.FieldRef<Lever_tk2d, GameObject[]>? LeverTk2dCamLocksRef =
-            TryFieldRef<Lever_tk2d, GameObject[]>("camLocks");
-        private static readonly AccessTools.FieldRef<Lever_tk2d, GameObject>? LeverTk2dTinkerRef =
-            TryFieldRef<Lever_tk2d, GameObject>("activatedTinker");
-        private static readonly AccessTools.FieldRef<PersistentActivator, PersistentBoolItem>? ActivatorPersistentRef =
-            TryFieldRef<PersistentActivator, PersistentBoolItem>("persistent");
-        private static readonly AccessTools.FieldRef<PersistentPressurePlate, PersistentBoolItem>? PlatePersistentRef =
-            TryFieldRef<PersistentPressurePlate, PersistentBoolItem>("persistent");
-        private static readonly AccessTools.FieldRef<PersistentPressurePlate, string>? PlatePdBoolRef =
-            TryFieldRef<PersistentPressurePlate, string>("playerDataBool");
-        private static readonly AccessTools.FieldRef<PersistentPressurePlate, bool>? PlateActivatedRef =
-            TryFieldRef<PersistentPressurePlate, bool>("activated");
-        private static readonly MethodInfo? PlateActivateMethod =
-            typeof(PersistentPressurePlate).GetMethod("Activate", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-        private static readonly FieldInfo? PersistentItemFsmField =
-            typeof(PersistentItem<bool>).GetField("fsm", BindingFlags.Instance | BindingFlags.NonPublic);
+        private const float TriggerCooldownSec = 0.15f;
 
         private readonly BridgeRuntime _runtime;
         private readonly Dictionary<string, GameObject> _byExactKey = new Dictionary<string, GameObject>(128);
@@ -75,7 +35,7 @@ namespace BetterTogether.Bridge.Sync
         private readonly List<Lever> _levers = new List<Lever>(16);
         private readonly List<Lever_tk2d> _leversTk2d = new List<Lever_tk2d>(16);
         private readonly List<PersistentPressurePlate> _plates = new List<PersistentPressurePlate>(16);
-        private readonly HashSet<string> _sentInScene = new HashSet<string>();
+        private readonly Dictionary<string, float> _lastTriggerByKey = new Dictionary<string, float>(32);
 
         private uint _indexedSceneId;
         private int _suppressEmitDepth;
@@ -96,7 +56,7 @@ namespace BetterTogether.Bridge.Sync
             _levers.Clear();
             _leversTk2d.Clear();
             _plates.Clear();
-            _sentInScene.Clear();
+            _lastTriggerByKey.Clear();
             _indexedSceneId = 0;
         }
 
@@ -142,11 +102,14 @@ namespace BetterTogether.Bridge.Sync
                 try { pbi.SaveState(); } catch { }
             }
 
-            // 2. Emit reliable same-scene contraption trigger (deduped per scene + key + action)
+            // 2. Emit reliable same-scene contraption trigger (short cooldown allows toggleable contraptions)
             string key = BuildObjectKey(comp.transform);
             if (string.IsNullOrEmpty(key)) return;
             string dedupKey = $"{action}:{key}";
-            if (!_sentInScene.Add(dedupKey)) return;
+            float now = Time.unscaledTime;
+            if (_lastTriggerByKey.TryGetValue(dedupKey, out float lastAt) && now - lastAt < TriggerCooldownSec)
+                return;
+            _lastTriggerByKey[dedupKey] = now;
 
             _runtime.EnqueueEvent(new BridgeEvent
             {
@@ -174,7 +137,7 @@ namespace BetterTogether.Bridge.Sync
             if (target == null) return;
 
             string dedupKey = $"{action}:{objectKey}";
-            _sentInScene.Add(dedupKey);
+            _lastTriggerByKey[dedupKey] = Time.unscaledTime;
 
             _suppressEmitDepth++;
             try
@@ -260,10 +223,10 @@ namespace BetterTogether.Bridge.Sync
                 if (breakable != null && breakable.IsBroken == val) continue;
 
                 var lever = pbi.GetComponent<Lever>();
-                if (lever != null && LeverActivatedRef != null && LeverActivatedRef(lever) == val) continue;
+                if (lever != null && GameInterop.LeverActivated != null && GameInterop.LeverActivated(lever) == val) continue;
 
                 var leverTk2d = pbi.GetComponent<Lever_tk2d>();
-                if (leverTk2d != null && LeverTk2dActivatedRef != null && LeverTk2dActivatedRef(leverTk2d) == val) continue;
+                if (leverTk2d != null && GameInterop.LeverTk2dActivated != null && GameInterop.LeverTk2dActivated(leverTk2d) == val) continue;
 
                 // Re-running PreSetup() calls PersistentItem<bool>.Start() which reads the updated
                 // SceneData.PersistentBools entry and invokes OnSetSaveState + SetValueOnFSM across all 50+ classes!
@@ -297,24 +260,24 @@ namespace BetterTogether.Bridge.Sync
             for (int i = 0; i < _levers.Count; i++)
             {
                 var l = _levers[i];
-                if (l == null || LeverPdBoolRef == null) continue;
-                if (string.Equals(LeverPdBoolRef(l), fieldName, StringComparison.Ordinal))
+                if (l == null || GameInterop.LeverPdBool == null) continue;
+                if (string.Equals(GameInterop.LeverPdBool(l), fieldName, StringComparison.Ordinal))
                     l.SetActivated(fromStart: false);
             }
 
             for (int i = 0; i < _leversTk2d.Count; i++)
             {
                 var l = _leversTk2d[i];
-                if (l == null || LeverTk2dPdBoolRef == null) continue;
-                if (string.Equals(LeverTk2dPdBoolRef(l), fieldName, StringComparison.Ordinal))
+                if (l == null || GameInterop.LeverTk2dPdBool == null) continue;
+                if (string.Equals(GameInterop.LeverTk2dPdBool(l), fieldName, StringComparison.Ordinal))
                     ActivateLeverTk2d(l);
             }
 
             for (int i = 0; i < _plates.Count; i++)
             {
                 var p = _plates[i];
-                if (p == null || PlatePdBoolRef == null) continue;
-                if (string.Equals(PlatePdBoolRef(p), fieldName, StringComparison.Ordinal))
+                if (p == null || GameInterop.PlatePdBool == null) continue;
+                if (string.Equals(GameInterop.PlatePdBool(p), fieldName, StringComparison.Ordinal))
                     ActivatePressurePlate(p);
             }
         }
@@ -403,10 +366,10 @@ namespace BetterTogether.Bridge.Sync
 
         private static void ApplyBreakableObject(BreakableObject obj)
         {
-            if (BreakableObjectActivatedRef != null)
+            if (GameInterop.BreakableObjectActivated != null)
             {
-                if (BreakableObjectActivatedRef(obj)) return;
-                BreakableObjectActivatedRef(obj) = true;
+                if (GameInterop.BreakableObjectActivated(obj)) return;
+                GameInterop.BreakableObjectActivated(obj) = true;
             }
 
             if (obj.flingDebris != null)
@@ -426,10 +389,10 @@ namespace BetterTogether.Bridge.Sync
 
         private static void ApplyBreakableInfectedVine(BreakableInfectedVine vine)
         {
-            if (BreakableVineActivatedRef != null)
+            if (GameInterop.BreakableVineActivated != null)
             {
-                if (BreakableVineActivatedRef(vine)) return;
-                BreakableVineActivatedRef(vine) = true;
+                if (GameInterop.BreakableVineActivated(vine)) return;
+                GameInterop.BreakableVineActivated(vine) = true;
             }
 
             if (vine.blobs != null)
@@ -456,10 +419,10 @@ namespace BetterTogether.Bridge.Sync
 
         private static void ActivateLeverTk2d(Lever_tk2d lever)
         {
-            if (LeverTk2dActivatedRef != null)
+            if (GameInterop.LeverTk2dActivated != null)
             {
-                if (LeverTk2dActivatedRef(lever)) return;
-                LeverTk2dActivatedRef(lever) = true;
+                if (GameInterop.LeverTk2dActivated(lever)) return;
+                GameInterop.LeverTk2dActivated(lever) = true;
             }
 
             var anim = lever.GetComponent<tk2dSpriteAnimator>();
@@ -468,10 +431,10 @@ namespace BetterTogether.Bridge.Sync
                 try { anim.Play("Activated"); } catch { }
             }
 
-            var col = LeverTk2dColliderRef != null ? LeverTk2dColliderRef(lever) : null;
+            var col = GameInterop.LeverTk2dCollider != null ? GameInterop.LeverTk2dCollider(lever) : null;
             if (col != null) col.enabled = false;
 
-            var gates = LeverTk2dGatesRef != null ? LeverTk2dGatesRef(lever) : null;
+            var gates = GameInterop.LeverTk2dGates != null ? GameInterop.LeverTk2dGates(lever) : null;
             if (gates != null)
             {
                 for (int i = 0; i < gates.Length; i++)
@@ -480,10 +443,9 @@ namespace BetterTogether.Bridge.Sync
                 }
             }
 
-            var fsmGates = LeverTk2dFsmGatesRef != null ? LeverTk2dFsmGatesRef(lever) : null;
-            string evName = LeverTk2dFsmEventRef != null && !string.IsNullOrEmpty(LeverTk2dFsmEventRef(lever))
-                ? LeverTk2dFsmEventRef(lever)
-                : "OPEN";
+            var fsmGates = GameInterop.LeverTk2dFsmGates != null ? GameInterop.LeverTk2dFsmGates(lever) : null;
+            string? evName = GameInterop.LeverTk2dFsmEvent != null ? GameInterop.LeverTk2dFsmEvent(lever) : null;
+            if (string.IsNullOrEmpty(evName)) evName = "OPEN";
             if (fsmGates != null)
             {
                 for (int i = 0; i < fsmGates.Length; i++)
@@ -499,7 +461,7 @@ namespace BetterTogether.Bridge.Sync
                 }
             }
 
-            var camLocks = LeverTk2dCamLocksRef != null ? LeverTk2dCamLocksRef(lever) : null;
+            var camLocks = GameInterop.LeverTk2dCamLocks != null ? GameInterop.LeverTk2dCamLocks(lever) : null;
             if (camLocks != null)
             {
                 for (int i = 0; i < camLocks.Length; i++)
@@ -508,7 +470,7 @@ namespace BetterTogether.Bridge.Sync
                 }
             }
 
-            var tinker = LeverTk2dTinkerRef != null ? LeverTk2dTinkerRef(lever) : null;
+            var tinker = GameInterop.LeverTk2dTinker != null ? GameInterop.LeverTk2dTinker(lever) : null;
             if (tinker != null) tinker.SetActive(true);
 
             try { lever.CustomGateOpen?.Invoke(); } catch { }
@@ -517,25 +479,34 @@ namespace BetterTogether.Bridge.Sync
 
         private static void ActivatePressurePlate(PersistentPressurePlate plate)
         {
-            if (PlateActivatedRef != null && PlateActivatedRef(plate)) return;
-            if (PlateActivateMethod != null)
+            if (GameInterop.PlateActivated != null && GameInterop.PlateActivated(plate)) return;
+            if (GameInterop.PlateActivate != null)
             {
-                try { PlateActivateMethod.Invoke(plate, null); } catch { }
+                try { GameInterop.PlateActivate(plate); } catch { }
             }
         }
 
         private static void TryPokePersistentFsm(PersistentBoolItem pbi)
         {
-            PlayMakerFSM? fsm = PersistentItemFsmField?.GetValue(pbi) as PlayMakerFSM;
+            PlayMakerFSM? fsm = GameInterop.PersistentBoolFsm != null ? GameInterop.PersistentBoolFsm(pbi) : null;
             if (fsm == null || fsm.Fsm == null) return;
 
-            string[] candidateEvents = { "ACTIVATE", "OPEN", "BREAK", "BROKEN", "ACTIVATED" };
-            for (int i = 0; i < candidateEvents.Length; i++)
+            // Structural FSM transition analysis: inspect actual outgoing transitions from ActiveState first
+            var activeState = fsm.Fsm.ActiveState;
+            if (activeState?.Transitions != null)
             {
-                if (fsm.IsEventValid(candidateEvents[i], isRequired: false) == true)
+                for (int i = 0; i < activeState.Transitions.Length; i++)
                 {
-                    fsm.SendEvent(candidateEvents[i]);
-                    return;
+                    var tr = activeState.Transitions[i];
+                    string? ev = tr?.EventName;
+                    if (string.IsNullOrEmpty(ev)) continue;
+                    if (ev!.IndexOf("ACTIVATE", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        ev.IndexOf("OPEN", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        ev.IndexOf("BREAK", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        fsm.SendEvent(ev);
+                        return;
+                    }
                 }
             }
         }
@@ -556,24 +527,24 @@ namespace BetterTogether.Bridge.Sync
 
         private static PersistentBoolItem? FindAttachedPersistentBool(Component comp)
         {
-            if (comp is Breakable b && BreakablePersistentRef != null)
+            if (comp is Breakable b && GameInterop.BreakablePersistent != null)
             {
-                var p = BreakablePersistentRef(b);
+                var p = GameInterop.BreakablePersistent(b);
                 if (p != null) return p;
             }
-            else if (comp is Lever l && LeverPersistentRef != null)
+            else if (comp is Lever l && GameInterop.LeverPersistent != null)
             {
-                var p = LeverPersistentRef(l);
+                var p = GameInterop.LeverPersistent(l);
                 if (p != null) return p;
             }
-            else if (comp is PersistentActivator pa && ActivatorPersistentRef != null)
+            else if (comp is PersistentActivator pa && GameInterop.ActivatorPersistent != null)
             {
-                var p = ActivatorPersistentRef(pa);
+                var p = GameInterop.ActivatorPersistent(pa);
                 if (p != null) return p;
             }
-            else if (comp is PersistentPressurePlate pp && PlatePersistentRef != null)
+            else if (comp is PersistentPressurePlate pp && GameInterop.PlatePersistent != null)
             {
-                var p = PlatePersistentRef(pp);
+                var p = GameInterop.PlatePersistent(pp);
                 if (p != null) return p;
             }
             return comp.GetComponent<PersistentBoolItem>();
@@ -687,18 +658,6 @@ namespace BetterTogether.Bridge.Sync
             string baseA = GameManager.GetBaseSceneName(activeScene);
             string baseB = GameManager.GetBaseSceneName(flagScene);
             return string.Equals(baseA, baseB, StringComparison.Ordinal);
-        }
-
-        private static AccessTools.FieldRef<T, TField>? TryFieldRef<T, TField>(string fieldName) where T : class
-        {
-            try
-            {
-                return AccessTools.FieldRefAccess<T, TField>(fieldName);
-            }
-            catch
-            {
-                return null;
-            }
         }
     }
 }

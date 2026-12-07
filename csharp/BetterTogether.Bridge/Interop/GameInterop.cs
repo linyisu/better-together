@@ -1,0 +1,174 @@
+using System;
+using System.Collections.Generic;
+using System.Linq.Expressions;
+using System.Reflection;
+using BepInEx.Logging;
+using HarmonyLib;
+using HutongGames.PlayMaker;
+using UnityEngine;
+
+namespace BetterTogether.Bridge.Interop
+{
+    /// <summary>
+    /// Centralized, startup-validated reflection and compiled-expression accessors for
+    /// Silksong, PlayMaker, and TK2D internals. Eliminates scattered `FieldRefAccess` in
+    /// static patch constructors (which can throw `TypeInitializationException` on game updates)
+    /// and avoids per-frame `MethodInfo.Invoke` allocations.
+    /// </summary>
+    internal static class GameInterop
+    {
+        private const BindingFlags AnyInstance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+
+        // ---- GameMap ----
+        public static readonly AccessTools.FieldRef<GameMap, GameObject?>? GameMapCompassIcon =
+            TryFieldRef<GameMap, GameObject?>("compassIcon");
+        public static readonly AccessTools.FieldRef<GameMap, GameMapScene?>? GameMapCurrentScene =
+            TryFieldRef<GameMap, GameMapScene?>("currentScene");
+        public static readonly AccessTools.FieldRef<GameMap, GameObject?>? GameMapCurrentSceneObj =
+            TryFieldRef<GameMap, GameObject?>("currentSceneObj");
+        public static readonly AccessTools.FieldRef<GameMap, Vector2>? GameMapCurrentScenePos =
+            TryFieldRef<GameMap, Vector2>("currentScenePos");
+        public static readonly AccessTools.FieldRef<GameMap, Vector2>? GameMapCurrentSceneSize =
+            TryFieldRef<GameMap, Vector2>("currentSceneSize");
+        public static readonly Func<GameMap, Vector2, GameMapScene?, GameObject?, Vector2, Vector2, Vector2>? GameMapGetMapPosition =
+            CompileGetMapPosition();
+
+        // ---- HealthManager & BattleScene ----
+        public static readonly AccessTools.FieldRef<HealthManager, float>? HmEvasionByHitRemaining =
+            TryFieldRef<HealthManager, float>("evasionByHitRemaining");
+        public static readonly AccessTools.FieldRef<HealthManager, HealthManager?>? HmSendDamageTo =
+            TryFieldRef<HealthManager, HealthManager?>("sendDamageTo");
+        public static readonly AccessTools.FieldRef<BattleScene, bool>? BattleStarted =
+            TryFieldRef<BattleScene, bool>("started");
+        public static readonly AccessTools.FieldRef<BattleScene, bool>? BattleCompleted =
+            TryFieldRef<BattleScene, bool>("completed");
+
+        // ---- ObjectPool ----
+        public static readonly AccessTools.FieldRef<ObjectPool, object?>? ObjectPoolPooledObjects =
+            TryFieldRef<ObjectPool, object?>("pooledObjects");
+
+        // ---- World Contraptions ----
+        public static readonly AccessTools.FieldRef<Breakable, PersistentBoolItem?>? BreakablePersistent =
+            TryFieldRef<Breakable, PersistentBoolItem?>("persistent");
+        public static readonly AccessTools.FieldRef<BreakableObject, bool>? BreakableObjectActivated =
+            TryFieldRef<BreakableObject, bool>("activated");
+        public static readonly AccessTools.FieldRef<BreakableInfectedVine, bool>? BreakableVineActivated =
+            TryFieldRef<BreakableInfectedVine, bool>("activated");
+        public static readonly AccessTools.FieldRef<Gate, bool>? GateActivated =
+            TryFieldRef<Gate, bool>("activated");
+
+        public static readonly AccessTools.FieldRef<Lever, bool>? LeverActivated =
+            TryFieldRef<Lever, bool>("activated");
+        public static readonly AccessTools.FieldRef<Lever, PersistentBoolItem?>? LeverPersistent =
+            TryFieldRef<Lever, PersistentBoolItem?>("persistent");
+        public static readonly AccessTools.FieldRef<Lever, string?>? LeverPdBool =
+            TryFieldRef<Lever, string?>("playerDataBool");
+
+        public static readonly AccessTools.FieldRef<Lever_tk2d, bool>? LeverTk2dActivated =
+            TryFieldRef<Lever_tk2d, bool>("activated");
+        public static readonly AccessTools.FieldRef<Lever_tk2d, string?>? LeverTk2dPdBool =
+            TryFieldRef<Lever_tk2d, string?>("setPlayerDataBool");
+        public static readonly AccessTools.FieldRef<Lever_tk2d, UnlockablePropBase[]?>? LeverTk2dGates =
+            TryFieldRef<Lever_tk2d, UnlockablePropBase[]?>("connectedGates");
+        public static readonly AccessTools.FieldRef<Lever_tk2d, PlayMakerFSM[]?>? LeverTk2dFsmGates =
+            TryFieldRef<Lever_tk2d, PlayMakerFSM[]?>("fsmGates");
+        public static readonly AccessTools.FieldRef<Lever_tk2d, string?>? LeverTk2dFsmEvent =
+            TryFieldRef<Lever_tk2d, string?>("fsmActivateEvent");
+        public static readonly AccessTools.FieldRef<Lever_tk2d, Collider2D?>? LeverTk2dCollider =
+            TryFieldRef<Lever_tk2d, Collider2D?>("activeCollider");
+        public static readonly AccessTools.FieldRef<Lever_tk2d, GameObject[]?>? LeverTk2dCamLocks =
+            TryFieldRef<Lever_tk2d, GameObject[]?>("camLocks");
+        public static readonly AccessTools.FieldRef<Lever_tk2d, GameObject?>? LeverTk2dTinker =
+            TryFieldRef<Lever_tk2d, GameObject?>("activatedTinker");
+
+        public static readonly AccessTools.FieldRef<PersistentActivator, bool>? ActivatorIsActivated =
+            TryFieldRef<PersistentActivator, bool>("isActivated");
+        public static readonly AccessTools.FieldRef<PersistentActivator, PersistentBoolItem?>? ActivatorPersistent =
+            TryFieldRef<PersistentActivator, PersistentBoolItem?>("persistent");
+
+        public static readonly AccessTools.FieldRef<PersistentPressurePlate, PersistentBoolItem?>? PlatePersistent =
+            TryFieldRef<PersistentPressurePlate, PersistentBoolItem?>("persistent");
+        public static readonly AccessTools.FieldRef<PersistentPressurePlate, string?>? PlatePdBool =
+            TryFieldRef<PersistentPressurePlate, string?>("playerDataBool");
+        public static readonly AccessTools.FieldRef<PersistentPressurePlate, bool>? PlateActivated =
+            TryFieldRef<PersistentPressurePlate, bool>("activated");
+        public static readonly Action<PersistentPressurePlate>? PlateActivate =
+            CompileVoidMethod<PersistentPressurePlate>("Activate");
+
+        public static readonly AccessTools.FieldRef<PersistentItem<bool>, PlayMakerFSM?>? PersistentBoolFsm =
+            TryFieldRef<PersistentItem<bool>, PlayMakerFSM?>("fsm");
+
+        public static void LogMissingBindings(ManualLogSource? log)
+        {
+            if (log == null) return;
+            var missing = new List<string>();
+            if (GameMapGetMapPosition == null) missing.Add("GameMap.GetMapPosition");
+            if (HmEvasionByHitRemaining == null) missing.Add("HealthManager.evasionByHitRemaining");
+            if (HmSendDamageTo == null) missing.Add("HealthManager.sendDamageTo");
+            if (BattleStarted == null) missing.Add("BattleScene.started");
+            if (BattleCompleted == null) missing.Add("BattleScene.completed");
+            if (ObjectPoolPooledObjects == null) missing.Add("ObjectPool.pooledObjects");
+            if (PlateActivate == null) missing.Add("PersistentPressurePlate.Activate");
+
+            if (missing.Count > 0)
+                log.LogWarning($"GameInterop missing optional bindings: {string.Join(", ", missing)}");
+        }
+
+        private static AccessTools.FieldRef<T, TField>? TryFieldRef<T, TField>(string fieldName) where T : class
+        {
+            try
+            {
+                return AccessTools.FieldRefAccess<T, TField>(fieldName);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static Action<T>? CompileVoidMethod<T>(string methodName) where T : class
+        {
+            try
+            {
+                MethodInfo? mi = typeof(T).GetMethod(methodName, AnyInstance, null, Type.EmptyTypes, null);
+                if (mi == null) return null;
+                var inst = Expression.Parameter(typeof(T), "inst");
+                var call = Expression.Call(inst, mi);
+                return Expression.Lambda<Action<T>>(call, inst).Compile();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static Func<GameMap, Vector2, GameMapScene?, GameObject?, Vector2, Vector2, Vector2>? CompileGetMapPosition()
+        {
+            try
+            {
+                MethodInfo? mi = typeof(GameMap).GetMethod(
+                    "GetMapPosition",
+                    AnyInstance,
+                    null,
+                    new[] { typeof(Vector2), typeof(GameMapScene), typeof(GameObject), typeof(Vector2), typeof(Vector2) },
+                    null);
+                if (mi == null || mi.ReturnType != typeof(Vector2)) return null;
+
+                var pMap = Expression.Parameter(typeof(GameMap), "map");
+                var pPos = Expression.Parameter(typeof(Vector2), "pos");
+                var pScene = Expression.Parameter(typeof(GameMapScene), "scene");
+                var pObj = Expression.Parameter(typeof(GameObject), "obj");
+                var pScenePos = Expression.Parameter(typeof(Vector2), "scenePos");
+                var pSceneSize = Expression.Parameter(typeof(Vector2), "sceneSize");
+
+                var call = Expression.Call(pMap, mi, pPos, pScene, pObj, pScenePos, pSceneSize);
+                return Expression.Lambda<Func<GameMap, Vector2, GameMapScene?, GameObject?, Vector2, Vector2, Vector2>>(
+                    call, pMap, pPos, pScene, pObj, pScenePos, pSceneSize).Compile();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+}

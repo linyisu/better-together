@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Reflection;
+using BetterTogether.Bridge.Interop;
 using BetterTogether.Native;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -8,24 +8,18 @@ using UnityEngine.SceneManagement;
 namespace BetterTogether.Bridge.Sync
 {
     /// <summary>
-    /// Synchronizes distance-attenuated remote teammate SFX and compass-free real-time Quick/Wide Map
-    /// teammate markers (colored Hornet icon + mini name label) using Silksong's native `GameMap.GetMapPosition`.
+    /// Synchronizes distance-attenuated, pitch-preserving remote teammate SFX and compass-free
+    /// real-time Quick/Wide Map teammate markers using Silksong's native `GameMap.GetMapPosition`.
     /// </summary>
     public sealed class AudioAndMapBridge
     {
-        private static readonly BindingFlags AnyInstance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
-
-        private static readonly FieldInfo? GameMapCompassIconField = typeof(GameMap).GetField("compassIcon", AnyInstance);
-        private static readonly FieldInfo? GameMapCurrentSceneField = typeof(GameMap).GetField("currentScene", AnyInstance);
-        private static readonly FieldInfo? GameMapCurrentSceneObjField = typeof(GameMap).GetField("currentSceneObj", AnyInstance);
-        private static readonly FieldInfo? GameMapCurrentScenePosField = typeof(GameMap).GetField("currentScenePos", AnyInstance);
-        private static readonly FieldInfo? GameMapCurrentSceneSizeField = typeof(GameMap).GetField("currentSceneSize", AnyInstance);
-        private static readonly MethodInfo? GameMapGetMapPositionMethod = typeof(GameMap).GetMethod(
-            "GetMapPosition",
-            AnyInstance,
-            null,
-            new[] { typeof(Vector2), typeof(GameMapScene), typeof(GameObject), typeof(Vector2), typeof(Vector2) },
-            null);
+        private const float AudioMaxHearingDistance = 26f;
+        private const float AudioMinAttenuation = 0.02f;
+        private const float AudioRemoteVolumeScale = 0.7f;
+        private const float MapSyncIntervalSec = 0.4f;
+        private const float UnmappedSentinelThreshold = -500f;
+        private const float UnmappedSentinelValue = -1000f;
+        private const int AudioSourcePoolSize = 4;
 
         private sealed class MapPinEntry
         {
@@ -37,8 +31,11 @@ namespace BetterTogether.Bridge.Sync
         }
 
         private readonly BridgeRuntime _runtime;
-        private readonly Dictionary<string, AudioClip> _clipCache = new Dictionary<string, AudioClip>(64);
+        private readonly Dictionary<string, AudioClip?> _clipCache = new Dictionary<string, AudioClip?>(64);
         private readonly Dictionary<uint, MapPinEntry> _pins = new Dictionary<uint, MapPinEntry>(8);
+        private readonly AudioSource?[] _audioPool = new AudioSource?[AudioSourcePoolSize];
+        private int _audioPoolCursor;
+        private bool _clipIndexBuilt;
 
         private float _lastAudioSent;
         private float _lastMapSent;
@@ -74,6 +71,14 @@ namespace BetterTogether.Bridge.Sync
                 if (kv.Value.Root != null) UnityEngine.Object.Destroy(kv.Value.Root);
             }
             _pins.Clear();
+            for (int i = 0; i < _audioPool.Length; i++)
+            {
+                if (_audioPool[i] != null)
+                {
+                    UnityEngine.Object.Destroy(_audioPool[i]!.gameObject);
+                    _audioPool[i] = null;
+                }
+            }
             _lastSentMapPos = new Vector2(float.NaN, float.NaN);
             _lastMapSceneName = string.Empty;
             _isMapOpen = false;
@@ -116,21 +121,27 @@ namespace BetterTogether.Bridge.Sync
             if (!_runtime.Config.EnableRemoteAudio.Value || sceneId != _runtime.Session.CurrentSceneId) return;
             if (string.IsNullOrEmpty(clipName)) return;
 
-            if (!_clipCache.TryGetValue(clipName, out var clip) || clip == null)
+            AudioClip? clip = ResolveClipByName(clipName);
+            if (clip == null)
                 return;
 
             var hero = _runtime.PlayerSync.LocalHero;
             float dist = hero != null ? Vector2.Distance(hero.transform.position, new Vector2(x, y)) : 0f;
-            float atten = Mathf.Clamp01(1f - dist / 26f);
-            if (atten <= 0.02f) return;
+            float atten = Mathf.Clamp01(1f - dist / AudioMaxHearingDistance);
+            if (atten <= AudioMinAttenuation) return;
 
-            AudioSource.PlayClipAtPoint(clip, new Vector3(x, y, 0f), Mathf.Clamp01(volume * atten * 0.7f));
+            PlayRemoteClipAt(clip, new Vector3(x, y, 0f), Mathf.Clamp01(volume * atten * AudioRemoteVolumeScale), pitch);
         }
 
         public void HandleRemoteMapPos(uint playerId, float x, float y)
         {
             if (_runtime.Session.RemotePeers.TryGetValue(playerId, out var peer))
             {
+                if (x < UnmappedSentinelThreshold || y < UnmappedSentinelThreshold)
+                {
+                    peer.HasMapPos = false;
+                    return;
+                }
                 peer.MapX = x;
                 peer.MapY = y;
                 peer.HasMapPos = true;
@@ -141,15 +152,27 @@ namespace BetterTogether.Bridge.Sync
         {
             if (!_runtime.Session.IsActive || !_runtime.Config.EnableMapIcons.Value) return;
             float now = Time.unscaledTime;
-            if (now - _lastMapSent < 0.4f) return;
+            if (now - _lastMapSent < MapSyncIntervalSec) return;
             _lastMapSent = now;
 
             if (!TryComputeLocalMapPosition(out Vector2 mapPos))
                 return;
 
-            // Skip sending invalid unmapped interior sentinel (-1000, -1000)
-            if (mapPos.x < -500f || mapPos.y < -500f)
+            // Unmapped interior: send sentinel once so peers hide our stale exterior map pin
+            if (mapPos.x < UnmappedSentinelThreshold || mapPos.y < UnmappedSentinelThreshold)
+            {
+                if (!float.IsNaN(_lastSentMapPos.x) && _lastSentMapPos.x >= UnmappedSentinelThreshold)
+                {
+                    _lastSentMapPos = new Vector2(UnmappedSentinelValue, UnmappedSentinelValue);
+                    _runtime.EnqueueEvent(new BridgeEvent
+                    {
+                        Kind = BridgeEventKind.LocalPlayerMapPos,
+                        FloatA = UnmappedSentinelValue,
+                        FloatB = UnmappedSentinelValue,
+                    });
+                }
                 return;
+            }
 
             // Avoid redundant sends if stationary (still heartbeat occasionally via scene change)
             if (!float.IsNaN(_lastSentMapPos.x) && (mapPos - _lastSentMapPos).sqrMagnitude < 0.0004f)
@@ -207,21 +230,21 @@ namespace BetterTogether.Bridge.Sync
             try
             {
                 string activeScene = SceneManager.GetActiveScene().name;
-                GameObject? sceneObj = GameMapCurrentSceneObjField?.GetValue(gameMap) as GameObject;
+                GameObject? sceneObj = GameInterop.GameMapCurrentSceneObj != null ? GameInterop.GameMapCurrentSceneObj(gameMap) : null;
                 if (sceneObj == null || activeScene != _lastMapSceneName)
                 {
                     _lastMapSceneName = activeScene;
                     _lastSentMapPos = new Vector2(float.NaN, float.NaN);
                     gameMap.UpdateCurrentScene();
-                    sceneObj = GameMapCurrentSceneObjField?.GetValue(gameMap) as GameObject;
+                    sceneObj = GameInterop.GameMapCurrentSceneObj != null ? GameInterop.GameMapCurrentSceneObj(gameMap) : null;
                 }
 
-                if (sceneObj != null && GameMapGetMapPositionMethod != null &&
-                    GameMapCurrentScenePosField != null && GameMapCurrentSceneSizeField != null)
+                if (sceneObj != null && GameInterop.GameMapGetMapPosition != null &&
+                    GameInterop.GameMapCurrentScenePos != null && GameInterop.GameMapCurrentSceneSize != null)
                 {
-                    var mapScene = GameMapCurrentSceneField?.GetValue(gameMap) as GameMapScene;
-                    var scenePos = (Vector2)GameMapCurrentScenePosField.GetValue(gameMap);
-                    var sceneSize = (Vector2)GameMapCurrentSceneSizeField.GetValue(gameMap);
+                    GameMapScene? mapScene = GameInterop.GameMapCurrentScene != null ? GameInterop.GameMapCurrentScene(gameMap) : null;
+                    Vector2 scenePos = GameInterop.GameMapCurrentScenePos(gameMap);
+                    Vector2 sceneSize = GameInterop.GameMapCurrentSceneSize(gameMap);
                     if (sceneSize.x <= 0.01f || sceneSize.y <= 0.01f)
                     {
                         var tm = gm.tilemap;
@@ -232,14 +255,8 @@ namespace BetterTogether.Bridge.Sync
                     if (sceneSize.x > 0.01f && sceneSize.y > 0.01f)
                     {
                         Vector2 heroPos = hero.transform.position;
-                        object? res = GameMapGetMapPositionMethod.Invoke(
-                            gameMap,
-                            new object?[] { heroPos, mapScene, sceneObj, scenePos, sceneSize });
-                        if (res is Vector2 computed)
-                        {
-                            mapPos = computed;
-                            return true;
-                        }
+                        mapPos = GameInterop.GameMapGetMapPosition(gameMap, heroPos, mapScene, sceneObj, scenePos, sceneSize);
+                        return true;
                     }
                 }
 
@@ -260,13 +277,59 @@ namespace BetterTogether.Bridge.Sync
         private void EnsureCompassTemplate(GameMap gameMap)
         {
             if (_compassTemplateRef != null) return;
-            if (GameMapCompassIconField != null)
-                _compassTemplateRef = GameMapCompassIconField.GetValue(gameMap) as GameObject;
+            if (GameInterop.GameMapCompassIcon != null)
+                _compassTemplateRef = GameInterop.GameMapCompassIcon(gameMap);
             if (_compassTemplateRef == null)
             {
                 var t = gameMap.transform.Find("Compass Icon");
                 if (t != null) _compassTemplateRef = t.gameObject;
             }
+        }
+
+        private AudioClip? ResolveClipByName(string clipName)
+        {
+            if (_clipCache.TryGetValue(clipName, out var cached))
+                return cached;
+
+            if (!_clipIndexBuilt)
+            {
+                _clipIndexBuilt = true;
+                try
+                {
+                    var loaded = Resources.FindObjectsOfTypeAll<AudioClip>();
+                    for (int i = 0; i < loaded.Length; i++)
+                    {
+                        var c = loaded[i];
+                        if (c != null && !string.IsNullOrEmpty(c.name) && !_clipCache.ContainsKey(c.name))
+                            _clipCache[c.name] = c;
+                    }
+                }
+                catch { }
+                if (_clipCache.TryGetValue(clipName, out cached))
+                    return cached;
+            }
+
+            _clipCache[clipName] = null;
+            return null;
+        }
+
+        private void PlayRemoteClipAt(AudioClip clip, Vector3 pos, float volume, float pitch)
+        {
+            AudioSource? src = _audioPool[_audioPoolCursor];
+            if (src == null)
+            {
+                var go = new GameObject($"BT_RemoteAudio_{_audioPoolCursor}");
+                UnityEngine.Object.DontDestroyOnLoad(go);
+                src = go.AddComponent<AudioSource>();
+                src.playOnAwake = false;
+                src.spatialBlend = 0f;
+                _audioPool[_audioPoolCursor] = src;
+            }
+            _audioPoolCursor = (_audioPoolCursor + 1) % AudioSourcePoolSize;
+
+            src.transform.position = pos;
+            src.pitch = Mathf.Clamp(pitch > 0.01f ? pitch : 1f, 0.5f, 2.0f);
+            src.PlayOneShot(clip, volume);
         }
 
         private void UpdatePin(GameMap gameMap, RemotePeerState peer)
@@ -278,10 +341,10 @@ namespace BetterTogether.Bridge.Sync
             {
                 var pin = UnityEngine.Object.Instantiate(_compassTemplateRef, _compassTemplateRef.transform.parent);
                 pin.name = $"BT_MapPin_{peer.PlayerId}";
-                // Strip any scripts from cloned compass icon so native code never disables/moves it
+                // Strip any scripts from cloned compass icon immediately so native code never runs Awake/OnEnable
                 foreach (var mb in pin.GetComponentsInChildren<MonoBehaviour>(true))
                 {
-                    if (mb != null) UnityEngine.Object.Destroy(mb);
+                    if (mb != null) UnityEngine.Object.DestroyImmediate(mb);
                 }
 
                 var sr = pin.GetComponentInChildren<SpriteRenderer>(true);

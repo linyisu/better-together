@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Reflection;
+using BetterTogether.Bridge.Interop;
 using BetterTogether.Bridge.Patches;
 using BetterTogether.Native;
 using UnityEngine;
@@ -25,12 +25,10 @@ namespace BetterTogether.Bridge.Sync
         private const int MaxRemoteGhosts = 32;
         private const float PerPrefabThrottleSec = 0.04f;
 
-        private static readonly FieldInfo? PooledObjectsField =
-            typeof(ObjectPool).GetField("pooledObjects", BindingFlags.Instance | BindingFlags.NonPublic);
-
         private readonly BridgeRuntime _runtime;
         private uint _nextInstanceId = 1;
         private float _lastTrackTime;
+        private GameObject? _stagingRoot;
 
         private readonly Dictionary<string, GameObject?> _prefabCache = new Dictionary<string, GameObject?>(64);
         private readonly Dictionary<string, bool> _prefabIsVisual = new Dictionary<string, bool>(64);
@@ -79,6 +77,11 @@ namespace BetterTogether.Bridge.Sync
                 if (kv.Value.Go != null) UnityEngine.Object.Destroy(kv.Value.Go);
             }
             _remoteGhosts.Clear();
+            if (_stagingRoot != null)
+            {
+                UnityEngine.Object.Destroy(_stagingRoot);
+                _stagingRoot = null;
+            }
         }
 
         public void OnLocalPoolSpawn(GameObject prefab, GameObject spawned, Vector3 worldPosition, Quaternion worldRotation)
@@ -96,9 +99,6 @@ namespace BetterTogether.Bridge.Sync
             // Skip pure-audio or non-visual pooled objects (AudioEvent.SpawnAndPlayOneShot, logic markers, etc.)
             if (!IsVisualPrefab(prefabName, prefab))
                 return;
-
-            // Only replicate VFX/projectiles originating close to local Hornet.
-            if ((worldPosition - hero.transform.position).sqrMagnitude > 49f) return;
 
             float now = Time.unscaledTime;
             if (_localActive.Count + _pendingLocalSpawns.Count >= MaxLocalTracked)
@@ -242,16 +242,21 @@ namespace BetterTogether.Bridge.Sync
             var localHero = _runtime.PlayerSync.LocalHero;
             float z = localHero != null ? localHero.transform.position.z : prefab.transform.position.z;
 
-            // Instantiate under an inactive staging parent with ObjectPoolVfxPatch suppressed so
+            // Instantiate under a persistent inactive staging parent with ObjectPoolVfxPatch suppressed so
             // stripped gameplay scripts (PlayMakerFSM / Enemy / Projectile Awake) NEVER run or ping-pong back!
+            if (_stagingRoot == null)
+            {
+                _stagingRoot = new GameObject("_BT_VfxStaging");
+                _stagingRoot.SetActive(false);
+                UnityEngine.Object.DontDestroyOnLoad(_stagingRoot);
+            }
+
             bool prevSuppress = ObjectPoolVfxPatch.Suppress;
             ObjectPoolVfxPatch.Suppress = true;
             GameObject? ghost = null;
-            var staging = new GameObject("_BT_VfxStaging");
-            staging.SetActive(false);
             try
             {
-                ghost = UnityEngine.Object.Instantiate(prefab, staging.transform);
+                ghost = UnityEngine.Object.Instantiate(prefab, _stagingRoot.transform);
                 ghost.name = $"BT_VfxGhost_{playerId}_{instanceId}";
                 StripGhostComponentsImmediate(ghost);
                 ghost.transform.SetParent(null, false);
@@ -266,7 +271,6 @@ namespace BetterTogether.Bridge.Sync
             }
             finally
             {
-                UnityEngine.Object.Destroy(staging);
                 ObjectPoolVfxPatch.Suppress = prevSuppress;
             }
 
@@ -336,8 +340,8 @@ namespace BetterTogether.Bridge.Sync
                         }
                     }
 
-                    if (found == null && PooledObjectsField != null &&
-                        PooledObjectsField.GetValue(pool) is Dictionary<GameObject, List<GameObject>> dict)
+                    if (found == null && GameInterop.ObjectPoolPooledObjects != null &&
+                        GameInterop.ObjectPoolPooledObjects(pool) is Dictionary<GameObject, List<GameObject>> dict)
                     {
                         foreach (var key in dict.Keys)
                         {
@@ -394,22 +398,13 @@ namespace BetterTogether.Bridge.Sync
                     anim.PlayFromFrame(clip, 0);
             }
 
-            // Activate a primary non-biome-alternate ParticleSystem child if present (e.g. dashDust)
             var allParticles = ghost.GetComponentsInChildren<ParticleSystem>(true);
             for (int i = 0; i < allParticles.Length; i++)
             {
                 var ps = allParticles[i];
                 if (ps == null) continue;
-                string n = ps.gameObject.name;
-                if (n.IndexOf("Grass", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    n.IndexOf("Bone", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    n.IndexOf("Water", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    continue;
-                }
                 ActivateChainToRoot(ps.transform, ghost.transform);
                 ps.Play(true);
-                break;
             }
         }
 
