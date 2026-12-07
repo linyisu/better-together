@@ -86,6 +86,13 @@ namespace BetterTogether.Bridge.Sync
             }
         }
 
+        private const string BgGateWavePrefix = "@bggate:";
+
+        private sealed class BgGateInfo
+        {
+            public bool IsBgGate;
+        }
+
         private struct PendingBattleWaveUpdate
         {
             public uint SceneId;
@@ -98,10 +105,13 @@ namespace BetterTogether.Bridge.Sync
             new ConditionalWeakTable<HealthManager, EnemySpawnInfo>();
         private static readonly ConditionalWeakTable<PlayMakerFSM, FsmOwnerBinding> FsmOwnerTable =
             new ConditionalWeakTable<PlayMakerFSM, FsmOwnerBinding>();
+        private static readonly ConditionalWeakTable<Fsm, BgGateInfo> BgGateInfoTable =
+            new ConditionalWeakTable<Fsm, BgGateInfo>();
 
         private static int _applyingRemoteDamageDepth;
         private static int _applyingRemoteFsmDepth;
         private static int _applyingRemoteBattleStartDepth;
+        private static int _bypassGateInterceptDepth;
 
         public static bool IsApplyingRemoteDamage => _applyingRemoteDamageDepth > 0;
         public static bool IsApplyingRemoteFsmState => _applyingRemoteFsmDepth > 0;
@@ -113,7 +123,14 @@ namespace BetterTogether.Bridge.Sync
         private readonly Dictionary<GameObject, TrackedEnemy> _byGo = new Dictionary<GameObject, TrackedEnemy>(64);
         private readonly Dictionary<string, BattleScene> _battleScenesByName = new Dictionary<string, BattleScene>(8);
         private readonly List<PendingBattleWaveUpdate> _pendingBattleWaves = new List<PendingBattleWaveUpdate>(4);
+        private readonly List<BattleScene> _pendingLockInArenas = new List<BattleScene>(4);
+        private readonly HashSet<BattleScene> _lockedInArenas = new HashSet<BattleScene>();
         private readonly List<(BattleScene Arena, Gate Gate)> _heldArenaGates = new List<(BattleScene, Gate)>(4);
+        private readonly Dictionary<PlayMakerFSM, (string CloseEvent, Vector2 Anchor)> _pendingBgGates =
+            new Dictionary<PlayMakerFSM, (string, Vector2)>(8);
+        private readonly List<PlayMakerFSM> _pendingBgGateSnapshot = new List<PlayMakerFSM>(8);
+        private readonly HashSet<PlayMakerFSM> _closedBgGates = new HashSet<PlayMakerFSM>();
+        private readonly Dictionary<string, PlayMakerFSM> _bgGateByPath = new Dictionary<string, PlayMakerFSM>(8, StringComparer.Ordinal);
         private readonly List<TrackedEnemy> _list = new List<TrackedEnemy>(64);
         private readonly HashSet<uint> _deadInScene = new HashSet<uint>();
         private readonly Dictionary<string, ushort> _ordinalCounts = new Dictionary<string, ushort>(32);
@@ -167,7 +184,13 @@ namespace BetterTogether.Bridge.Sync
             _byGo.Clear();
             _battleScenesByName.Clear();
             _pendingBattleWaves.Clear();
+            _pendingLockInArenas.Clear();
+            _lockedInArenas.Clear();
             _heldArenaGates.Clear();
+            _pendingBgGates.Clear();
+            _pendingBgGateSnapshot.Clear();
+            _closedBgGates.Clear();
+            _bgGateByPath.Clear();
             _currentRemoteStartingArena = null;
             _list.Clear();
             _deadInScene.Clear();
@@ -324,6 +347,7 @@ namespace BetterTogether.Bridge.Sync
 
             FlushPendingBattleWaves(curScene);
             CheckHeldArenaGates();
+            CheckPendingBgGates();
 
             bool isOwner = _runtime.Session.IsSceneOwner(curScene);
             if (!isOwner) return;
@@ -591,11 +615,16 @@ namespace BetterTogether.Bridge.Sync
                     }
                 }
             }
+            if (e.IsBoss)
+                ReleasePendingBossGatesIfNoLiveBoss();
         }
 
         public void OnLocalBattleWave(BattleScene battle, int waveIndex, bool completed)
         {
             if (!_runtime.Session.IsActive || battle == null || IsApplyingRemoteBattleStart) return;
+
+            if (completed && _runtime.Session.IsCurrentSceneOwner())
+                ReleaseArenaGatesAndCamLocks(battle);
 
             bool isOwner = _runtime.Session.IsCurrentSceneOwner();
             // Allow Non-Owner walking into an unstarted arena trigger (`waveIndex == 0 && !completed`)
@@ -613,16 +642,126 @@ namespace BetterTogether.Bridge.Sync
             });
         }
 
+        public bool ShouldDeferArenaLockIn(BattleScene arena)
+        {
+            if (_bypassGateInterceptDepth > 0 || arena == null)
+                return false;
+
+            if (GameInterop.BattleCompleted != null && GameInterop.BattleCompleted(arena))
+                return false;
+
+            if (IsLocalHeroInsideArena(arena))
+            {
+                _pendingLockInArenas.Remove(arena);
+                _lockedInArenas.Add(arena);
+                return false;
+            }
+
+            if (!_pendingLockInArenas.Contains(arena))
+                _pendingLockInArenas.Add(arena);
+            return true;
+        }
+
         public bool ShouldDeferArenaGateClose(Gate gate)
         {
-            if (!IsApplyingRemoteBattleStart || _currentRemoteStartingArena == null || gate == null)
+            if (_bypassGateInterceptDepth > 0 || gate == null)
                 return false;
 
-            if (IsLocalHeroInsideArena(_currentRemoteStartingArena))
+            BattleScene? arena = _currentRemoteStartingArena;
+            if (arena == null)
+                arena = gate.GetComponentInParent<BattleScene>(true);
+            if (arena == null && _pendingLockInArenas.Count == 1)
+                arena = _pendingLockInArenas[0];
+            if (arena == null)
                 return false;
 
-            _heldArenaGates.Add((_currentRemoteStartingArena, gate));
+            if (_lockedInArenas.Contains(arena) || IsLocalHeroInsideArena(arena))
+                return false;
+
+            _heldArenaGates.Add((arena, gate));
             return true;
+        }
+
+        public bool OnBeforeBgGateEvent(Fsm fsm, string eventName)
+        {
+            bool isClose = string.Equals(eventName, "BG CLOSE", StringComparison.Ordinal) ||
+                           string.Equals(eventName, "BG QUICK CLOSE", StringComparison.Ordinal);
+            bool isOpen = !isClose && (
+                          string.Equals(eventName, "BG OPEN", StringComparison.Ordinal) ||
+                          string.Equals(eventName, "BG QUICK OPEN", StringComparison.Ordinal) ||
+                          string.Equals(eventName, "BG DESTROY", StringComparison.Ordinal));
+            if (!isClose && !isOpen)
+                return true;
+
+            PlayMakerFSM? gateFsm = fsm.FsmComponent;
+            if (gateFsm == null || gateFsm.gameObject == null)
+                return true;
+
+            // Leave BattleScene-managed gates to ArenaAsymmetricLockInPatch (`BattleScene.LockInBattle`).
+            if (gateFsm.GetComponentInParent<BattleScene>(true) != null || IsManagedByAnyArena(gateFsm))
+                return true;
+
+            if (!IsPlayMakerBgGate(fsm))
+                return true;
+
+            string gateKey = BuildGateFsmKey(gateFsm);
+            _bgGateByPath[gateKey] = gateFsm;
+
+            if (isOpen)
+            {
+                _pendingBgGates.Remove(gateFsm);
+                _closedBgGates.Remove(gateFsm);
+                if (_bypassGateInterceptDepth == 0 && _runtime.Session.IsCurrentSceneOwner())
+                {
+                    _runtime.EnqueueEvent(new BridgeEvent
+                    {
+                        Kind = BridgeEventKind.LocalBattleWave,
+                        SceneId = _runtime.Session.CurrentSceneId,
+                        TextA = BgGateWavePrefix + gateKey,
+                        IntA = 0,
+                        BoolA = true,
+                    });
+                }
+                return true;
+            }
+
+            // Close event ("BG CLOSE" / "BG QUICK CLOSE")
+            if (_bypassGateInterceptDepth > 0)
+            {
+                _closedBgGates.Add(gateFsm);
+                return true;
+            }
+
+            if (_runtime.Session.IsCurrentSceneOwner())
+            {
+                _runtime.EnqueueEvent(new BridgeEvent
+                {
+                    Kind = BridgeEventKind.LocalBattleWave,
+                    SceneId = _runtime.Session.CurrentSceneId,
+                    TextA = BgGateWavePrefix + gateKey,
+                    IntA = 0,
+                    BoolA = false,
+                });
+            }
+
+            // When playing solo in the current room with no remote trigger, keep 100% vanilla gate behavior.
+            bool multiInRoom = _runtime.Session.CountPlayersInScene(_runtime.Session.CurrentSceneId) > 1;
+            if (!multiInRoom && !IsApplyingRemoteFsmState && !IsApplyingRemoteBattleStart && _runtime.Session.RemotePeers.Count == 0)
+            {
+                _closedBgGates.Add(gateFsm);
+                return true;
+            }
+
+            Vector2 anchor = ResolveBossInteriorAnchor(gateFsm);
+            if (!IsApplyingRemoteFsmState && IsLocalHeroInsideBgGate(gateFsm, anchor))
+            {
+                _closedBgGates.Add(gateFsm);
+                return true;
+            }
+
+            // Local Hornet is still outside (or right inside the doorway frame) — hold gate open until they step in!
+            _pendingBgGates[gateFsm] = (eventName, anchor);
+            return false;
         }
 
         public void HandleRemotePose(uint sceneId, uint entityId, in InterpolatedPose pose)
@@ -811,6 +950,12 @@ namespace BetterTogether.Bridge.Sync
         {
             if (sceneId != _runtime.Session.CurrentSceneId || string.IsNullOrEmpty(battleObjName)) return;
 
+            if (battleObjName.StartsWith(BgGateWavePrefix, StringComparison.Ordinal))
+            {
+                HandleRemoteBgGateState(battleObjName.Substring(BgGateWavePrefix.Length), isOpen: completed);
+                return;
+            }
+
             bool isOwner = _runtime.Session.IsSceneOwner(sceneId);
             // SceneOwner only accepts remote wave=0 start requests when a Guest stepped into the arena first
             if (isOwner && (completed || waveIndex > 0))
@@ -918,19 +1063,30 @@ namespace BetterTogether.Bridge.Sync
 
         private void ReleaseArenaGatesAndCamLocks(BattleScene battle)
         {
-            if (GameInterop.BattleGates != null)
+            _pendingLockInArenas.Remove(battle);
+            _lockedInArenas.Remove(battle);
+
+            _bypassGateInterceptDepth++;
+            try
             {
-                var gates = GameInterop.BattleGates(battle);
-                if (gates != null)
+                if (GameInterop.BattleGates != null)
                 {
-                    for (int i = 0; i < gates.Length; i++)
+                    var gates = GameInterop.BattleGates(battle);
+                    if (gates != null)
                     {
-                        if (gates[i] != null)
+                        for (int i = 0; i < gates.Length; i++)
                         {
-                            try { gates[i].SendEvent("BG OPEN"); } catch { }
+                            if (gates[i] != null)
+                            {
+                                try { gates[i].SendEvent("BG OPEN"); } catch { }
+                            }
                         }
                     }
                 }
+            }
+            finally
+            {
+                _bypassGateInterceptDepth--;
             }
 
             if (GameInterop.BattleCamLocks != null)
@@ -982,6 +1138,32 @@ namespace BetterTogether.Bridge.Sync
 
         private void CheckHeldArenaGates()
         {
+            for (int i = _pendingLockInArenas.Count - 1; i >= 0; i--)
+            {
+                var arena = _pendingLockInArenas[i];
+                if (arena == null || (GameInterop.BattleCompleted != null && GameInterop.BattleCompleted(arena)))
+                {
+                    _pendingLockInArenas.RemoveAt(i);
+                    continue;
+                }
+
+                if (IsLocalHeroInsideArena(arena))
+                {
+                    _pendingLockInArenas.RemoveAt(i);
+                    _lockedInArenas.Add(arena);
+                    _bypassGateInterceptDepth++;
+                    try
+                    {
+                        GameInterop.BattleLockIn?.Invoke(arena);
+                    }
+                    catch { }
+                    finally
+                    {
+                        _bypassGateInterceptDepth--;
+                    }
+                }
+            }
+
             if (_heldArenaGates.Count == 0) return;
             for (int i = _heldArenaGates.Count - 1; i >= 0; i--)
             {
@@ -992,10 +1174,13 @@ namespace BetterTogether.Bridge.Sync
                     continue;
                 }
 
-                if (IsLocalHeroInsideArena(arena))
+                if (_lockedInArenas.Contains(arena) || IsLocalHeroInsideArena(arena))
                 {
                     _heldArenaGates.RemoveAt(i);
-                    try { gate.ForceClose(); } catch { }
+                    _bypassGateInterceptDepth++;
+                    try { gate.ForceClose(); }
+                    catch { }
+                    finally { _bypassGateInterceptDepth--; }
                 }
             }
         }
@@ -1004,14 +1189,367 @@ namespace BetterTogether.Bridge.Sync
         {
             var hero = _runtime.PlayerSync.LocalHero;
             if (hero == null || arena == null) return false;
-            var cols = arena.GetComponents<Collider2D>();
             Vector2 heroPos = hero.transform.position;
+
+            if (GameInterop.BattleBoxCollider != null)
+            {
+                var box = GameInterop.BattleBoxCollider(arena);
+                if (box != null && ColliderContainsPoint(box, heroPos))
+                    return true;
+            }
+
+            if (GameInterop.BattlePolygonCollider != null)
+            {
+                var poly = GameInterop.BattlePolygonCollider(arena);
+                if (poly != null && ColliderContainsPoint(poly, heroPos))
+                    return true;
+            }
+
+            var cols = arena.GetComponents<Collider2D>();
             for (int i = 0; i < cols.Length; i++)
             {
-                if (cols[i] != null && cols[i].OverlapPoint(heroPos))
+                if (cols[i] != null && ColliderContainsPoint(cols[i], heroPos))
                     return true;
             }
             return false;
+        }
+
+        /// <summary>
+        /// Evaluates 2D point containment even after `BattleScene.StartBattle()` sets `collider.enabled = false`
+        /// (where Unity's `Collider2D.OverlapPoint` unconditionally returns `false`!).
+        /// </summary>
+        private static bool ColliderContainsPoint(Collider2D col, Vector2 worldPt)
+        {
+            if (col.enabled && col.gameObject.activeInHierarchy)
+                return col.OverlapPoint(worldPt);
+
+            Vector2 local = (Vector2)col.transform.InverseTransformPoint(worldPt) - col.offset;
+            switch (col)
+            {
+                case BoxCollider2D box:
+                    return Mathf.Abs(local.x) <= box.size.x * 0.5f && Mathf.Abs(local.y) <= box.size.y * 0.5f;
+                case CircleCollider2D circle:
+                    return local.sqrMagnitude <= circle.radius * circle.radius;
+                case CapsuleCollider2D cap:
+                    return Mathf.Abs(local.x) <= cap.size.x * 0.5f && Mathf.Abs(local.y) <= cap.size.y * 0.5f;
+                case PolygonCollider2D poly:
+                    for (int p = 0; p < poly.pathCount; p++)
+                    {
+                        if (PointInPolygon(poly.GetPath(p), local))
+                            return true;
+                    }
+                    return false;
+                default:
+                    return false;
+            }
+        }
+
+        private static bool PointInPolygon(Vector2[] pts, Vector2 pt)
+        {
+            bool inside = false;
+            for (int i = 0, j = pts.Length - 1; i < pts.Length; j = i++)
+            {
+                if ((pts[i].y > pt.y) != (pts[j].y > pt.y) &&
+                    pt.x < (pts[j].x - pts[i].x) * (pt.y - pts[i].y) / (pts[j].y - pts[i].y) + pts[i].x)
+                {
+                    inside = !inside;
+                }
+            }
+            return inside;
+        }
+
+        private bool IsManagedByAnyArena(PlayMakerFSM gateFsm)
+        {
+            if (GameInterop.BattleGates == null) return false;
+            foreach (var kv in _battleScenesByName)
+            {
+                var arena = kv.Value;
+                if (arena == null) continue;
+                var gates = GameInterop.BattleGates(arena);
+                if (gates == null) continue;
+                for (int i = 0; i < gates.Length; i++)
+                {
+                    if (gates[i] == gateFsm)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsPlayMakerBgGate(Fsm fsm)
+        {
+            if (BgGateInfoTable.TryGetValue(fsm, out BgGateInfo? cached))
+                return cached.IsBgGate;
+
+            var states = fsm.States;
+            // Do not read uninitialized FSM templates
+            if (states != null && states.Length > 0 && !states[0].IsInitialized)
+                return false;
+
+            bool hasClose = false;
+            bool hasOpen = false;
+            var globals = fsm.GlobalTransitions;
+            if (globals != null)
+            {
+                for (int i = 0; i < globals.Length; i++)
+                {
+                    string? ev = globals[i]?.EventName;
+                    if (ev == "BG CLOSE" || ev == "BG QUICK CLOSE") hasClose = true;
+                    else if (ev == "BG OPEN" || ev == "BG QUICK OPEN" || ev == "BG DESTROY") hasOpen = true;
+                }
+            }
+            if (states != null && (!hasClose || !hasOpen))
+            {
+                for (int s = 0; s < states.Length && (!hasClose || !hasOpen); s++)
+                {
+                    var trans = states[s]?.Transitions;
+                    if (trans == null) continue;
+                    for (int t = 0; t < trans.Length; t++)
+                    {
+                        string? ev = trans[t]?.EventName;
+                        if (ev == "BG CLOSE" || ev == "BG QUICK CLOSE") hasClose = true;
+                        else if (ev == "BG OPEN" || ev == "BG QUICK OPEN" || ev == "BG DESTROY") hasOpen = true;
+                    }
+                }
+            }
+
+            var info = new BgGateInfo { IsBgGate = hasClose && hasOpen };
+            BgGateInfoTable.Add(fsm, info);
+            return info.IsBgGate;
+        }
+
+        private static string BuildGateFsmKey(PlayMakerFSM gateFsm)
+        {
+            string path = BuildHierarchyPath(gateFsm.transform);
+            string fsmName = gateFsm.FsmName ?? string.Empty;
+            return string.IsNullOrEmpty(fsmName) ? path : $"{path}::{fsmName}";
+        }
+
+        private PlayMakerFSM? FindBgGateByKey(string gateKey)
+        {
+            if (_bgGateByPath.TryGetValue(gateKey, out var cached) && cached != null)
+                return cached;
+
+            string activeScene = SceneManager.GetActiveScene().name;
+            var allFsms = UnityEngine.Object.FindObjectsByType<PlayMakerFSM>(
+                FindObjectsInactive.Include, FindObjectsSortMode.None);
+            for (int i = 0; i < allFsms.Length; i++)
+            {
+                var pfsm = allFsms[i];
+                if (pfsm == null || pfsm.Fsm == null || !SceneMembership.BelongsToActiveRoom(pfsm.gameObject.scene, activeScene))
+                    continue;
+                if (!IsPlayMakerBgGate(pfsm.Fsm))
+                    continue;
+                string k = BuildGateFsmKey(pfsm);
+                _bgGateByPath[k] = pfsm;
+            }
+
+            return _bgGateByPath.TryGetValue(gateKey, out cached) ? cached : null;
+        }
+
+        private void HandleRemoteBgGateState(string gateKey, bool isOpen)
+        {
+            if (_runtime.Session.IsCurrentSceneOwner()) return;
+            PlayMakerFSM? gateFsm = FindBgGateByKey(gateKey);
+            if (gateFsm == null) return;
+
+            if (isOpen)
+            {
+                bool wasClosedOrPending = _pendingBgGates.Remove(gateFsm) | _closedBgGates.Remove(gateFsm);
+                if (wasClosedOrPending)
+                {
+                    _bypassGateInterceptDepth++;
+                    try { gateFsm.SendEvent("BG OPEN"); }
+                    catch { }
+                    finally { _bypassGateInterceptDepth--; }
+                }
+                return;
+            }
+
+            if (_closedBgGates.Contains(gateFsm) || _pendingBgGates.ContainsKey(gateFsm))
+                return;
+
+            Vector2 anchor = ResolveBossInteriorAnchor(gateFsm);
+            _pendingBgGates[gateFsm] = ("BG CLOSE", anchor);
+            CheckPendingBgGates();
+        }
+
+        private Vector2 ResolveBossInteriorAnchor(PlayMakerFSM gateFsm)
+        {
+            Vector2 gatePos = GetGateCenter(gateFsm, out _);
+
+            // 1. Prefer live Boss position in the active room
+            TrackedEnemy? bestBoss = null;
+            float bestBossSq = float.MaxValue;
+            for (int i = 0; i < _list.Count; i++)
+            {
+                var e = _list[i];
+                if (e.Dead || !e.IsBoss || e.Hm == null || !e.Hm.gameObject.activeInHierarchy) continue;
+                float sq = ((Vector2)e.Hm.transform.position - gatePos).sqrMagnitude;
+                if (sq > 0.25f && sq < bestBossSq)
+                {
+                    bestBossSq = sq;
+                    bestBoss = e;
+                }
+            }
+            if (bestBoss != null)
+                return bestBoss.Hm.transform.position;
+
+            // 2. Fallback: same-scene remote teammate avatar who triggered the encounter inside the room
+            uint myScene = _runtime.Session.CurrentSceneId;
+            foreach (var kv in _runtime.Session.RemotePeers)
+            {
+                var p = kv.Value;
+                if (p.SceneId == myScene && p.Avatar != null && p.Avatar.IsVisible)
+                {
+                    Vector2 peerPos = p.Avatar.transform.position;
+                    if ((peerPos - gatePos).sqrMagnitude > 0.5f)
+                        return peerPos;
+                }
+            }
+
+            // 3. Fallback: nearest live enemy in the room
+            for (int i = 0; i < _list.Count; i++)
+            {
+                var e = _list[i];
+                if (e.Dead || e.Hm == null || !e.Hm.gameObject.activeInHierarchy) continue;
+                Vector2 ep = e.Hm.transform.position;
+                if ((ep - gatePos).sqrMagnitude > 0.5f)
+                    return ep;
+            }
+
+            return gatePos + Vector2.right * 4f;
+        }
+
+        private static Vector2 GetGateCenter(PlayMakerFSM gateFsm, out bool isHorizontalHatch)
+        {
+            isHorizontalHatch = false;
+            var col = gateFsm.GetComponent<Collider2D>() ?? gateFsm.GetComponentInChildren<Collider2D>(true);
+            if (col != null && col.bounds.size.sqrMagnitude > 0.01f)
+            {
+                Vector3 sz = col.bounds.size;
+                isHorizontalHatch = sz.x > sz.y * 1.4f;
+                return col.bounds.center;
+            }
+            return gateFsm.transform.position;
+        }
+
+        private bool IsLocalHeroInsideBgGate(PlayMakerFSM gateFsm, Vector2 interiorAnchor, float minInwardClearance = 1.6f)
+        {
+            var hero = _runtime.PlayerSync.LocalHero;
+            if (hero == null || gateFsm == null) return false;
+
+            Vector2 heroPos = hero.transform.position;
+            Vector2 gatePos = GetGateCenter(gateFsm, out bool isHorizontalHatch);
+            if (isHorizontalHatch)
+            {
+                float ny = interiorAnchor.y >= gatePos.y ? 1f : -1f;
+                float inward = (heroPos.y - gatePos.y) * ny;
+                float ortho = Mathf.Abs(heroPos.x - gatePos.x);
+                return inward >= minInwardClearance && ortho <= 24f;
+            }
+            else
+            {
+                float nx = interiorAnchor.x >= gatePos.x ? 1f : -1f;
+                float inward = (heroPos.x - gatePos.x) * nx;
+                float ortho = Mathf.Abs(heroPos.y - gatePos.y);
+                return inward >= minInwardClearance && ortho <= 18f;
+            }
+        }
+
+        private void CheckPendingBgGates()
+        {
+            if (_pendingBgGates.Count == 0 || _runtime.PlayerSync.LocalHero == null)
+                return;
+
+            _pendingBgGateSnapshot.Clear();
+            foreach (var kv in _pendingBgGates)
+                _pendingBgGateSnapshot.Add(kv.Key);
+
+            // Clean destroyed gates and refresh anchors against live Boss position
+            bool allSatisfied = true;
+            int validCount = 0;
+            for (int i = 0; i < _pendingBgGateSnapshot.Count; i++)
+            {
+                var gateFsm = _pendingBgGateSnapshot[i];
+                if (gateFsm == null || gateFsm.gameObject == null)
+                {
+                    _pendingBgGates.Remove(gateFsm!);
+                    continue;
+                }
+
+                validCount++;
+                var entry = _pendingBgGates[gateFsm];
+                Vector2 refreshedAnchor = ResolveBossInteriorAnchor(gateFsm);
+                if ((refreshedAnchor - (Vector2)gateFsm.transform.position).sqrMagnitude > 0.5f)
+                {
+                    entry = (entry.CloseEvent, refreshedAnchor);
+                    _pendingBgGates[gateFsm] = entry;
+                }
+
+                if (!IsLocalHeroInsideBgGate(gateFsm, entry.Anchor, minInwardClearance: 1.8f))
+                    allSatisfied = false;
+            }
+
+            if (validCount == 0 || !allSatisfied)
+                return;
+
+            // Local Hornet has stepped past the doorway into the Boss arena — lock all room gates behind them!
+            for (int i = 0; i < _pendingBgGateSnapshot.Count; i++)
+            {
+                var gateFsm = _pendingBgGateSnapshot[i];
+                if (gateFsm == null || !_pendingBgGates.TryGetValue(gateFsm, out var entry))
+                    continue;
+
+                _pendingBgGates.Remove(gateFsm);
+                _closedBgGates.Add(gateFsm);
+                _bypassGateInterceptDepth++;
+                try
+                {
+                    gateFsm.SendEvent(entry.CloseEvent);
+                }
+                catch { }
+                finally
+                {
+                    _bypassGateInterceptDepth--;
+                }
+            }
+        }
+
+        private void ReleasePendingBossGatesIfNoLiveBoss()
+        {
+            for (int i = 0; i < _list.Count; i++)
+            {
+                var e = _list[i];
+                if (!e.Dead && e.IsBoss && e.Hm != null && e.Hm.hp > 0)
+                    return;
+            }
+
+            _pendingBgGates.Clear();
+            if (_closedBgGates.Count > 0)
+            {
+                _pendingBgGateSnapshot.Clear();
+                foreach (var g in _closedBgGates)
+                    _pendingBgGateSnapshot.Add(g);
+                _closedBgGates.Clear();
+
+                _bypassGateInterceptDepth++;
+                try
+                {
+                    for (int i = 0; i < _pendingBgGateSnapshot.Count; i++)
+                    {
+                        var g = _pendingBgGateSnapshot[i];
+                        if (g != null && g.gameObject != null)
+                        {
+                            try { g.SendEvent("BG OPEN"); } catch { }
+                        }
+                    }
+                }
+                finally
+                {
+                    _bypassGateInterceptDepth--;
+                }
+            }
         }
 
         private void ApplyRemoteDeath(uint entityId)
@@ -1037,6 +1575,9 @@ namespace BetterTogether.Bridge.Sync
             {
                 e.SuppressLocalBroadcast = false;
             }
+
+            if (e.IsBoss)
+                ReleasePendingBossGatesIfNoLiveBoss();
         }
 
         private float GetCoopDivisor(TrackedEnemy e)

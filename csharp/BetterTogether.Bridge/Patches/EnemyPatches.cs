@@ -252,6 +252,17 @@ namespace BetterTogether.Bridge.Patches
         }
     }
 
+    [HarmonyPatch(typeof(BattleScene), "EndBattle")]
+    internal static class BattleEndPatch
+    {
+        private static void Prefix(BattleScene __instance)
+        {
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive || __instance == null) return;
+            rt.EnemySync.OnLocalBattleWave(__instance, __instance.currentWave, completed: true);
+        }
+    }
+
     /// <summary>
     /// Suppresses independent wave enemy-death counting on Non-Owner so Non-Owner follows
     /// SceneOwner's authoritative wave progressions instead of double-advancing waves.
@@ -281,7 +292,25 @@ namespace BetterTogether.Bridge.Patches
     }
 
     /// <summary>
-    /// Asymmetric Arena Gate Guard: when an arena starts remotely while local Hornet is still outside
+    /// Per-Player One-Way Arena Lock-In: when a BattleScene (Boss arena or gauntlet) starts while
+    /// local Hornet is still outside its trigger volume, keep `LockInBattle` (gates + camLocks)
+    /// open for local Hornet so they can enter to help — and lock the door behind them the moment
+    /// they step inside!
+    /// </summary>
+    [HarmonyPatch(typeof(BattleScene), "LockInBattle")]
+    internal static class ArenaAsymmetricLockInPatch
+    {
+        private static bool Prefix(BattleScene __instance)
+        {
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive || __instance == null)
+                return true;
+            return !rt.EnemySync.ShouldDeferArenaLockIn(__instance);
+        }
+    }
+
+    /// <summary>
+    /// Asymmetric Arena Gate Guard: when an arena starts while local Hornet is still outside
     /// its trigger collider in the same room, keep `Gate.ForceClose` open until local Hornet walks in!
     /// </summary>
     [HarmonyPatch(typeof(Gate), nameof(Gate.ForceClose))]
@@ -293,6 +322,29 @@ namespace BetterTogether.Bridge.Patches
             if (rt == null || !rt.Session.IsActive || __instance == null)
                 return true;
             return !rt.EnemySync.ShouldDeferArenaGateClose(__instance);
+        }
+    }
+
+    /// <summary>
+    /// Per-Player One-Way PlayMaker Boss Gate Guard (`BG CLOSE` / `BG QUICK CLOSE` / `BG OPEN`):
+    /// keeps PlayMaker boss doors open for teammates outside the boss arena, then closes the gate
+    /// behind them once they cross into the arena so they cannot escape mid-fight.
+    /// </summary>
+    [HarmonyPatch(typeof(Fsm), nameof(Fsm.ProcessEvent), new[] { typeof(FsmEvent), typeof(FsmEventData) })]
+    internal static class BossGateAsymmetricProcessEventPatch
+    {
+        private static bool Prefix(Fsm __instance, FsmEvent? fsmEvent)
+        {
+            if (fsmEvent == null) return true;
+            string? ev = fsmEvent.Name;
+            if (ev == null || ev.Length < 7 || ev[0] != 'B' || ev[1] != 'G')
+                return true;
+
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive || __instance == null)
+                return true;
+
+            return rt.EnemySync.OnBeforeBgGateEvent(__instance, ev);
         }
     }
 
@@ -495,7 +547,12 @@ namespace BetterTogether.Bridge.Patches
         {
             if (__result) return;
             var rt = BridgeRuntime.Instance;
-            if (rt == null || !rt.Session.IsActive) return;
+            if (rt == null || !rt.Session.IsActive || !rt.Session.IsCurrentSceneOwner()) return;
+
+            // Only let enemy aggro/vision AlertRanges see remote teammates — never room/doorway/cutscene
+            // triggers, which would otherwise lock gates prematurely on a player standing outside!
+            if (__instance.GetComponentInParent<HealthManager>(true) == null)
+                return;
 
             var col = __instance.GetComponent<Collider2D>();
             if (col == null) return;

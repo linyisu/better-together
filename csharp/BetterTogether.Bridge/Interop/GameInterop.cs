@@ -155,7 +155,13 @@ namespace BetterTogether.Bridge.Interop
         public static readonly AccessTools.FieldRef<BattleScene, GameObject[]?>? BattleCamLocks =
             TryFieldRef<BattleScene, GameObject[]?>("camLocks");
         public static readonly AccessTools.FieldRef<BattleScene, PlayMakerFSM[]?>? BattleGates =
-            TryFieldRef<BattleScene, PlayMakerFSM[]?>("gates");
+            TryFieldRef<BattleScene, PlayMakerFSM[]?>("gateFsms");
+        public static readonly AccessTools.FieldRef<BattleScene, BoxCollider2D?>? BattleBoxCollider =
+            TryFieldRef<BattleScene, BoxCollider2D?>("boxCollider2D");
+        public static readonly AccessTools.FieldRef<BattleScene, PolygonCollider2D?>? BattlePolygonCollider =
+            TryFieldRef<BattleScene, PolygonCollider2D?>("polygonCollider2D");
+        public static readonly Action<BattleScene>? BattleLockIn =
+            CompileVoidMethod<BattleScene>("LockInBattle");
         public static readonly Action<BattleScene>? BattleCompletedCall =
             CompileVoidMethod<BattleScene>("BattleCompleted");
         public static readonly Func<BattleScene, int, System.Collections.IEnumerator?>? BattleStartWave =
