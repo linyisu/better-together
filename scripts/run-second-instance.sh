@@ -106,11 +106,26 @@ for entry in "${GAME_DIR}/${GAME_BIN_NAME}_Data"/*; do
 done
 
 # 拷贝 BepInEx core，软链 plugins，保留独立的 config / cache / LogOutput.log
-rm -rf "${MIRROR_DIR}/BepInEx/core" "${MIRROR_DIR}"/preloader_*.log "${MIRROR_DIR}"/mono_crash.*
+rm -rf "${MIRROR_DIR}/BepInEx/core" "${MIRROR_DIR}/BepInEx/LogOutput.log" "${MIRROR_DIR}"/preloader_*.log "${MIRROR_DIR}"/mono_crash.*
 cp -rf "${GAME_DIR}/BepInEx/core" "${MIRROR_DIR}/BepInEx/core"
 ln -sfn "${GAME_DIR}/BepInEx/plugins" "${MIRROR_DIR}/BepInEx/plugins"
 if [ -d "${GAME_DIR}/BepInEx/patchers" ]; then
     ln -sfn "${GAME_DIR}/BepInEx/patchers" "${MIRROR_DIR}/BepInEx/patchers"
+fi
+
+# 写入 BepInEx.cfg 并强制开启 ForceBepInExTTYDriver = true（修复从交互式终端 PTY 启动时 Mono TermInfoDriver CStreamWriter InvalidCastException）
+BEP_CFG="${MIRROR_DIR}/BepInEx/config/BepInEx.cfg"
+if [ -f "${GAME_DIR}/BepInEx/config/BepInEx.cfg" ]; then
+    sed 's/^ForceBepInExTTYDriver = false/ForceBepInExTTYDriver = true/' \
+        "${GAME_DIR}/BepInEx/config/BepInEx.cfg" > "${BEP_CFG}"
+else
+    cat > "${BEP_CFG}" <<EOF
+[Logging.Console]
+Enabled = false
+ForceBepInExTTYDriver = true
+[Logging.Disk]
+Enabled = true
+EOF
 fi
 
 # 2. 首次运行时同步一份按键 prefs（绝不复制任何 .dat 存档文件），并将副窗口默认设为窗口化 1280x720
@@ -171,4 +186,5 @@ exec "${MIRROR_DIR}/run_bepinex.sh" \
     -screen-fullscreen 0 \
     -screen-width 1280 \
     -screen-height 720 \
-    -logfile "${UNITY_LOG}"
+    -logfile "${UNITY_LOG}" \
+    </dev/null >"${SANDBOX_ROOT}/stdout-inst2.log" 2>&1
