@@ -54,6 +54,8 @@ TARGET_ARCH="$(detect_target_arch "${GAME_BIN}")"
 export DOORSTOP_ENABLED="1"
 export DOORSTOP_TARGET_ASSEMBLY="${BASEDIR}/BepInEx/core/BepInEx.Preloader.dll"
 export DOORSTOP_IGNORE_DISABLED_ENV="0"
+# Prevent BepInEx 5.4 LinuxConsoleDriver / Mono TermInfoDriver CStreamWriter InvalidCastException when launched from interactive terminals (ghostty/xterm)
+export TERM="dumb"
 
 # Expose arch-specific native dir first (native/x86_64 or native/aarch64), then plugin dir and game root
 PLUGIN_DIR="${BASEDIR}/BepInEx/plugins/BetterTogether"

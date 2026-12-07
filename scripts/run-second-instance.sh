@@ -105,8 +105,9 @@ for entry in "${GAME_DIR}/${GAME_BIN_NAME}_Data"/*; do
     fi
 done
 
-# 软链最新编译安装的 BepInEx core 与 plugins，同时保留独立的 config / cache / LogOutput.log
-ln -sfn "${GAME_DIR}/BepInEx/core" "${MIRROR_DIR}/BepInEx/core"
+# 拷贝 BepInEx core，软链 plugins，保留独立的 config / cache / LogOutput.log
+rm -rf "${MIRROR_DIR}/BepInEx/core" "${MIRROR_DIR}"/preloader_*.log "${MIRROR_DIR}"/mono_crash.*
+cp -rf "${GAME_DIR}/BepInEx/core" "${MIRROR_DIR}/BepInEx/core"
 ln -sfn "${GAME_DIR}/BepInEx/plugins" "${MIRROR_DIR}/BepInEx/plugins"
 if [ -d "${GAME_DIR}/BepInEx/patchers" ]; then
     ln -sfn "${GAME_DIR}/BepInEx/patchers" "${MIRROR_DIR}/BepInEx/patchers"
@@ -146,6 +147,7 @@ fi
 export TEMP="${SANDBOX_TMP}"
 export TMP="${SANDBOX_TMP}"
 export TMPDIR="${SANDBOX_TMP}"
+export TERM="dumb"
 export XDG_CONFIG_HOME="${SANDBOX_CONFIG}"
 export BT_CONFIG_FILE="${BT_CFG}"
 export BT_DISABLE_STEAM="1"
