@@ -2,12 +2,14 @@
 # ============================================================================
 # Better-Together 本机双开测试启动脚本 (Linux / Wayland / niri / X11)
 #
-# 解决了 Unity Linux 单机单实例锁与存档冲突的 4 个底层限制，无需修改任何游戏原文件：
-# 1. 独立 $TEMP 目录：绕过 boot.config 中 `single-instance=` 在 /tmp 下的文件锁
-# 2. 独立 $XDG_CONFIG_HOME：隔离第二个窗口的 Unity 存档与 prefs，绝不触碰主号真实存档
-# 3. 独立 $BT_CONFIG_FILE + BT_DISABLE_STEAM=1：拥有独立昵称(Hornet-2)、独立 UUID、
-#    青色斗篷(CloakHueShift=0.55) 与默认直连地址 127.0.0.1:27102，不与主窗口争抢同一个 Steam IPC
-# 4. BT_RUN_IN_BACKGROUND=1：双窗口并排切换焦点时双方均保持满帧运行，不掉到 1.5 FPS
+# 彻底解决 Unity 6000 Linux 单实例锁与存档冲突（零拷贝软链目录，仅复制 15KB 启动桩，绝不修改原游戏目录）：
+# 1. 零空间镜像目录 (game-dir)：复制 15KB 主程序桩 + 剔除 boot.config 中的 `single-instance=`，
+#    彻底绕过 Unity 6000 在可执行文件旁创建的 `unity.lock` 单实例锁！
+# 2. 独立 BepInEx/{config,cache,LogOutput.log} 与独立 $XDG_CONFIG_HOME：
+#    隔离 2 号窗口的日志、Harmony 缓存及 Unity 存档，绝不触碰主窗口真实存档。
+# 3. 独立联机身份 (Hornet-2 + 青色斗篷 CloakHueShift=0.55 + 默认直连 127.0.0.1:27102)
+#    并设置 BT_DISABLE_STEAM=1 避免与主窗口争抢同一个 Steam 账号会话。
+# 4. BT_RUN_IN_BACKGROUND=1：在 niri 分屏切换焦点时双窗口均保持满帧运行。
 #
 # 用法:
 #   ./scripts/run-second-instance.sh [--no-gamepad] ["/path/to/Hollow Knight Silksong"]
@@ -63,21 +65,54 @@ if ! GAME_DIR="$(find_silksong_dir)"; then
     exit 1
 fi
 
-LAUNCHER="${GAME_DIR}/run_bepinex.sh"
-if [ ! -x "${LAUNCHER}" ]; then
-    echo "❌ 未找到 ${LAUNCHER}，请先运行 ./packaging/install-linux.sh 安装 Mod。" >&2
+if [ ! -x "${GAME_DIR}/run_bepinex.sh" ]; then
+    echo "❌ 未找到 ${GAME_DIR}/run_bepinex.sh，请先运行 ./packaging/install-linux.sh 安装 Mod。" >&2
     exit 1
 fi
 
 SANDBOX_ROOT="${HOME}/.local/share/better-together-dev/instance-2"
 SANDBOX_TMP="/tmp/bt-silksong-inst2-${USER:-local}"
 SANDBOX_CONFIG="${SANDBOX_ROOT}/xdg-config"
-BT_CFG="${SANDBOX_ROOT}/com.bettertogether.silksong.cfg"
+MIRROR_DIR="${SANDBOX_ROOT}/game-dir"
+MIRROR_DATA="${MIRROR_DIR}/${GAME_BIN_NAME}_Data"
+BT_CFG="${MIRROR_DIR}/BepInEx/config/com.bettertogether.silksong.cfg"
 UNITY_LOG="${SANDBOX_ROOT}/Player-inst2.log"
 
-mkdir -p "${SANDBOX_ROOT}" "${SANDBOX_TMP}" "${SANDBOX_CONFIG}"
+mkdir -p "${SANDBOX_ROOT}" "${SANDBOX_TMP}" "${SANDBOX_CONFIG}" \
+         "${MIRROR_DATA}" "${MIRROR_DIR}/BepInEx/config" "${MIRROR_DIR}/BepInEx/cache"
 
-# 首次运行时自动同步一份真实窗口的按键/画质 prefs（不复制任何 .dat 存档文件），方便直接窗口化游玩
+# 1. 构建零空间镜像目录（复制 15KB ELF 启动桩使 /proc/self/exe 指向镜像目录，其余大文件全部软链）
+cp -f "${GAME_DIR}/${GAME_BIN_NAME}" "${MIRROR_DIR}/${GAME_BIN_NAME}"
+cp -f "${GAME_DIR}/run_bepinex.sh" "${MIRROR_DIR}/run_bepinex.sh"
+chmod +x "${MIRROR_DIR}/${GAME_BIN_NAME}" "${MIRROR_DIR}/run_bepinex.sh"
+
+for so_file in UnityPlayer.so libdoorstop.so libdecor-0.so.0 libdecor-cairo.so; do
+    if [ -e "${GAME_DIR}/${so_file}" ]; then
+        ln -sfn "${GAME_DIR}/${so_file}" "${MIRROR_DIR}/${so_file}"
+    fi
+done
+
+# 写入 steam_appid.txt 防止脱离 Steam 启动器直跑时触发 SteamAPI_RestartAppIfNecessary 秒退
+echo "1030300" > "${MIRROR_DIR}/steam_appid.txt"
+
+# 软链 Data 下除 boot.config 外的全部资源目录，并生成去掉 `single-instance=` 的独立 boot.config
+for entry in "${GAME_DIR}/${GAME_BIN_NAME}_Data"/*; do
+    base="$(basename "${entry}")"
+    if [ "${base}" = "boot.config" ]; then
+        grep -v '^single-instance' "${entry}" > "${MIRROR_DATA}/boot.config" || true
+    else
+        ln -sfn "${entry}" "${MIRROR_DATA}/${base}"
+    fi
+done
+
+# 软链最新编译安装的 BepInEx core 与 plugins，同时保留独立的 config / cache / LogOutput.log
+ln -sfn "${GAME_DIR}/BepInEx/core" "${MIRROR_DIR}/BepInEx/core"
+ln -sfn "${GAME_DIR}/BepInEx/plugins" "${MIRROR_DIR}/BepInEx/plugins"
+if [ -d "${GAME_DIR}/BepInEx/patchers" ]; then
+    ln -sfn "${GAME_DIR}/BepInEx/patchers" "${MIRROR_DIR}/BepInEx/patchers"
+fi
+
+# 2. 首次运行时同步一份按键 prefs（绝不复制任何 .dat 存档文件），并将副窗口默认设为窗口化 1280x720
 REAL_UNITY_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/unity3d/Team Cherry/Hollow Knight Silksong"
 SANDBOX_UNITY_DIR="${SANDBOX_CONFIG}/unity3d/Team Cherry/Hollow Knight Silksong"
 if [ ! -f "${SANDBOX_UNITY_DIR}/prefs" ] && [ -f "${REAL_UNITY_DIR}/prefs" ]; then
@@ -85,10 +120,14 @@ if [ ! -f "${SANDBOX_UNITY_DIR}/prefs" ] && [ -f "${REAL_UNITY_DIR}/prefs" ]; th
     cp -f "${REAL_UNITY_DIR}/prefs" "${SANDBOX_UNITY_DIR}/prefs"
 fi
 
-# 首次生成 2 号实例专属联机配置（青色斗篷 + 默认局域网直连 127.0.0.1:27102）
+# 3. 首次生成 2 号实例专属联机配置（Hornet-2 + 青色斗篷 + 默认局域网直连 127.0.0.1:27102）
 if [ ! -f "${BT_CFG}" ]; then
-    UUID2="$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d '-' || date +%s%N)"
-    cat > "${BT_CFG}" <<EOF
+    OLD_CFG="${SANDBOX_ROOT}/com.bettertogether.silksong.cfg"
+    if [ -f "${OLD_CFG}" ]; then
+        cp -f "${OLD_CFG}" "${BT_CFG}"
+    else
+        UUID2="$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d '-' || date +%s%N)"
+        cat > "${BT_CFG}" <<EOF
 [General]
 PlayerName = Hornet-2
 PersistentPlayerUuid = ${UUID2}
@@ -101,6 +140,7 @@ PreferredBackend = DirectLan
 [Gameplay]
 CloakHueShift = 0.55
 EOF
+    fi
 fi
 
 export TEMP="${SANDBOX_TMP}"
@@ -114,23 +154,18 @@ export SteamAppId="1030300"
 export SteamGameId="1030300"
 
 if [ "${NO_GAMEPAD}" -eq 1 ]; then
-    # 屏蔽副窗口手柄设备，实现「主窗口用手柄、副窗口用键盘」同机双人操作！
     export SDL_JOYSTICK_DEVICE="/dev/null"
     export SDL_GAMECONTROLLERCONFIG=""
 fi
 
 echo "============================================================"
 echo " 🚀 启动《丝之歌》本地 2 号测试实例 (Hornet-2)"
-echo " • 独立锁目录  : ${SANDBOX_TMP}"
-echo " • 独立配置/存档: ${SANDBOX_ROOT}"
-echo " • 联机建议    : 主窗口在「联机 -> 局域网直连 (IP)」或「房间码 (iroh)」建房；"
-echo "                 2 号窗口进入「联机 -> 局域网直连」直接连 127.0.0.1:27102 即可！"
-if [ "${NO_GAMEPAD}" -eq 1 ]; then
-    echo " • 输入隔离    : 已禁用 2 号窗口手柄输入 (--no-gamepad)"
-fi
+echo " • 镜像运行目录: ${MIRROR_DIR}"
+echo " • 独立日志    : ${MIRROR_DIR}/BepInEx/LogOutput.log"
+echo " • 连接方法    : 2 号窗口主菜单 -> 联机 -> 局域网直连 -> 连接 (127.0.0.1:27102)"
 echo "============================================================"
 
-exec "${LAUNCHER}" \
+exec "${MIRROR_DIR}/run_bepinex.sh" \
     -screen-fullscreen 0 \
     -screen-width 1280 \
     -screen-height 720 \
