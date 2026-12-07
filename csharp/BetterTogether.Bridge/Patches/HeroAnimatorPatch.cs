@@ -73,7 +73,7 @@ namespace BetterTogether.Bridge.Patches
             {
                 float effFps = overrideFps > 0f ? overrideFps : Mathf.Max(1f, clip.fps);
                 int frame = clipStartTime > 0f ? Mathf.FloorToInt(clipStartTime * effFps) : 0;
-                rt.PlayerSync.OnLocalMainAnimPlayed(clip.name, frame, overrideFps);
+                rt.PlayerSync.OnLocalMainAnimPlayed(clip, frame, overrideFps);
             }
             else if (t.IsChildOf(hero.transform))
             {

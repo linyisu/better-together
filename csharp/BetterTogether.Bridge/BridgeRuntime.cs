@@ -22,6 +22,10 @@ namespace BetterTogether.Bridge
         private bool _savedOriginalRunInBackground;
         private bool _originalRunInBackground;
         private bool _forcingRunInBackground;
+        private bool _savedOriginalFramePacing;
+        private int _originalVSyncCount;
+        private int _originalTargetFrameRate;
+        private bool _forcingUnfocusedFramePacing;
         private readonly bool _envForceRunInBackground =
             string.Equals(Environment.GetEnvironmentVariable("BT_RUN_IN_BACKGROUND"), "1", StringComparison.Ordinal);
 
@@ -514,7 +518,7 @@ namespace BetterTogether.Bridge
         private void Update()
         {
             // Keep Silksong running at full tick rate when unfocused during active multiplayer
-            // (prevents unfocused SceneOwner dropping to ~1.5 FPS when alt-tabbed or running two local instances!)
+            // (prevents unfocused SceneOwner dropping to ~1.0 FPS under XWayland VSync when alt-tabbed or running two local instances!)
             bool wantBackground = Session.IsActive || _envForceRunInBackground;
             if (wantBackground)
             {
@@ -532,6 +536,39 @@ namespace BetterTogether.Bridge
                 _forcingRunInBackground = false;
                 if (_savedOriginalRunInBackground)
                     Application.runInBackground = _originalRunInBackground;
+            }
+
+            bool wantUnfocusedNoVsync = wantBackground && !Application.isFocused;
+            if (wantUnfocusedNoVsync)
+            {
+                if (!_forcingUnfocusedFramePacing)
+                {
+                    if (!_savedOriginalFramePacing)
+                    {
+                        _originalVSyncCount = QualitySettings.vSyncCount;
+                        _originalTargetFrameRate = Application.targetFrameRate;
+                        _savedOriginalFramePacing = true;
+                    }
+                    else
+                    {
+                        _originalVSyncCount = QualitySettings.vSyncCount;
+                        _originalTargetFrameRate = Application.targetFrameRate;
+                    }
+                    _forcingUnfocusedFramePacing = true;
+                }
+                if (QualitySettings.vSyncCount != 0)
+                    QualitySettings.vSyncCount = 0;
+                if (Application.targetFrameRate != 60)
+                    Application.targetFrameRate = 60;
+            }
+            else if (_forcingUnfocusedFramePacing)
+            {
+                _forcingUnfocusedFramePacing = false;
+                if (_savedOriginalFramePacing)
+                {
+                    QualitySettings.vSyncCount = _originalVSyncCount;
+                    Application.targetFrameRate = _originalTargetFrameRate;
+                }
             }
 
             // -1. Flush Rust-side log lines that arrived since the last frame (thread hand-off)
@@ -864,6 +901,7 @@ namespace BetterTogether.Bridge
                         if (Session.IsHost)
                             SyncHostRoomRules(cmd.Peer.PlayerId);
                         PlayerSync.BroadcastLocalAppearance();
+                        PlayerSync.BroadcastCurrentMainAnimImmediate();
                         Log.LogInfo($"Peer joined: #{cmd.Peer.PlayerId} '{cmd.Peer.Name}' (scene='{cmd.Peer.SceneName}')");
                     }
                     return true;
@@ -886,6 +924,8 @@ namespace BetterTogether.Bridge
                         pState.SceneName = cmd.TextA ?? string.Empty;
                         pState.SceneId = cmd.SceneId;
                         PlayerSync.RefreshAvatarVisibilities();
+                        if (cmd.SceneId != 0 && cmd.SceneId == Session.CurrentSceneId)
+                            PlayerSync.BroadcastCurrentMainAnimImmediate();
                     }
                     return true;
 

@@ -73,6 +73,8 @@ namespace BetterTogether.Bridge.Sync
         private static readonly Dictionary<ToolCrestId, ToolCrest> CrestCache =
             new Dictionary<ToolCrestId, ToolCrest>();
         private static readonly List<ToolCrest> AllDiscoveredCrests = new List<ToolCrest>(12);
+        private static readonly Dictionary<string, tk2dSpriteAnimation> AnimLibByName =
+            new Dictionary<string, tk2dSpriteAnimation>(16, StringComparer.Ordinal);
         private static readonly Dictionary<string, tk2dSpriteAnimationClip?> FallbackClipCache =
             new Dictionary<string, tk2dSpriteAnimationClip?>(64);
         private static readonly HashSet<string> LoggedMissingClips = new HashSet<string>(16);
@@ -291,9 +293,30 @@ namespace BetterTogether.Bridge.Sync
             }
 
             float effectiveFps = fps > 0.01f ? fps : Mathf.Max(1f, clip.fps);
+            float overrideFps = fps > 0.01f ? fps : tk2dSpriteAnimator.DefaultFps;
+
+            // `startFrame < 0` is a periodic idempotent posture reconciliation heartbeat for looping clips
+            // (e.g. "Idle", "Idle Hurt", "Walk", "Sit"). If already playing the exact clip, leave its phase untouched!
+            if (startFrame < 0)
+            {
+                if (_animator.CurrentClip == clip && _animator.Playing)
+                    return;
+
+                int resumeFrame = clip.wrapMode == tk2dSpriteAnimationClip.WrapMode.LoopSection && clip.loopStart > 0
+                    ? clip.loopStart
+                    : 0;
+                float resumeTime = resumeFrame > 0 ? (resumeFrame + 0.001f) / effectiveFps : 0f;
+                _animator.Play(clip, resumeTime, overrideFps);
+                return;
+            }
+
+            bool isContinuousLoop = clip.wrapMode == tk2dSpriteAnimationClip.WrapMode.Loop ||
+                                    clip.wrapMode == tk2dSpriteAnimationClip.WrapMode.LoopSection;
+            if (isContinuousLoop && startFrame == 0 && _animator.CurrentClip == clip && _animator.Playing)
+                return;
+
             // Match tk2dSpriteAnimator.PlayFromFrame's +0.001f epsilon so IEEE float rounding never drops a frame.
             float startTime = startFrame > 0 ? (startFrame + 0.001f) / effectiveFps : 0f;
-            float overrideFps = fps > 0.01f ? fps : tk2dSpriteAnimator.DefaultFps;
 
             // Stop first so genuine restarts (e.g. consecutive needle slashes) replay cleanly from frame 0.
             // (Redundant EveryFrame no-op calls are already filtered at the source by HeroAnimatorPatch.Prefix.)
@@ -302,8 +325,19 @@ namespace BetterTogether.Bridge.Sync
             _animator.Play(clip, startTime, overrideFps);
         }
 
-        private tk2dSpriteAnimationClip? ResolveHeroClip(string clipName, ToolCrestId crest)
+        private tk2dSpriteAnimationClip? ResolveHeroClip(string clipSpec, ToolCrestId crest)
         {
+            string clipName = clipSpec;
+            int sepIdx = clipSpec.IndexOf('|');
+            if (sepIdx > 0 && sepIdx < clipSpec.Length - 1)
+            {
+                string libName = clipSpec.Substring(0, sepIdx);
+                clipName = clipSpec.Substring(sepIdx + 1);
+                tk2dSpriteAnimationClip? overrideClip = ResolveClipFromNamedLibrary(libName, clipName);
+                if (overrideClip != null)
+                    return overrideClip;
+            }
+
             tk2dSpriteAnimationClip? clip = null;
             if (crest != ToolCrestId.Unknown && CrestCache.TryGetValue(crest, out ToolCrest? toolCrest) &&
                 toolCrest != null && toolCrest.HeroConfig != null)
@@ -335,26 +369,46 @@ namespace BetterTogether.Bridge.Sync
                 if (FallbackClipCache.TryGetValue(clipName, out var cached))
                     return cached;
 
-                try
+                RefreshLoadedAnimLibraries();
+                foreach (var kv in AnimLibByName)
                 {
-                    var libs = Resources.FindObjectsOfTypeAll<tk2dSpriteAnimation>();
-                    for (int i = 0; i < libs.Length; i++)
+                    if (kv.Value == null) continue;
+                    var candidate = kv.Value.GetClipByName(clipName);
+                    if (candidate != null)
                     {
-                        var lib = libs[i];
-                        if (lib == null) continue;
-                        var candidate = lib.GetClipByName(clipName);
-                        if (candidate != null)
-                        {
-                            clip = candidate;
-                            break;
-                        }
+                        clip = candidate;
+                        break;
                     }
                 }
-                catch { }
                 FallbackClipCache[clipName] = clip;
             }
 
             return clip;
+        }
+
+        private static tk2dSpriteAnimationClip? ResolveClipFromNamedLibrary(string libName, string clipName)
+        {
+            if (!AnimLibByName.TryGetValue(libName, out var lib) || lib == null)
+            {
+                RefreshLoadedAnimLibraries();
+                AnimLibByName.TryGetValue(libName, out lib);
+            }
+            return lib != null ? lib.GetClipByName(clipName) : null;
+        }
+
+        private static void RefreshLoadedAnimLibraries()
+        {
+            try
+            {
+                var libs = Resources.FindObjectsOfTypeAll<tk2dSpriteAnimation>();
+                for (int i = 0; i < libs.Length; i++)
+                {
+                    var lib = libs[i];
+                    if (lib != null && !string.IsNullOrEmpty(lib.name))
+                        AnimLibByName[lib.name] = lib;
+                }
+            }
+            catch { }
         }
 
         public void ApplySubAnim(string relativePath, string clipName, bool visible, float durationSec)

@@ -47,6 +47,14 @@ namespace BetterTogether.Bridge.Interop
         public static readonly AccessTools.FieldRef<ObjectPool, object?>? ObjectPoolPooledObjects =
             TryFieldRef<ObjectPool, object?>("pooledObjects");
 
+        // ---- HeroAnimationController & Override Libraries ----
+        public static readonly AccessTools.FieldRef<HeroAnimationController, HeroControllerConfig?>? HeroAnimConfig =
+            TryFieldRef<HeroAnimationController, HeroControllerConfig?>("config");
+        public static readonly AccessTools.FieldRef<HeroAnimationController, tk2dSpriteAnimation?>? HeroAnimWindyLib =
+            TryFieldRef<HeroAnimationController, tk2dSpriteAnimation?>("windyAnimLib");
+        public static readonly AccessTools.FieldRef<HeroControllerConfig, tk2dSpriteAnimation?>? HeroConfigOverrideLib =
+            TryFieldRef<HeroControllerConfig, tk2dSpriteAnimation?>("heroAnimOverrideLib");
+
         // ---- World Contraptions ----
         public static readonly AccessTools.FieldRef<Breakable, PersistentBoolItem?>? BreakablePersistent =
             TryFieldRef<Breakable, PersistentBoolItem?>("persistent");

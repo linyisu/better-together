@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using BetterTogether.Bridge.Interop;
 using BetterTogether.Native;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -16,8 +17,12 @@ namespace BetterTogether.Bridge.Sync
         private const float MaxContinuousMoveSpeed = 80f;
         private const float StopRepeatDurationSec = 0.15f;
         private const float MotionIdleHeartbeatSec = 0.5f;
+        private const float AnimLoopReconcileHeartbeatSec = 0.35f;
         private const float MoveEpsilonSq = 0.000025f;
         private const int TrailCapacity = 4;
+
+        private static readonly Dictionary<tk2dSpriteAnimationClip, string> ClipWireSpecCache =
+            new Dictionary<tk2dSpriteAnimationClip, string>(128);
 
         private struct TrailSample
         {
@@ -36,6 +41,8 @@ namespace BetterTogether.Bridge.Sync
         private HeroController? _cachedHero;
         private Rigidbody2D? _cachedRb;
         private tk2dSprite? _cachedHeroSprite;
+        private tk2dSpriteAnimator? _cachedHeroAnimator;
+        private HeroAnimationController? _cachedHeroAnimCtrl;
         private MeshRenderer? _cachedHeroMeshRenderer;
         private Transform? _harpoonNeedleTransform;
         private bool _lastHeroMeshVisible = true;
@@ -68,6 +75,8 @@ namespace BetterTogether.Bridge.Sync
         private string _lastMainAnimClip = string.Empty;
         private int _lastMainAnimStartFrame = -1;
         private float _lastMainAnimFps;
+        private string _lastObservedClipSpec = string.Empty;
+        private float _lastAnimHeartbeatTime = -10f;
 
         public HeroController? LocalHero => _cachedHero;
         public Transform? LocalHarpoonNeedleTemplate => _harpoonNeedleTransform;
@@ -88,6 +97,8 @@ namespace BetterTogether.Bridge.Sync
             _cachedHero = null;
             _cachedRb = null;
             _cachedHeroSprite = null;
+            _cachedHeroAnimator = null;
+            _cachedHeroAnimCtrl = null;
             _cachedHeroMeshRenderer = null;
             _harpoonNeedleTransform = null;
             _lastHeroMeshVisible = true;
@@ -103,6 +114,8 @@ namespace BetterTogether.Bridge.Sync
             _lastMainAnimClip = string.Empty;
             _lastMainAnimStartFrame = -1;
             _lastMainAnimFps = 0f;
+            _lastObservedClipSpec = string.Empty;
+            _lastAnimHeartbeatTime = -10f;
         }
 
         public void ForceSendCurrentScene()
@@ -112,6 +125,8 @@ namespace BetterTogether.Bridge.Sync
             _lastSceneName = sceneName;
             _runtime.Session.CurrentSceneName = sceneName;
             _runtime.Session.CurrentSceneId = NativeEngine.ComputeSceneId(sceneName);
+            _lastObservedClipSpec = string.Empty;
+            _lastAnimHeartbeatTime = -10f;
             RefreshHeroCache();
 
             _runtime.EnqueueEvent(new BridgeEvent
@@ -119,6 +134,12 @@ namespace BetterTogether.Bridge.Sync
                 Kind = BridgeEventKind.LocalSceneChanged,
                 TextA = sceneName,
             });
+        }
+
+        public void BroadcastCurrentMainAnimImmediate()
+        {
+            _lastObservedClipSpec = string.Empty;
+            _lastAnimHeartbeatTime = -10f;
         }
 
         public void TickCollect()
@@ -202,6 +223,50 @@ namespace BetterTogether.Bridge.Sync
                             ScaleX = scaleX,
                         },
                     });
+                }
+            }
+
+            // 1a. Reconcile active main animation clip (catches direct currentClip mutations, missed unreliable edge
+            // packets across unfocused stalls, and late peer room entry via an idempotent startFrame=-1 loop heartbeat).
+            if (_cachedHeroAnimator != null)
+            {
+                var curClip = _cachedHeroAnimator.CurrentClip;
+                if (curClip != null && !string.IsNullOrEmpty(curClip.name))
+                {
+                    string curSpec = ResolveClipWireSpec(curClip);
+                    float curFps = _cachedHeroAnimator.ClipFps > 0.01f ? _cachedHeroAnimator.ClipFps : curClip.fps;
+                    if (!string.Equals(curSpec, _lastObservedClipSpec, StringComparison.Ordinal))
+                    {
+                        _lastObservedClipSpec = curSpec;
+                        _lastAnimHeartbeatTime = now;
+                        _runtime.EnqueueEvent(new BridgeEvent
+                        {
+                            Kind = BridgeEventKind.LocalPlayerAnim,
+                            SceneId = _runtime.Session.CurrentSceneId,
+                            TextA = curSpec,
+                            Crest = DetectCurrentCrest(),
+                            IntA = 0,
+                            FloatA = curFps,
+                        });
+                    }
+                    else
+                    {
+                        bool isLoop = curClip.wrapMode == tk2dSpriteAnimationClip.WrapMode.Loop ||
+                                      curClip.wrapMode == tk2dSpriteAnimationClip.WrapMode.LoopSection;
+                        if (isLoop && (now - _lastAnimHeartbeatTime) >= AnimLoopReconcileHeartbeatSec)
+                        {
+                            _lastAnimHeartbeatTime = now;
+                            _runtime.EnqueueEvent(new BridgeEvent
+                            {
+                                Kind = BridgeEventKind.LocalPlayerAnim,
+                                SceneId = _runtime.Session.CurrentSceneId,
+                                TextA = curSpec,
+                                Crest = DetectCurrentCrest(),
+                                IntA = -1,
+                                FloatA = curFps,
+                            });
+                        }
+                    }
                 }
             }
 
@@ -311,22 +376,25 @@ namespace BetterTogether.Bridge.Sync
             }
         }
 
-        public void OnLocalMainAnimPlayed(string clipName, int startFrame, float fps)
+        public void OnLocalMainAnimPlayed(tk2dSpriteAnimationClip clip, int startFrame, float fps)
         {
-            if (!_runtime.Session.IsActive || string.IsNullOrEmpty(clipName)) return;
+            if (!_runtime.Session.IsActive || clip == null || string.IsNullOrEmpty(clip.name)) return;
+            string wireSpec = ResolveClipWireSpec(clip);
 
             int fc = Time.frameCount;
             if (fc == _lastMainAnimFrameCount &&
-                clipName == _lastMainAnimClip &&
+                wireSpec == _lastMainAnimClip &&
                 startFrame == _lastMainAnimStartFrame &&
                 Mathf.Approximately(fps, _lastMainAnimFps))
             {
                 return;
             }
             _lastMainAnimFrameCount = fc;
-            _lastMainAnimClip = clipName;
+            _lastMainAnimClip = wireSpec;
             _lastMainAnimStartFrame = startFrame;
             _lastMainAnimFps = fps;
+            _lastObservedClipSpec = wireSpec;
+            _lastAnimHeartbeatTime = Time.unscaledTime;
 
             // Flush facing/position immediately when a burst animation (Dash, Harpoon, Slash) begins
             // after a direction flip so the remote avatar faces the right way on frame 0 of the clip!
@@ -365,11 +433,73 @@ namespace BetterTogether.Bridge.Sync
             {
                 Kind = BridgeEventKind.LocalPlayerAnim,
                 SceneId = _runtime.Session.CurrentSceneId,
-                TextA = clipName,
+                TextA = wireSpec,
                 Crest = crest,
                 IntA = startFrame,
                 FloatA = fps,
             });
+        }
+
+        private string ResolveClipWireSpec(tk2dSpriteAnimationClip clip)
+        {
+            if (ClipWireSpecCache.TryGetValue(clip, out string? cached))
+                return cached;
+
+            string rawName = clip.name;
+            tk2dSpriteAnimation? baseLib = _cachedHeroAnimator != null ? _cachedHeroAnimator.Library : null;
+            if (baseLib != null && ReferenceEquals(baseLib.GetClipByName(rawName), clip))
+            {
+                ClipWireSpecCache[clip] = rawName;
+                return rawName;
+            }
+
+            // Check active HeroControllerConfig.heroAnimOverrideLib (story weakened / cloakless / cursed / crest overrides)
+            if (_cachedHeroAnimCtrl != null)
+            {
+                HeroControllerConfig? cfg = GameInterop.HeroAnimConfig != null ? GameInterop.HeroAnimConfig(_cachedHeroAnimCtrl) : null;
+                tk2dSpriteAnimation? overrideLib = cfg != null && GameInterop.HeroConfigOverrideLib != null
+                    ? GameInterop.HeroConfigOverrideLib(cfg)
+                    : null;
+                if (overrideLib != null && !string.IsNullOrEmpty(overrideLib.name) &&
+                    ReferenceEquals(overrideLib.GetClipByName(rawName), clip))
+                {
+                    string spec = $"{overrideLib.name}|{rawName}";
+                    ClipWireSpecCache[clip] = spec;
+                    return spec;
+                }
+
+                tk2dSpriteAnimation? windyLib = GameInterop.HeroAnimWindyLib != null
+                    ? GameInterop.HeroAnimWindyLib(_cachedHeroAnimCtrl)
+                    : null;
+                if (windyLib != null && !string.IsNullOrEmpty(windyLib.name) &&
+                    ReferenceEquals(windyLib.GetClipByName(rawName), clip))
+                {
+                    string spec = $"{windyLib.name}|{rawName}";
+                    ClipWireSpecCache[clip] = spec;
+                    return spec;
+                }
+            }
+
+            // General fallback: discover owning tk2dSpriteAnimation library once and cache forever in O(1)
+            try
+            {
+                var libs = Resources.FindObjectsOfTypeAll<tk2dSpriteAnimation>();
+                for (int i = 0; i < libs.Length; i++)
+                {
+                    var lib = libs[i];
+                    if (lib == null || lib == baseLib || string.IsNullOrEmpty(lib.name)) continue;
+                    if (ReferenceEquals(lib.GetClipByName(rawName), clip))
+                    {
+                        string spec = $"{lib.name}|{rawName}";
+                        ClipWireSpecCache[clip] = spec;
+                        return spec;
+                    }
+                }
+            }
+            catch { }
+
+            ClipWireSpecCache[clip] = rawName;
+            return rawName;
         }
 
         public void OnLocalSubAnimPlayed(Transform animTransform, string clipName, float durationSec)
@@ -569,6 +699,8 @@ namespace BetterTogether.Bridge.Sync
             {
                 _cachedRb = null;
                 _cachedHeroSprite = null;
+                _cachedHeroAnimator = null;
+                _cachedHeroAnimCtrl = null;
                 _cachedHeroMeshRenderer = null;
                 _harpoonNeedleTransform = null;
                 return;
@@ -576,6 +708,8 @@ namespace BetterTogether.Bridge.Sync
 
             _cachedRb = _cachedHero.GetComponent<Rigidbody2D>();
             _cachedHeroSprite = _cachedHero.GetComponent<tk2dSprite>();
+            _cachedHeroAnimator = _cachedHero.GetComponent<tk2dSpriteAnimator>();
+            _cachedHeroAnimCtrl = _cachedHero.GetComponent<HeroAnimationController>();
             _cachedHeroMeshRenderer = _cachedHero.GetComponent<MeshRenderer>();
             _harpoonNeedleTransform = _cachedHero.transform.Find("Effects/Harpoon Needle");
             _lastHeroMeshVisible = _cachedHeroMeshRenderer == null || _cachedHeroMeshRenderer.enabled;

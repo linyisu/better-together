@@ -153,16 +153,21 @@ DefaultRoomName = LocalTest
 LastDirectIp = 127.0.0.1:27102
 PreferredBackend = DirectLan
 
-[Gameplay]
+[UI]
 CloakHueShift = 0.55
 EOF
     fi
+elif grep -q '^CloakHueShift = 0$' "${BT_CFG}" 2>/dev/null && grep -q '^CloakHueShift = 0\.55$' "${BT_CFG}" 2>/dev/null; then
+    # 自动修正早期写入到 [Gameplay] 而未生效的默认 0.55 青色斗篷偏移
+    sed -i 's/^CloakHueShift = 0$/CloakHueShift = 0.55/' "${BT_CFG}"
 fi
 
 export TEMP="${SANDBOX_TMP}"
 export TMP="${SANDBOX_TMP}"
 export TMPDIR="${SANDBOX_TMP}"
 export TERM="dumb"
+export vblank_mode="0"
+export __GL_SYNC_TO_VBLANK="0"
 export XDG_CONFIG_HOME="${SANDBOX_CONFIG}"
 export BT_CONFIG_FILE="${BT_CFG}"
 export BT_DISABLE_STEAM="1"
