@@ -149,7 +149,10 @@ namespace BetterTogether.Bridge.Sync
                     (edgeY - 0.5f) * canvasSize.y);
 
                 string arrow = PickArrow(dx, dy);
-                int dist = Mathf.Max(1, Mathf.RoundToInt(Vector2.Distance(heroPos, new Vector2(worldPos.x, worldPos.y))));
+                float rawDist = Vector2.Distance(heroPos, new Vector2(worldPos.x, worldPos.y));
+                int dist = entry.LastDist > 0 && Mathf.Abs(rawDist - entry.LastDist) < 0.62f
+                    ? entry.LastDist
+                    : Mathf.Max(1, Mathf.RoundToInt(rawDist));
                 string name = string.IsNullOrEmpty(peer.Name) ? $"P{peer.PlayerId}" : peer.Name;
 
                 if (dist != entry.LastDist || arrow != entry.LastArrow || name != entry.LastName)

@@ -367,6 +367,7 @@ namespace BetterTogether.Bridge.Sync
             _lastMotionSend = now;
             _motionSeq++;
 
+            bool simFrozen = Time.timeScale <= 0.001f || (GameManager.instance != null && GameManager.instance.isPaused);
             uint ts = (uint)(now * 1000f);
             for (int i = 0; i < _list.Count; i++)
             {
@@ -380,13 +381,30 @@ namespace BetterTogether.Bridge.Sync
                 }
 
                 Vector3 pos = e.Hm.transform.position;
-                Vector2 vel = e.Rb != null ? e.Rb.linearVelocity : Vector2.zero;
                 float scaleX = e.Hm.transform.localScale.x < 0f ? -1f : 1f;
 
                 float dx = pos.x - e.LastSentPos.x;
                 float dy = pos.y - e.LastSentPos.y;
-                bool moved = (dx * dx + dy * dy) > 0.0004f || vel.sqrMagnitude > 0.01f || scaleX != e.LastSentScaleX;
-                if (!moved && (now - e.LastMotionSentAt) < 1.0f) continue;
+                float dispSq = dx * dx + dy * dy;
+
+                Vector2 vel;
+                if (simFrozen)
+                {
+                    vel = Vector2.zero;
+                }
+                else if (e.LastMotionSentAt > 0f && dispSq <= 0.0001f)
+                {
+                    // Enemy position did not change since previous sample (pinned against floor/wall or idle):
+                    // zero velocity so remote Hermite spline/extrapolator never bounces on residual rb gravity!
+                    vel = Vector2.zero;
+                }
+                else
+                {
+                    vel = e.Rb != null ? e.Rb.linearVelocity : Vector2.zero;
+                }
+
+                bool moved = dispSq > 0.0004f || vel.sqrMagnitude > 0.01f || scaleX != e.LastSentScaleX;
+                if (!moved && (now - e.LastMotionSentAt) < (simFrozen ? 0.25f : 1.0f)) continue;
 
                 e.LastSentPos = new Vector2(pos.x, pos.y);
                 e.LastSentScaleX = scaleX;

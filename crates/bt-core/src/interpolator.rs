@@ -299,9 +299,31 @@ impl SnapshotInterpolator {
                 scale_x = oldest.scale_x;
                 self.stats.extrapolating = false;
             } else if target_remote_sec >= newest_t {
-                // Bounded extrapolation during short jitter / packet loss
+                // Bounded extrapolation during short jitter / packet loss.
+                // Guard against stale/frozen rigidbody velocities (e.g. peer paused mid-air or pressed
+                // against floor/wall): if the last two authoritative snapshots had ~0 displacement along
+                // an axis while velocity kept the same sign, suppress extrapolation along that axis.
+                let prev = self.get(self.count - 2);
+                let prev_t = f64::from(prev.timestamp_ms) * 0.001;
+                let stationary_span = newest_t - prev_t >= 0.010;
+                let vx = if stationary_span
+                    && (newest.x - prev.x).abs() <= 1e-3
+                    && newest.vx * prev.vx >= 0.0
+                {
+                    0.0
+                } else {
+                    newest.vx
+                };
+                let vy = if stationary_span
+                    && (newest.y - prev.y).abs() <= 1e-3
+                    && newest.vy * prev.vy >= 0.0
+                {
+                    0.0
+                } else {
+                    newest.vy
+                };
                 let ext = (target_remote_sec - newest_t).min(self.max_extrapolation_sec) as f32;
-                raw = [newest.x + newest.vx * ext, newest.y + newest.vy * ext];
+                raw = [newest.x + vx * ext, newest.y + vy * ext];
                 scale_x = newest.scale_x;
                 self.stats.extrapolating = true;
                 self.stats.extrapolated_sec += dt;
@@ -332,8 +354,8 @@ impl SnapshotInterpolator {
                     let u = ((target_remote_sec - ta) / span).clamp(0.0, 1.0) as f32;
                     let dt_span = span as f32;
                     raw = [
-                        hermite(a.x, a.vx * dt_span, b.x, b.vx * dt_span, u),
-                        hermite(a.y, a.vy * dt_span, b.y, b.vy * dt_span, u),
+                        clamped_hermite(a.x, a.vx * dt_span, b.x, b.vx * dt_span, u),
+                        clamped_hermite(a.y, a.vy * dt_span, b.y, b.vy * dt_span, u),
                     ];
                     scale_x = if u < 0.5 { a.scale_x } else { b.scale_x };
                 }
@@ -405,6 +427,22 @@ fn dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
     dx * dx + dy * dy
 }
 
+/// Cubic Hermite spline with stationary-endpoint tangent suppression.
+///
+/// When `p0 == p1` (or `|p1 - p0| <= 1e-4`) yet both tangents point in the same direction
+/// (`m0 * m1 >= 0`, e.g. frozen `Rigidbody2D.linearVelocity` while paused or pressed into
+/// terrain), a raw Hermite spline oscillates forwards and backwards like a spring across `[0, 1]`.
+/// Zeroing consistent tangents on stationary spans eliminates the spring bounce while preserving
+/// genuine jump-apex parabolic arcs (`m0 > 0, m1 < 0`).
+fn clamped_hermite(p0: f32, mut m0: f32, p1: f32, mut m1: f32, u: f32) -> f32 {
+    let delta = p1 - p0;
+    if delta.abs() <= 1e-4 && m0 * m1 >= 0.0 {
+        m0 = 0.0;
+        m1 = 0.0;
+    }
+    hermite(p0, m0, p1, m1, u)
+}
+
 /// Cubic Hermite spline between `(p0, m0)` and `(p1, m1)` at parameter `u in [0, 1]`.
 fn hermite(p0: f32, m0: f32, p1: f32, m1: f32, u: f32) -> f32 {
     let u2 = u * u;
@@ -434,6 +472,42 @@ mod tests {
             vx,
             vy: 0.0,
             scale_x: 1.0,
+        }
+    }
+
+    #[test]
+    fn paused_peer_with_stale_velocity_never_bounces() {
+        let mut interp = SnapshotInterpolator::new(0.06, 0.12, 256.0);
+        // Simulate a paused peer at y = 20.0 still reporting frozen downward velocity vy = -16.0
+        for i in 0..20u32 {
+            let t = 1.0 + i as f64 * 0.033;
+            interp.push(
+                MotionSnapshot {
+                    seq: i + 1,
+                    timestamp_ms: (t * 1000.0) as u32,
+                    x: 12.0,
+                    y: 20.0,
+                    vx: 0.0,
+                    vy: -16.0,
+                    scale_x: 1.0,
+                },
+                t + 0.005,
+            );
+            // Sample across both interpolation and brief extrapolation windows
+            for sub in 0..4 {
+                let sample_t = t + 0.005 + sub as f64 * 0.015;
+                if let Some(pose) = interp.sample(sample_t) {
+                    if i >= 1 {
+                        assert!(
+                            (pose.y - 20.0).abs() < 1e-3,
+                            "stationary peer bounced to y={} at i={}, sub={}",
+                            pose.y,
+                            i,
+                            sub
+                        );
+                    }
+                }
+            }
         }
     }
 

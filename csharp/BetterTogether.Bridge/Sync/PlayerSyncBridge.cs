@@ -55,6 +55,7 @@ namespace BetterTogether.Bridge.Sync
         private float _lastSentScaleX;
         private float _lastMotionForceTime = -10f;
         private float _stopRepeatUntil;
+        private bool _wasTimeFrozen;
         private float _localFlashTimer;
         private Color _localBaseColor = Color.white;
 
@@ -92,6 +93,7 @@ namespace BetterTogether.Bridge.Sync
             _motionSeq = 0;
             _lastMotionForceTime = -10f;
             _stopRepeatUntil = 0f;
+            _wasTimeFrozen = false;
             _trailCount = 0;
             _trailHead = 0;
             _cachedHero = null;
@@ -175,20 +177,46 @@ namespace BetterTogether.Bridge.Sync
             int hz = Mathf.Clamp(_runtime.Config.PlayerSyncHz.Value, 15, 60);
             float interval = 1f / hz;
             float now = Time.unscaledTime;
+            bool isTimeFrozen = IsSimulationFrozen();
+            if (isTimeFrozen != _wasTimeFrozen)
+            {
+                _wasTimeFrozen = isTimeFrozen;
+                if (isTimeFrozen)
+                {
+                    // Reset trail and immediately flush zero-velocity stop snapshots on pause entry!
+                    _trailCount = 0;
+                    _trailHead = 0;
+                    _stopRepeatUntil = now + StopRepeatDurationSec;
+                    _lastMotionSentTime = -10f;
+                }
+            }
+
             if (now - _lastMotionSentTime >= interval)
             {
                 _lastMotionSentTime = now;
                 Vector3 pos = _cachedHero.transform.position;
                 Vector2 pos2 = new Vector2(pos.x, pos.y);
-                RecordTrailSample(pos2, now);
 
-                // Compute velocity from position trail (captures moving platforms, FSM SetPosition2D, etc.)
-                Vector2 vel = SampleVelocityFromTrail();
-                if (vel.sqrMagnitude <= 0.0001f && _cachedRb != null)
+                Vector2 vel;
+                if (isTimeFrozen)
                 {
-                    Vector2 rbVel = _cachedRb.linearVelocity;
-                    if (rbVel.sqrMagnitude <= MaxContinuousMoveSpeed * MaxContinuousMoveSpeed)
-                        vel = rbVel;
+                    vel = Vector2.zero;
+                }
+                else
+                {
+                    bool hadTrail = _trailCount >= 2;
+                    RecordTrailSample(pos2, now);
+
+                    // Compute true world-space velocity from position trail. Only fall back to Rigidbody2D
+                    // on the very first frame before 2 trail samples exist — NEVER overwrite a measured (0,0)
+                    // displacement with non-zero rb.linearVelocity (e.g. gravity pressing into ground/wall or pause)!
+                    vel = SampleVelocityFromTrail();
+                    if (!hadTrail && vel.sqrMagnitude <= 0.0001f && _cachedRb != null)
+                    {
+                        Vector2 rbVel = _cachedRb.linearVelocity;
+                        if (rbVel.sqrMagnitude <= MaxContinuousMoveSpeed * MaxContinuousMoveSpeed)
+                            vel = rbVel;
+                    }
                 }
 
                 float scaleX = _cachedHero.transform.localScale.x < 0f ? -1f : 1f;
@@ -404,7 +432,9 @@ namespace BetterTogether.Bridge.Sync
                 if (scaleX != _lastSentScaleX)
                 {
                     Vector3 pos = _cachedHero.transform.position;
-                    Vector2 vel = _cachedRb != null ? _cachedRb.linearVelocity : Vector2.zero;
+                    Vector2 vel = IsSimulationFrozen()
+                        ? Vector2.zero
+                        : (_trailCount >= 2 ? SampleVelocityFromTrail() : (_cachedRb != null ? _cachedRb.linearVelocity : Vector2.zero));
                     _lastSentPos = new Vector2(pos.x, pos.y);
                     _lastSentScaleX = scaleX;
                     _lastMotionSentTime = Time.unscaledTime;
@@ -752,6 +782,14 @@ namespace BetterTogether.Bridge.Sync
                 if (peer.SceneId == myScene && peer.Avatar != null)
                     peer.Avatar.ApplyAmbientTint(tintColor);
             }
+        }
+
+        private static bool IsSimulationFrozen()
+        {
+            if (Time.timeScale <= 0.001f)
+                return true;
+            var gm = GameManager.instance;
+            return gm != null && gm.isPaused;
         }
 
         private static ToolCrestId DetectCurrentCrest()
