@@ -255,13 +255,21 @@ namespace BetterTogether.Bridge.Sync
             if (!comp.gameObject.scene.IsValid() || !SceneMembership.BelongsToActiveRoom(comp.gameObject.scene, activeScene))
                 return;
 
-            // 1. Flush PersistentBoolItem immediately on terminal actions so SceneData.PersistentBools replicates NOW!
+            // 1. Flush PersistentBoolItem / PersistentIntItem immediately on terminal actions so SceneData replicates NOW!
             if (action < SceneObjectAction.HitProgressBase)
             {
                 PersistentBoolItem? pbi = explicitPersistent ?? FindAttachedPersistentBool(comp);
-                if (pbi != null)
+                if (pbi != null && !SceneMembership.IsPersonalOrExcludedItem(pbi))
                 {
                     try { pbi.SaveState(); } catch { }
+                }
+            }
+            if (comp is RosaryCache rc && GameInterop.RosaryCachePersistent != null)
+            {
+                PersistentIntItem? pii = GameInterop.RosaryCachePersistent(rc);
+                if (pii != null)
+                {
+                    try { pii.SaveState(); } catch { }
                 }
             }
 
@@ -461,6 +469,14 @@ namespace BetterTogether.Bridge.Sync
 
                 pbi.PreSetup();
 
+                var suspendedPlat = pbi.GetComponent<SuspendedPlatformBase>();
+                if (val && suspendedPlat != null)
+                {
+                    if (GameInterop.SuspendedPlatformBaseActivated == null || !GameInterop.SuspendedPlatformBaseActivated(suspendedPlat))
+                        suspendedPlat.CutDown();
+                    continue;
+                }
+
                 if (val && breakable == null && lever == null && leverTk2d == null &&
                     pbi.GetComponent<UnlockablePropBase>() == null &&
                     pbi.GetComponent<HealthManager>() == null)
@@ -533,6 +549,13 @@ namespace BetterTogether.Bridge.Sync
                     return true;
                 }
 
+                var progRosary = target.GetComponent<RosaryCache>();
+                if (progRosary != null)
+                {
+                    ApplyRosaryCacheProgress(progRosary, hitsDone);
+                    return true;
+                }
+
                 TryApplyPlayMakerContraption(target, action);
                 return true;
             }
@@ -540,6 +563,37 @@ namespace BetterTogether.Bridge.Sync
             // 2. Terminal Break / Cut
             if (action == SceneObjectAction.Break)
             {
+                var rosaryCache = target.GetComponent<RosaryCache>();
+                if (rosaryCache != null)
+                {
+                    int stateCount = GameInterop.RosaryCacheGetStateCount != null
+                        ? GameInterop.RosaryCacheGetStateCount(rosaryCache)
+                        : 0;
+                    int curState = GameInterop.RosaryCacheState != null
+                        ? GameInterop.RosaryCacheState(rosaryCache)
+                        : 0;
+                    int fullTarget = stateCount > 0 ? stateCount : curState + 1;
+                    ApplyRosaryCacheProgress(rosaryCache, fullTarget);
+                    return true;
+                }
+
+                var suspendedPlatform = target.GetComponent<SuspendedPlatformBase>();
+                if (suspendedPlatform != null)
+                {
+                    if (GameInterop.SuspendedPlatformBaseActivated == null || !GameInterop.SuspendedPlatformBaseActivated(suspendedPlatform))
+                        suspendedPlatform.CutDown();
+                    return true;
+                }
+
+                var activatorPlat = target.GetComponent<ActivatorPlatform>();
+                if (activatorPlat != null)
+                {
+                    int guard = 0;
+                    while ((GameInterop.ActivatorPlatformIsBroken == null || !GameInterop.ActivatorPlatformIsBroken(activatorPlat)) && guard++ < 8)
+                        activatorPlat.Hit(CreateSyntheticNailHit(target));
+                    return true;
+                }
+
                 var breakable = target.GetComponent<Breakable>();
                 if (breakable != null)
                 {
@@ -1187,6 +1241,23 @@ namespace BetterTogether.Bridge.Sync
             }
         }
 
+        private static void ApplyRosaryCacheProgress(RosaryCache cache, int targetState)
+        {
+            if (GameInterop.RosaryCacheState == null)
+            {
+                cache.Hit(CreateSyntheticNailHit(cache.gameObject));
+                return;
+            }
+            int guard = 0;
+            while (GameInterop.RosaryCacheState(cache) < targetState && guard++ < 16)
+            {
+                int prev = GameInterop.RosaryCacheState(cache);
+                cache.Hit(CreateSyntheticNailHit(cache.gameObject));
+                if (GameInterop.RosaryCacheState(cache) <= prev)
+                    break;
+            }
+        }
+
         private static HitInstance CreateSyntheticNailHit(GameObject target)
         {
             return new HitInstance
@@ -1238,7 +1309,12 @@ namespace BetterTogether.Bridge.Sync
                 var p = GameInterop.WeaverLiftButtonPersistent(wlb);
                 if (p != null) return p;
             }
-            return comp.GetComponent<PersistentBoolItem>();
+            else if (comp is SuspendedPlatformBase spb && GameInterop.SuspendedPlatformBasePersistent != null)
+            {
+                var p = GameInterop.SuspendedPlatformBasePersistent(spb);
+                if (p != null) return p;
+            }
+            return comp.GetComponent<PersistentBoolItem>() ?? comp.GetComponentInParent<PersistentBoolItem>();
         }
 
         private void EnsureSceneIndexed(uint sceneId)
@@ -1256,6 +1332,9 @@ namespace BetterTogether.Bridge.Sync
             IndexComponents<BreakablePole>(sceneName);
             IndexComponents<BreakablePoleSimple>(sceneName);
             IndexComponents<SuspendedPlatformCut>(sceneName);
+            IndexComponents<SuspendedPlatformBase>(sceneName);
+            IndexComponents<RosaryCache>(sceneName);
+            IndexComponents<ActivatorPlatform>(sceneName);
             IndexComponents<HarpoonRingSlideLock>(sceneName);
             IndexComponents<TempPressurePlate>(sceneName);
             IndexComponents<Trapdoor>(sceneName);

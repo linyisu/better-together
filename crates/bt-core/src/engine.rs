@@ -911,7 +911,9 @@ impl CoopEngine {
             SessionRole::Connecting { join_target, .. }
             | SessionRole::Reconnecting { join_target, .. } => {
                 if let BridgeEvent::LocalSceneChanged { scene_name } = event {
-                    join_target.last_scene_name = scene_name;
+                    if !scene_name.starts_with("@pause:") {
+                        join_target.last_scene_name = scene_name;
+                    }
                 }
                 return;
             }
@@ -938,8 +940,10 @@ impl CoopEngine {
                 player_to_handle,
                 ..
             } => {
-                if matches!(&packet, WirePacket::SceneChange { .. }) {
-                    self.enemy_interps.clear();
+                if let WirePacket::SceneChange { scene_name, .. } = &packet {
+                    if !scene_name.starts_with("@pause:") {
+                        self.enemy_interps.clear();
+                    }
                 }
                 let dispatches = room.route_packet(PlayerId::HOST, packet, now_ms);
                 let local_deliveries = execute_host_dispatches(
@@ -964,9 +968,11 @@ impl CoopEngine {
                     scene_id,
                 } = &packet
                 {
-                    join_target.last_scene_name = scene_name.clone();
-                    *local_scene_id = *scene_id;
-                    self.enemy_interps.clear();
+                    if !scene_name.starts_with("@pause:") {
+                        join_target.last_scene_name = scene_name.clone();
+                        *local_scene_id = *scene_id;
+                        self.enemy_interps.clear();
+                    }
                 }
                 if !*welcomed {
                     return;
@@ -1882,7 +1888,11 @@ fn execute_host_dispatches(
 fn bridge_event_to_packet(event: BridgeEvent, host_id: PlayerId) -> Option<WirePacket> {
     Some(match event {
         BridgeEvent::LocalSceneChanged { scene_name } => {
-            let scene_id = SceneId::from_name(&scene_name);
+            let raw_name = scene_name
+                .strip_prefix("@pause:1:")
+                .or_else(|| scene_name.strip_prefix("@pause:0:"))
+                .unwrap_or(&scene_name);
+            let scene_id = SceneId::from_name(raw_name);
             WirePacket::SceneChange {
                 scene_name,
                 scene_id,

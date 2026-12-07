@@ -37,6 +37,7 @@ pub struct RoomState {
     next_player_id: u32,
     peers: BTreeMap<PlayerId, PeerSummary>,
     scenes: HashMap<SceneId, SceneAuthority>,
+    paused_peers: HashSet<PlayerId>,
 }
 
 impl RoomState {
@@ -64,6 +65,7 @@ impl RoomState {
             next_player_id: 2,
             peers,
             scenes: HashMap::new(),
+            paused_peers: HashSet::new(),
         }
     }
 
@@ -179,6 +181,7 @@ impl RoomState {
 
     /// Remove a disconnected player and hand over any scenes they owned.
     pub fn remove_peer(&mut self, player_id: PlayerId) -> Vec<RoomDispatch> {
+        self.paused_peers.remove(&player_id);
         let Some(removed) = self.peers.remove(&player_id) else {
             return Vec::new();
         };
@@ -208,7 +211,8 @@ impl RoomState {
         dispatches
     }
 
-    /// Update a player's active scene, reconcile SceneOwner for both old & new scenes,
+    /// Update a player's active scene (or local pause state `@pause:1:<scene>` / `@pause:0:<scene>`),
+    /// reconcile SceneOwner so unpaused players always take authority over paused owners,
     /// and produce all required broadcasts.
     pub fn handle_scene_change(
         &mut self,
@@ -216,6 +220,15 @@ impl RoomState {
         scene_name: String,
         scene_id: SceneId,
     ) -> Vec<RoomDispatch> {
+        if let Some(is_paused) = scene_name
+            .strip_prefix("@pause:1:")
+            .map(|_| true)
+            .or_else(|| scene_name.strip_prefix("@pause:0:").map(|_| false))
+        {
+            return self.handle_peer_pause_toggle(player_id, is_paused);
+        }
+
+        self.paused_peers.remove(&player_id);
         let Some(peer) = self.peers.get_mut(&player_id) else {
             return Vec::new();
         };
@@ -489,7 +502,16 @@ impl RoomState {
         let next_owner = self
             .peers
             .values()
-            .find(|p| p.scene_id == scene_id && p.player_id != departed)
+            .find(|p| {
+                p.scene_id == scene_id
+                    && p.player_id != departed
+                    && !self.paused_peers.contains(&p.player_id)
+            })
+            .or_else(|| {
+                self.peers
+                    .values()
+                    .find(|p| p.scene_id == scene_id && p.player_id != departed)
+            })
             .map(|p| p.player_id)
             .unwrap_or(PlayerId::NONE);
 
@@ -558,6 +580,90 @@ impl RoomState {
             .filter(|p| p.scene_id == scene_id)
             .map(|p| p.player_id)
             .collect()
+    }
+
+    fn handle_peer_pause_toggle(&mut self, player_id: PlayerId, is_paused: bool) -> Vec<RoomDispatch> {
+        if is_paused {
+            self.paused_peers.insert(player_id);
+        } else {
+            self.paused_peers.remove(&player_id);
+        }
+
+        let scene_id = self.peer_scene(player_id);
+        if scene_id == SceneId::NONE {
+            return Vec::new();
+        }
+
+        let current_owner = self.scene_owner(scene_id);
+        let next_owner = if is_paused {
+            if current_owner != player_id {
+                return Vec::new();
+            }
+            // Active SceneOwner paused: hand authority to any unpaused teammate in the same scene!
+            self.peers
+                .values()
+                .find(|p| {
+                    p.scene_id == scene_id
+                        && p.player_id != player_id
+                        && !self.paused_peers.contains(&p.player_id)
+                })
+                .map(|p| p.player_id)
+        } else if !current_owner.is_valid()
+            || !self.is_player_in_scene(current_owner, scene_id)
+            || self.paused_peers.contains(&current_owner)
+        {
+            // Player unpaused while current SceneOwner is paused: take back active authority!
+            Some(player_id)
+        } else {
+            None
+        };
+
+        let Some(promoted) = next_owner else {
+            return Vec::new();
+        };
+        if promoted == current_owner {
+            return Vec::new();
+        }
+
+        let Some(entry) = self.scenes.get_mut(&scene_id) else {
+            return Vec::new();
+        };
+        entry.owner_id = promoted;
+
+        let replay_hp: Vec<(NetEntityId, i32)> = entry
+            .enemy_hp
+            .iter()
+            .filter(|(eid, _)| !entry.dead_entities.contains(eid))
+            .map(|(&eid, &hp)| (eid, hp))
+            .collect();
+        let owner_packet = build_scene_owner_packet(scene_id, entry);
+        let in_scene = self.members_in_scene(scene_id);
+        if in_scene.is_empty() {
+            return Vec::new();
+        }
+
+        let mut out = Vec::with_capacity(1 + replay_hp.len());
+        for (entity_id, hp) in replay_hp {
+            out.push(RoomDispatch {
+                targets: in_scene.clone(),
+                envelope: WireEnvelope {
+                    sender: PlayerId::NONE,
+                    packet: WirePacket::EnemyHp {
+                        scene_id,
+                        entity_id,
+                        hp,
+                    },
+                },
+            });
+        }
+        out.push(RoomDispatch {
+            targets: in_scene,
+            envelope: WireEnvelope {
+                sender: PlayerId::NONE,
+                packet: owner_packet,
+            },
+        });
+        out
     }
 }
 
@@ -775,5 +881,43 @@ mod tests {
             hp_pos.unwrap() < owner_pos.unwrap(),
             "EnemyHp must arrive before SceneOwnerChanged so newly promoted owner never full-heals boss"
         );
+    }
+
+    #[test]
+    fn paused_scene_owner_hands_over_to_active_teammate_and_recovers() {
+        let mut room = RoomState::new("Test", "", "Host", 4);
+        let (p2, _) = room
+            .accept_hello(PROTOCOL_VERSION, "", "Guest".into(), 100)
+            .unwrap();
+        let scene = SceneId::from_name("Tut_02");
+
+        let _ = room.handle_scene_change(PlayerId::HOST, "Tut_02".into(), scene);
+        let _ = room.handle_scene_change(p2, "Tut_02".into(), scene);
+        assert_eq!(room.scene_owner(scene), PlayerId::HOST);
+
+        // Host pauses -> ownership immediately transfers to active Guest (p2), without emitting fake room changes!
+        let d_pause = room.handle_scene_change(PlayerId::HOST, "@pause:1:Tut_02".into(), scene);
+        assert_eq!(room.scene_owner(scene), p2);
+        assert_eq!(room.peer_scene(PlayerId::HOST), scene);
+        assert!(!d_pause
+            .iter()
+            .any(|d| matches!(d.envelope.packet, WirePacket::SceneChange { .. })));
+        assert!(d_pause.iter().any(|d| matches!(
+            d.envelope.packet,
+            WirePacket::SceneOwnerChanged { owner_id, .. } if owner_id == p2
+        )));
+
+        // Guest also pauses -> no unpaused peer exists, p2 retains ownership
+        let d_both = room.handle_scene_change(p2, "@pause:1:Tut_02".into(), scene);
+        assert!(d_both.is_empty());
+        assert_eq!(room.scene_owner(scene), p2);
+
+        // Host unpauses while Guest is still paused -> Host immediately takes back active ownership!
+        let d_unpause = room.handle_scene_change(PlayerId::HOST, "@pause:0:Tut_02".into(), scene);
+        assert_eq!(room.scene_owner(scene), PlayerId::HOST);
+        assert!(d_unpause.iter().any(|d| matches!(
+            d.envelope.packet,
+            WirePacket::SceneOwnerChanged { owner_id: PlayerId::HOST, .. }
+        )));
     }
 }

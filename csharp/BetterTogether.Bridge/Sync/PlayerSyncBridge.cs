@@ -56,6 +56,7 @@ namespace BetterTogether.Bridge.Sync
         private float _lastMotionForceTime = -10f;
         private float _stopRepeatUntil;
         private bool _wasTimeFrozen;
+        private bool _wasPausedMenu;
         private float _localFlashTimer;
         private Color _localBaseColor = Color.white;
 
@@ -94,6 +95,7 @@ namespace BetterTogether.Bridge.Sync
             _lastMotionForceTime = -10f;
             _stopRepeatUntil = 0f;
             _wasTimeFrozen = false;
+            _wasPausedMenu = false;
             _trailCount = 0;
             _trailHead = 0;
             _cachedHero = null;
@@ -159,6 +161,7 @@ namespace BetterTogether.Bridge.Sync
 
                 if (_runtime.Session.IsActive)
                 {
+                    _wasPausedMenu = false;
                     _runtime.EnqueueEvent(new BridgeEvent
                     {
                         Kind = BridgeEventKind.LocalSceneChanged,
@@ -172,6 +175,21 @@ namespace BetterTogether.Bridge.Sync
 
             if (!_runtime.Session.IsActive || _cachedHero == null)
                 return;
+
+            // 0. Hand over SceneOwner authority immediately when local player pauses while a teammate is active in this room!
+            bool isPausedMenu = GameManager.instance != null && GameManager.instance.isPaused;
+            if (isPausedMenu != _wasPausedMenu)
+            {
+                _wasPausedMenu = isPausedMenu;
+                if (!string.IsNullOrEmpty(_lastSceneName))
+                {
+                    _runtime.EnqueueEvent(new BridgeEvent
+                    {
+                        Kind = BridgeEventKind.LocalSceneChanged,
+                        TextA = (isPausedMenu ? "@pause:1:" : "@pause:0:") + _lastSceneName,
+                    });
+                }
+            }
 
             // 1. Stream motion snapshot at configured Hz (interpolated in Rust!)
             int hz = Mathf.Clamp(_runtime.Config.PlayerSyncHz.Value, 15, 60);

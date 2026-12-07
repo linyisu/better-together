@@ -141,6 +141,105 @@ namespace BetterTogether.Bridge.Patches
         }
     }
 
+    /// <summary>
+    /// Hooks `CutDown()` across `SuspendedPlatformBase` and its subclasses (`VinePlatform` in `Tut_02`,
+    /// `SuspendedPlatform`) so cutting down any hanging mossy stone platform drops it on all peers!
+    /// </summary>
+    [HarmonyPatch]
+    internal static class SuspendedPlatformCutDownSyncPatch
+    {
+        private static IEnumerable<MethodBase> TargetMethods()
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            Assembly asm = typeof(SuspendedPlatformBase).Assembly;
+            foreach (Type t in asm.GetTypes())
+            {
+                if (t == null || !typeof(SuspendedPlatformBase).IsAssignableFrom(t))
+                    continue;
+                MethodInfo? mi = t.GetMethod(nameof(SuspendedPlatformBase.CutDown), flags, null, Type.EmptyTypes, null);
+                if (mi != null)
+                    yield return mi;
+            }
+        }
+
+        private static void Prefix(SuspendedPlatformBase __instance, out bool __state)
+        {
+            __state = __instance != null &&
+                      (GameInterop.SuspendedPlatformBaseActivated == null || !GameInterop.SuspendedPlatformBaseActivated(__instance));
+        }
+
+        private static void Postfix(SuspendedPlatformBase __instance, bool __state)
+        {
+            if (!__state || __instance == null) return;
+            if (GameInterop.SuspendedPlatformBaseActivated != null && !GameInterop.SuspendedPlatformBaseActivated(__instance))
+                return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            PersistentBoolItem? pbi = GameInterop.SuspendedPlatformBasePersistent != null
+                ? GameInterop.SuspendedPlatformBasePersistent(__instance)
+                : null;
+            rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Break, pbi);
+        }
+    }
+
+    /// <summary>
+    /// Synchronizes hanging Rosary Bead Strings (`RosaryCacheString`), hanging caches (`RosaryCacheHanging`),
+    /// and Rosary Shrines (`RosaryCache`): swaying/flinging beads on BOTH players' screens so world visuals
+    /// stay identical AND both players receive their own dropped rosary pickups on the floor!
+    /// </summary>
+    [HarmonyPatch(typeof(RosaryCache), nameof(RosaryCache.Hit))]
+    internal static class RosaryCacheHitSyncPatch
+    {
+        private static void Prefix(RosaryCache __instance, out int __state)
+        {
+            __state = (__instance != null && GameInterop.RosaryCacheState != null)
+                ? GameInterop.RosaryCacheState(__instance)
+                : -1;
+        }
+
+        private static void Postfix(RosaryCache __instance, int __state)
+        {
+            if (__instance == null || __state < 0 || GameInterop.RosaryCacheState == null) return;
+            int newState = GameInterop.RosaryCacheState(__instance);
+            if (newState <= __state) return;
+
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+
+            int stateCount = GameInterop.RosaryCacheGetStateCount != null
+                ? GameInterop.RosaryCacheGetStateCount(__instance)
+                : 0;
+            byte action = (stateCount > 0 && newState >= stateCount)
+                ? SceneObjectAction.Break
+                : (byte)(SceneObjectAction.HitProgressBase + Mathf.Clamp(newState, 1, SceneObjectAction.HitProgressMaxCount));
+            rt.Contraptions.OnLocalContraptionTriggered(__instance, action);
+        }
+    }
+
+    [HarmonyPatch(typeof(ActivatorPlatform), nameof(ActivatorPlatform.Hit))]
+    internal static class ActivatorPlatformHitSyncPatch
+    {
+        private static void Prefix(ActivatorPlatform __instance, out bool __state)
+        {
+            __state = __instance != null &&
+                      GameInterop.ActivatorPlatformIsBroken != null &&
+                      !GameInterop.ActivatorPlatformIsBroken(__instance);
+        }
+
+        private static void Postfix(ActivatorPlatform __instance, bool __state)
+        {
+            if (!__state || __instance == null ||
+                GameInterop.ActivatorPlatformIsBroken == null ||
+                !GameInterop.ActivatorPlatformIsBroken(__instance))
+            {
+                return;
+            }
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Break);
+        }
+    }
+
     [HarmonyPatch(typeof(Lever), nameof(Lever.Hit))]
     internal static class LeverSyncPatch
     {

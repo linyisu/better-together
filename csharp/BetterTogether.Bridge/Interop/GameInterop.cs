@@ -64,6 +64,18 @@ namespace BetterTogether.Bridge.Interop
             TryFieldRef<Breakable, int>("hitsLeft");
         public static readonly AccessTools.FieldRef<SuspendedPlatformCut, bool>? SuspendedCutActivated =
             TryFieldRef<SuspendedPlatformCut, bool>("activated");
+        public static readonly AccessTools.FieldRef<SuspendedPlatformBase, bool>? SuspendedPlatformBaseActivated =
+            TryFieldRef<SuspendedPlatformBase, bool>("activated");
+        public static readonly AccessTools.FieldRef<SuspendedPlatformBase, PersistentBoolItem?>? SuspendedPlatformBasePersistent =
+            TryFieldRef<SuspendedPlatformBase, PersistentBoolItem?>("persistent");
+        public static readonly AccessTools.FieldRef<ActivatorPlatform, bool>? ActivatorPlatformIsBroken =
+            TryFieldRef<ActivatorPlatform, bool>("isBroken");
+        public static readonly AccessTools.FieldRef<RosaryCache, PersistentIntItem?>? RosaryCachePersistent =
+            TryFieldRef<RosaryCache, PersistentIntItem?>("persistent");
+        public static readonly AccessTools.FieldRef<RosaryCache, int>? RosaryCacheState =
+            TryFieldRef<RosaryCache, int>("<State>k__BackingField");
+        public static readonly Func<RosaryCache, int>? RosaryCacheGetStateCount =
+            CompileIntMethod<RosaryCache>("get_StateCount");
         public static readonly AccessTools.FieldRef<BreakableObject, bool>? BreakableObjectActivated =
             TryFieldRef<BreakableObject, bool>("activated");
         public static readonly AccessTools.FieldRef<BreakableInfectedVine, bool>? BreakableVineActivated =
@@ -206,6 +218,22 @@ namespace BetterTogether.Bridge.Interop
                 var inst = Expression.Parameter(typeof(T), "inst");
                 var call = Expression.Call(inst, mi);
                 return Expression.Lambda<Action<T>>(call, inst).Compile();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static Func<T, int>? CompileIntMethod<T>(string methodName) where T : class
+        {
+            try
+            {
+                MethodInfo? mi = typeof(T).GetMethod(methodName, AnyInstance, null, Type.EmptyTypes, null);
+                if (mi == null || mi.ReturnType != typeof(int)) return null;
+                var inst = Expression.Parameter(typeof(T), "inst");
+                var call = Expression.Call(inst, mi);
+                return Expression.Lambda<Func<T, int>>(call, inst).Compile();
             }
             catch
             {

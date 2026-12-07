@@ -65,6 +65,12 @@ namespace BetterTogether.Bridge.Sync
         private const float TargetEvalIntervalSec = 0.25f;
         private const float TargetHoldDurationSec = 3.0f;
         private const float TargetSwitchDistanceAdvantage = 0.72f;
+        /// <summary>
+        /// Temporary HP cushion added on Non-Owner before `HealthManager.TakeDamage` runs with `hit.NonLethal = true`.
+        /// Without this cushion, `NonLethal` clamps `hm.hp >= 1`, causing `SavedHp - hm.hp` to lose 1 damage on lethal
+        /// blows and return `0` forever once `hm.hp == 1`!
+        /// </summary>
+        private const int NonLethalMeasureHeadroom = 100000;
 
         private sealed class EnemySpawnInfo
         {
@@ -468,16 +474,22 @@ namespace BetterTogether.Bridge.Sync
             if (!_runtime.Session.IsSceneOwner(sceneId))
             {
                 HealthManager? forwarded = GameInterop.HmSendDamageTo != null ? GameInterop.HmSendDamageTo(hm) : null;
+                int realHp = hm.hp;
+                int realForwardedHp = forwarded != null ? forwarded.hp : 0;
                 state = new EnemyTakeDamageState
                 {
                     ForwardToOwner = true,
                     SceneId = sceneId,
                     EntityId = e.EntityId,
-                    SavedHp = hm.hp,
+                    SavedHp = realHp,
                     SendDamageTo = forwarded,
-                    SavedForwardedHp = forwarded != null ? forwarded.hp : 0,
+                    SavedForwardedHp = realForwardedHp,
                     OriginalHit = hit,
                 };
+
+                hm.hp = realHp + NonLethalMeasureHeadroom;
+                if (forwarded != null && forwarded != hm)
+                    forwarded.hp = realForwardedHp + NonLethalMeasureHeadroom;
 
                 hit.NonLethal = true;
                 return true;
@@ -493,12 +505,12 @@ namespace BetterTogether.Bridge.Sync
 
             if (state.ForwardToOwner)
             {
-                int dealt = state.SavedHp - hm.hp;
+                int dealt = (state.SavedHp + NonLethalMeasureHeadroom) - hm.hp;
                 hm.hp = state.SavedHp;
 
-                if (state.SendDamageTo != null)
+                if (state.SendDamageTo != null && state.SendDamageTo != hm)
                 {
-                    int fwdDealt = state.SavedForwardedHp - state.SendDamageTo.hp;
+                    int fwdDealt = (state.SavedForwardedHp + NonLethalMeasureHeadroom) - state.SendDamageTo.hp;
                     state.SendDamageTo.hp = state.SavedForwardedHp;
                     if (dealt <= 0 && fwdDealt > 0)
                         dealt = fwdDealt;
@@ -876,6 +888,9 @@ namespace BetterTogether.Bridge.Sync
                 sourceObj = attacker.Avatar.gameObject;
             }
 
+            // Non-Owner ONLY forwards hits that already passed shield/invulnerability checks and reduced HP
+            // inside `HealthManager.TakeDamage` on the attacker's client, so never let SceneOwner's local
+            // facing/cooldown swallow an accepted teammate strike!
             var hit = new HitInstance
             {
                 Source = sourceObj,
@@ -886,7 +901,7 @@ namespace BetterTogether.Bridge.Sync
                 MagnitudeMultiplier = dmg.MagnitudeMultiplier,
                 SpecialType = (SpecialTypes)dmg.SpecialType,
                 IsFirstHit = true,
-                IgnoreInvulnerable = false,
+                IgnoreInvulnerable = true,
                 CanWeakHit = true,
             };
             ApplyDamageScaling(e, ref hit);
@@ -894,11 +909,16 @@ namespace BetterTogether.Bridge.Sync
             if (GameInterop.HmEvasionByHitRemaining != null)
                 GameInterop.HmEvasionByHitRemaining(e.Hm) = -1f;
 
+            int hpBefore = e.Hm.hp;
             e.ApplyingRemoteDamage = true;
             _applyingRemoteDamageDepth++;
             try
             {
                 e.Hm.Hit(hit);
+                if (e.Hm != null && !e.Hm.isDead && e.Hm.hp >= hpBefore && hit.DamageDealt > 0)
+                {
+                    e.Hm.ApplyExtraDamage(hit.DamageDealt);
+                }
             }
             catch (Exception ex)
             {

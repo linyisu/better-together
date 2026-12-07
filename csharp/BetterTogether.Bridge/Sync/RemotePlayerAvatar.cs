@@ -111,6 +111,8 @@ namespace BetterTogether.Bridge.Sync
         private float _lastAppliedHueShift;
         private float _flashTimer;
         private Color _baseSpriteColor = new Color(0.95f, 0.97f, 1.0f, 0.96f);
+        private string _lastOverrideLibPrefix = string.Empty;
+        private ToolCrestId _lastCrest = ToolCrestId.Unknown;
 
         private sealed class SubAnimEntry
         {
@@ -175,6 +177,7 @@ namespace BetterTogether.Bridge.Sync
             {
                 _animator = gameObject.AddComponent<tk2dSpriteAnimator>();
                 _animator.Library = heroAnim.Library;
+                _animator.AnimationCompleted += OnAvatarAnimationCompleted;
                 if (_animator.Library != null && _animator.Library.clips.Length > 0)
                 {
                     var idleClip = _animator.GetClipByName("Idle");
@@ -280,6 +283,12 @@ namespace BetterTogether.Bridge.Sync
             if (_animator == null || string.IsNullOrEmpty(clipName)) return;
             if (_mainMeshRenderer != null && !_mainMeshRenderer.enabled)
                 _mainMeshRenderer.enabled = true;
+
+            int pipeIdx = clipName.IndexOf('|');
+            _lastOverrideLibPrefix = (pipeIdx > 0 && pipeIdx < clipName.Length - 1)
+                ? clipName.Substring(0, pipeIdx + 1)
+                : string.Empty;
+            _lastCrest = crest;
 
             tk2dSpriteAnimationClip? clip = ResolveHeroClip(clipName, crest);
             if (clip == null)
@@ -518,8 +527,62 @@ namespace BetterTogether.Bridge.Sync
             PlayClashAudio(hitPos);
         }
 
+        /// <summary>
+        /// Mirrors `HeroAnimationController.AnimationCompleteDelegate` for `WrapMode.Once` locomotion
+        /// transition clips (`"Idle To Run"`, `"Idle To Run Short"`, `"Idle To Run Weak"`, `"Land To Run"`,
+        /// `"Dash To Run"`, `"Slash To Run"`, `"Sprint To Run"`, `"Run To Idle"`, `"Dash To Idle"`) so the
+        /// avatar never freezes on the final frame of a transition clip while waiting for the next UDP packet.
+        /// </summary>
+        private void OnAvatarAnimationCompleted(tk2dSpriteAnimator animator, tk2dSpriteAnimationClip completedClip)
+        {
+            if (animator == null || completedClip == null || string.IsNullOrEmpty(completedClip.name))
+                return;
+            if (completedClip.wrapMode != tk2dSpriteAnimationClip.WrapMode.Once)
+                return;
+
+            string n = completedClip.name;
+            string? followUp = null;
+            int followUpStartFrame = 0;
+
+            if (n.EndsWith(" To Run", StringComparison.Ordinal) ||
+                string.Equals(n, "Idle To Run Short", StringComparison.Ordinal) ||
+                string.Equals(n, "Idle To Run Weak", StringComparison.Ordinal))
+            {
+                followUp = "Run";
+                if (string.Equals(n, "Dash To Run", StringComparison.Ordinal))
+                    followUpStartFrame = 2;
+            }
+            else if (n.EndsWith(" To Walk", StringComparison.Ordinal))
+            {
+                followUp = "Walk";
+            }
+            else if (n.EndsWith(" To Idle", StringComparison.Ordinal))
+            {
+                followUp = "Idle";
+            }
+
+            if (followUp == null)
+                return;
+
+            string spec = string.IsNullOrEmpty(_lastOverrideLibPrefix)
+                ? followUp
+                : (_lastOverrideLibPrefix + followUp);
+            tk2dSpriteAnimationClip? nextClip = ResolveHeroClip(spec, _lastCrest);
+            if (nextClip == null)
+                return;
+
+            float effFps = Mathf.Max(1f, nextClip.fps);
+            int clampedFrame = nextClip.frames != null && nextClip.frames.Length > 0
+                ? Mathf.Clamp(followUpStartFrame, 0, nextClip.frames.Length - 1)
+                : 0;
+            float startTime = clampedFrame > 0 ? (clampedFrame + 0.001f) / effFps : 0f;
+            animator.Play(nextClip, startTime, tk2dSpriteAnimator.DefaultFps);
+        }
+
         private void OnDestroy()
         {
+            if (_animator != null)
+                _animator.AnimationCompleted -= OnAvatarAnimationCompleted;
             if (_nameplateMatInstance != null)
             {
                 Destroy(_nameplateMatInstance);
