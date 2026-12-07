@@ -50,6 +50,12 @@ namespace BetterTogether.Bridge.Interop
         // ---- World Contraptions ----
         public static readonly AccessTools.FieldRef<Breakable, PersistentBoolItem?>? BreakablePersistent =
             TryFieldRef<Breakable, PersistentBoolItem?>("persistent");
+        public static readonly AccessTools.FieldRef<Breakable, int>? BreakableHitsToBreak =
+            TryFieldRef<Breakable, int>("hitsToBreak");
+        public static readonly AccessTools.FieldRef<Breakable, int>? BreakableHitsLeft =
+            TryFieldRef<Breakable, int>("hitsLeft");
+        public static readonly AccessTools.FieldRef<SuspendedPlatformCut, bool>? SuspendedCutActivated =
+            TryFieldRef<SuspendedPlatformCut, bool>("activated");
         public static readonly AccessTools.FieldRef<BreakableObject, bool>? BreakableObjectActivated =
             TryFieldRef<BreakableObject, bool>("activated");
         public static readonly AccessTools.FieldRef<BreakableInfectedVine, bool>? BreakableVineActivated =

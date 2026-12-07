@@ -414,11 +414,13 @@ impl RoomState {
                     scene_id
                 };
                 if eff != SceneId::NONE && !object_key.is_empty() {
-                    self.scenes
-                        .entry(eff)
-                        .or_default()
-                        .triggered_objects
-                        .insert(object_key.clone(), action);
+                    let triggered = &mut self.scenes.entry(eff).or_default().triggered_objects;
+                    let is_hit_progress = action >= 100;
+                    let already_terminal =
+                        triggered.get(object_key).is_some_and(|&prev| prev < 100);
+                    if !(is_hit_progress && already_terminal) {
+                        triggered.insert(object_key.clone(), action);
+                    }
                 }
             }
             _ => {}

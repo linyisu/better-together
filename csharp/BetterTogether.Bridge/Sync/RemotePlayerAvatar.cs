@@ -97,7 +97,7 @@ namespace BetterTogether.Bridge.Sync
 
         private readonly Dictionary<string, SubAnimEntry> _subAnims = new Dictionary<string, SubAnimEntry>(32);
         private readonly Dictionary<string, ParticleSystem> _subParticles = new Dictionary<string, ParticleSystem>(16);
-        private readonly Dictionary<string, GameObject> _subToggleVisuals = new Dictionary<string, GameObject>(32);
+        private readonly Dictionary<string, SpriteRenderer> _subToggleVisuals = new Dictionary<string, SpriteRenderer>(32);
         private readonly List<SubAnimEntry> _subAnimList = new List<SubAnimEntry>(32);
 
         private GameObject? _sparHitboxGo;
@@ -239,6 +239,8 @@ namespace BetterTogether.Bridge.Sync
         public void SetVisible(bool visible)
         {
             IsVisible = visible;
+            if (visible && _mainMeshRenderer != null && !_mainMeshRenderer.enabled)
+                _mainMeshRenderer.enabled = true;
             if (gameObject.activeSelf != visible)
                 gameObject.SetActive(visible);
         }
@@ -274,6 +276,8 @@ namespace BetterTogether.Bridge.Sync
         public void ApplyAnimation(string clipName, ToolCrestId crest, int startFrame, float fps)
         {
             if (_animator == null || string.IsNullOrEmpty(clipName)) return;
+            if (_mainMeshRenderer != null && !_mainMeshRenderer.enabled)
+                _mainMeshRenderer.enabled = true;
 
             tk2dSpriteAnimationClip? clip = ResolveHeroClip(clipName, crest);
             if (clip == null)
@@ -414,16 +418,16 @@ namespace BetterTogether.Bridge.Sync
                 return;
             }
 
-            if (_subToggleVisuals.TryGetValue(relativePath, out GameObject? toggleGo) && toggleGo != null)
+            if (_subToggleVisuals.TryGetValue(relativePath, out SpriteRenderer? toggleSr) && toggleSr != null)
             {
                 if (playing)
                 {
-                    ActivateParentsToAvatarRoot(toggleGo.transform);
-                    toggleGo.SetActive(true);
+                    ActivateParentsToAvatarRoot(toggleSr.transform);
+                    toggleSr.enabled = true;
                 }
                 else
                 {
-                    toggleGo.SetActive(false);
+                    toggleSr.enabled = false;
                 }
             }
         }
@@ -914,8 +918,10 @@ namespace BetterTogether.Bridge.Sync
                     dstSr.sortingOrder = srcSr.sortingOrder;
                     if (srcSr.sharedMaterial != null)
                         dstSr.sharedMaterial = srcSr.sharedMaterial;
-                    mirror.SetActive(false);
-                    _subToggleVisuals[relPath] = mirror;
+                    dstSr.enabled = false;
+                    if (mirror.transform.childCount == 0)
+                        mirror.SetActive(false);
+                    _subToggleVisuals[relPath] = dstSr;
                 }
             }
             finally

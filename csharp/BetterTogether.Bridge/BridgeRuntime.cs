@@ -587,6 +587,7 @@ namespace BetterTogether.Bridge
             VfxSync.TickCollect();
             EnemySync.TickCollect();
             WorldSaveSync.Tick();
+            Contraptions.Tick();
             AudioAndMap.TickCollect();
             long t1 = Stopwatch.GetTimestamp();
 

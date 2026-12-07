@@ -18,7 +18,9 @@ namespace BetterTogether.Bridge.Patches
         {
             var rt = BridgeRuntime.Instance;
             if (rt == null || !rt.Session.IsActive || __instance?.Fsm?.FsmComponent == null) return;
-            rt.EnemySync.OnLocalFsmStateActivated(__instance.Fsm.FsmComponent, __instance);
+            var fsm = __instance.Fsm.FsmComponent;
+            rt.EnemySync.OnLocalFsmStateActivated(fsm, __instance);
+            rt.Contraptions.OnLocalFsmStateActivated(fsm, __instance);
         }
     }
 
@@ -176,7 +178,7 @@ namespace BetterTogether.Bridge.Patches
         new[] { typeof(FreezeMomentTypes), typeof(Action) })]
     internal static class CoOpFreezeMomentGuardPatch
     {
-        private static bool Prefix(FreezeMomentTypes type, Action? callBack)
+        private static bool Prefix(FreezeMomentTypes type, Action? onFinish)
         {
             if (!EnemySyncBridge.IsApplyingRemoteDamage)
                 return true;
@@ -190,7 +192,7 @@ namespace BetterTogether.Bridge.Patches
             if (isSharedVictoryMoment)
                 return true;
 
-            callBack?.Invoke();
+            onFinish?.Invoke();
             return false;
         }
     }

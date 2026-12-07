@@ -107,6 +107,11 @@ namespace BetterTogether.Bridge.Sync
             catch { }
 
             GameObject go = item.gameObject;
+            return IsPersonalOrExcludedObject(go);
+        }
+
+        public static bool IsPersonalOrExcludedObject(GameObject? go)
+        {
             if (go == null) return false;
 
             if (go.GetComponent<DialDoorBridge>() != null)
@@ -118,12 +123,14 @@ namespace BetterTogether.Bridge.Sync
                 return true;
             }
 
-            // Structural PlayMaker FSM check: any object whose FSM grants a personal item, currency,
-            // power-up/skill popup, shop purchase, or quest reward belongs to each player individually.
+            // Structural PlayMaker FSM check: ONLY inspect FSMs that have already started (`Fsm.Started`),
+            // because reading `FsmState.Actions` on an unstarted FSM triggers premature `LoadActions()`!
             var fsms = go.GetComponentsInChildren<PlayMakerFSM>(true);
             for (int f = 0; f < fsms.Length; f++)
             {
-                var states = fsms[f]?.Fsm?.States;
+                var fsm = fsms[f]?.Fsm;
+                if (fsm == null || !fsm.Started) continue;
+                var states = fsm.States;
                 if (states == null) continue;
                 for (int s = 0; s < states.Length; s++)
                 {

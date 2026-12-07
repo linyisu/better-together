@@ -39,6 +39,7 @@ namespace BetterTogether.Bridge.Sync
         private MeshRenderer? _cachedHeroMeshRenderer;
         private Transform? _harpoonNeedleTransform;
         private bool _lastHeroMeshVisible = true;
+        private float _heroHiddenSince = -1f;
 
         private string _lastSceneName = string.Empty;
         private uint _motionSeq;
@@ -90,6 +91,7 @@ namespace BetterTogether.Bridge.Sync
             _cachedHeroMeshRenderer = null;
             _harpoonNeedleTransform = null;
             _lastHeroMeshVisible = true;
+            _heroHiddenSince = -1f;
             _trackedParticles.Clear();
             _trackedParticleList.Clear();
             _trackedToggleSprites.Clear();
@@ -229,8 +231,22 @@ namespace BetterTogether.Bridge.Sync
                 }
             }
 
-            // 2. Track HeroHidden state (grabbed by boss, Bellway transit, cutscene bed, etc.) + detached Harpoon Needle
-            bool heroVisible = _cachedHeroMeshRenderer == null || _cachedHeroMeshRenderer.enabled;
+            // 2. Track sustained HeroHidden state (grabbed by boss, Bellway transit, cutscene bed) + detached Harpoon Needle.
+            // Debounce hidden transition by 0.18s so 30Hz damage i-frame mesh blink never emits false-hide packets!
+            bool rawMeshVisible = _cachedHeroMeshRenderer == null || _cachedHeroMeshRenderer.enabled;
+            bool heroVisible;
+            if (rawMeshVisible)
+            {
+                _heroHiddenSince = -1f;
+                heroVisible = true;
+            }
+            else
+            {
+                if (_heroHiddenSince < 0f)
+                    _heroHiddenSince = now;
+                heroVisible = (now - _heroHiddenSince) < 0.18f;
+            }
+
             if (heroVisible != _lastHeroMeshVisible)
             {
                 _lastHeroMeshVisible = heroVisible;

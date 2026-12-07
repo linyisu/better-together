@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using BetterTogether.Native;
 
@@ -16,6 +17,7 @@ static class Program
         TestLiveSteamBridgeAndSparHit();
         TestLiveDirectLanSaveAndPeerNotice();
         TestSceneOwnerHandoverBossHpAndSeqReset();
+        TestHarmonyPatchContractsIfGameInstalled();
         Console.WriteLine("ALL C# NATIVE CONFORMANCE & FFI P2P TESTS PASSED.");
         return 0;
     }
@@ -656,6 +658,191 @@ static class Program
         if (!gotSilkBossFlag)
             throw new Exception("Shared defeatedSilkBoss was unexpectedly filtered out!");
 
-        Console.WriteLine("[PASS] Live Boss HP handover replay, seq-reset anti-freeze, Cloakless crest & WorldFlagFilter hardening");
+        // 6. Verify prologue vine door (`Moss Vine Cluster`) multi-hit progress (101..103) + terminal Break (0) non-regression
+        const string vineKey = "Moss Vine Cluster@18,6";
+        host.PushEvents(new[]
+        {
+            new BridgeEvent { Kind = BridgeEventKind.LocalSceneObjectTrigger, SceneId = bossScene, TextA = vineKey, ByteA = 101 },
+            new BridgeEvent { Kind = BridgeEventKind.LocalSceneObjectTrigger, SceneId = bossScene, TextA = vineKey, ByteA = 0 },
+            // Simulate out-of-order late Hit 3 arriving after Break(0): must NOT overwrite Break(0) for late entrants!
+            new BridgeEvent { Kind = BridgeEventKind.LocalSceneObjectTrigger, SceneId = bossScene, TextA = vineKey, ByteA = 103 },
+        });
+        Pump(960);
+
+        // Guest leaves and re-enters while Host remains in room -> Guest MUST receive Break (0), NOT 103!
+        guest.PushEvents(new[] { new BridgeEvent { Kind = BridgeEventKind.LocalSceneChanged, TextA = "Shellwood_Bench" } });
+        Pump(1000);
+        guest.PushEvents(new[] { new BridgeEvent { Kind = BridgeEventKind.LocalSceneChanged, TextA = "Shellwood_Boss" } });
+        byte? replayedVineAction = null;
+        for (ulong t = 1020; t <= 1100; t += 20)
+        {
+            Pump(t);
+            foreach (var c in guestCmds)
+            {
+                if (c.Kind == BridgeCommandKind.RemoteSceneObjectTrigger && c.TextA == vineKey)
+                    replayedVineAction = c.ByteA;
+            }
+        }
+        if (replayedVineAction != 0)
+            throw new Exception($"Expected terminal vine door Break (0) replay on late entry, got {replayedVineAction?.ToString() ?? "null"}");
+
+        Console.WriteLine("[PASS] Live Boss HP handover replay, seq-reset anti-freeze, vine door multi-hit/break & WorldFlagFilter");
+    }
+
+    static void TestHarmonyPatchContractsIfGameInstalled()
+    {
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string gameDir = Environment.GetEnvironmentVariable("SILKSONG_GAME_DIR")
+            ?? Path.Combine(home, ".local", "share", "Steam", "steamapps", "common", "Hollow Knight Silksong");
+        string managedDir = Path.Combine(gameDir, "Hollow Knight Silksong_Data", "Managed");
+        string bepCoreDir = Path.Combine(gameDir, "BepInEx", "core");
+        if (!Directory.Exists(managedDir) || !Directory.Exists(bepCoreDir))
+        {
+            Console.WriteLine("[SKIP] Harmony contract check (Silksong Managed/BepInEx not present on host)");
+            return;
+        }
+
+        string testAssemblyDir = Path.GetDirectoryName(typeof(Program).Assembly.Location)!;
+        string csharpRoot = Path.GetFullPath(Path.Combine(testAssemblyDir, "..", "..", "..", ".."));
+        string bridgeDll = Path.Combine(csharpRoot, "BetterTogether.Bridge", "bin", "Release", "netstandard2.1", "BetterTogether.Bridge.dll");
+        string uiDll = Path.Combine(csharpRoot, "BetterTogether.UI", "bin", "Release", "netstandard2.1", "BetterTogether.UI.dll");
+        if (!File.Exists(bridgeDll) || !File.Exists(uiDll))
+            throw new Exception($"Built Bridge/UI DLLs not found at {bridgeDll}");
+
+        var searchDirs = new[] { Path.GetDirectoryName(bridgeDll)!, Path.GetDirectoryName(uiDll)!, bepCoreDir, managedDir };
+        ResolveEventHandler resolver = (_, args) =>
+        {
+            string dllName = new AssemblyName(args.Name).Name + ".dll";
+            foreach (string dir in searchDirs)
+            {
+                string candidate = Path.Combine(dir, dllName);
+                if (File.Exists(candidate))
+                    return Assembly.LoadFrom(candidate);
+            }
+            return null;
+        };
+
+        AppDomain.CurrentDomain.AssemblyResolve += resolver;
+        try
+        {
+            Assembly.LoadFrom(Path.Combine(managedDir, "Assembly-CSharp.dll"));
+            Assembly.LoadFrom(Path.Combine(managedDir, "PlayMaker.dll"));
+
+            int checkedClasses = 0;
+            var failures = new List<string>();
+            const BindingFlags bf = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+
+            foreach (string dllPath in new[] { bridgeDll, uiDll })
+            {
+                Assembly asm = Assembly.LoadFrom(dllPath);
+                foreach (Type type in asm.GetTypes())
+                {
+                    var attrs = type.GetCustomAttributes(true)
+                        .Where(a => a.GetType().FullName == "HarmonyLib.HarmonyPatch")
+                        .ToList();
+                    if (attrs.Count == 0) continue;
+                    checkedClasses++;
+
+                    var targets = new List<MethodBase>();
+                    MethodInfo? targetMethodsFn = type.GetMethod("TargetMethods", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                    MethodInfo? targetMethodFn = type.GetMethod("TargetMethod", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+
+                    if (targetMethodsFn != null)
+                    {
+                        if (targetMethodsFn.Invoke(null, null) is System.Collections.IEnumerable seq)
+                        {
+                            foreach (object? item in seq)
+                                if (item is MethodBase mb) targets.Add(mb);
+                        }
+                        if (targets.Count == 0)
+                            failures.Add($"{type.Name}: TargetMethods() returned 0 targets");
+                    }
+                    else if (targetMethodFn != null)
+                    {
+                        if (targetMethodFn.Invoke(null, null) is MethodBase mb)
+                            targets.Add(mb);
+                        else
+                            failures.Add($"{type.Name}: TargetMethod() returned null");
+                    }
+                    else
+                    {
+                        Type? declType = null;
+                        string? methodName = null;
+                        Type[]? argTypes = null;
+                        object? methodType = null;
+                        foreach (object a in attrs)
+                        {
+                            FieldInfo? infoField = a.GetType().GetField("info", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                            object? info = infoField?.GetValue(a);
+                            if (info == null) continue;
+                            Type infoT = info.GetType();
+                            if (infoT.GetField("declaringType")?.GetValue(info) is Type dt) declType = dt;
+                            if (infoT.GetField("methodName")?.GetValue(info) is string mn) methodName = mn;
+                            if (infoT.GetField("argumentTypes")?.GetValue(info) is Type[] at) argTypes = at;
+                            object? mt = infoT.GetField("methodType")?.GetValue(info);
+                            if (mt != null) methodType = mt;
+                        }
+
+                        string mtStr = methodType?.ToString() ?? "Normal";
+                        MethodBase? found = null;
+                        Type? cur = declType;
+                        while (cur != null && found == null)
+                        {
+                            if (mtStr == "Getter" && methodName != null)
+                                found = cur.GetProperty(methodName, bf)?.GetGetMethod(true);
+                            else if (mtStr == "Setter" && methodName != null)
+                                found = cur.GetProperty(methodName, bf)?.GetSetMethod(true);
+                            else if (argTypes != null && methodName != null)
+                                found = cur.GetMethod(methodName, bf, null, argTypes, null);
+                            else if (methodName != null)
+                            {
+                                var matches = cur.GetMethods(bf).Where(m => m.Name == methodName).ToArray();
+                                if (matches.Length == 1) found = matches[0];
+                                else if (matches.Length > 1)
+                                {
+                                    failures.Add($"{type.Name}: Ambiguous overload {declType?.Name}.{methodName} ({matches.Length} matches)");
+                                    break;
+                                }
+                            }
+                            cur = cur.BaseType;
+                        }
+
+                        if (found == null)
+                            failures.Add($"{type.Name}: Missing target {declType?.Name}.{methodName} ({mtStr})");
+                        else
+                            targets.Add(found);
+                    }
+
+                    foreach (string hookName in new[] { "Prefix", "Postfix" })
+                    {
+                        MethodInfo? hook = type.GetMethod(hookName, BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                        if (hook == null) continue;
+                        foreach (MethodBase target in targets)
+                        {
+                            ParameterInfo[] targetParams = target.GetParameters();
+                            foreach (ParameterInfo hp in hook.GetParameters())
+                            {
+                                if (hp.Name == null || hp.Name.StartsWith("__", StringComparison.Ordinal))
+                                    continue;
+                                if (!targetParams.Any(tp => tp.Name == hp.Name))
+                                {
+                                    string sig = string.Join(", ", targetParams.Select(tp => $"{tp.ParameterType.Name} {tp.Name}"));
+                                    failures.Add($"{type.Name}.{hookName}: parameter '{hp.Name}' missing in {target.DeclaringType?.Name}.{target.Name}({sig})");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (failures.Count > 0)
+                throw new Exception("Harmony patch contract errors:\n  - " + string.Join("\n  - ", failures));
+
+            Console.WriteLine($"[PASS] Verified all {checkedClasses} Harmony patch classes & parameter names against Silksong Managed DLLs (0 errors)");
+        }
+        finally
+        {
+            AppDomain.CurrentDomain.AssemblyResolve -= resolver;
+        }
     }
 }

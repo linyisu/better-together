@@ -25,17 +25,30 @@ namespace BetterTogether.Bridge
             _runtime.Initialize(cfg, Logger);
 
             _harmony = new Harmony(PluginGuid);
-            try
+            int classCount = 0;
+            int failCount = 0;
+            foreach (var type in AccessTools.GetTypesFromAssembly(typeof(Plugin).Assembly))
             {
-                _harmony.PatchAll(typeof(Plugin).Assembly);
-                int patchedCount = 0;
-                foreach (var _ in _harmony.GetPatchedMethods()) patchedCount++;
-                Logger.LogInfo($"Harmony self-check: {patchedCount} bridge methods patched cleanly.");
+                if (type == null) continue;
+                var patchAttrs = type.GetCustomAttributes(typeof(HarmonyPatch), inherit: true);
+                if (patchAttrs == null || patchAttrs.Length == 0) continue;
+
+                try
+                {
+                    _harmony.CreateClassProcessor(type).Patch();
+                    classCount++;
+                }
+                catch (Exception ex)
+                {
+                    failCount++;
+                    Logger.LogError($"Harmony patch failed on {type.FullName}: {ex}");
+                }
             }
-            catch (Exception ex)
-            {
-                Logger.LogError($"Harmony patch error: {ex}");
-            }
+
+            int patchedCount = 0;
+            foreach (var _ in _harmony.GetPatchedMethods()) patchedCount++;
+            Logger.LogInfo(
+                $"Harmony self-check: {patchedCount} bridge methods across {classCount} patch classes patched cleanly (failures={failCount}).");
 
             Logger.LogInfo($"{PluginName} v{PluginVersion} (proto=v4) loaded (DirectLAN TCP+UDP, iroh QUIC, Steam SDR, persistent per-player co-op saves, live contraption sync).");
         }

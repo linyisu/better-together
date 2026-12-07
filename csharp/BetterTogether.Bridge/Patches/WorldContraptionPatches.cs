@@ -162,6 +162,63 @@ namespace BetterTogether.Bridge.Patches
         }
     }
 
+    [HarmonyPatch(typeof(Breakable), nameof(Breakable.Hit))]
+    internal static class BreakableHitProgressSyncPatch
+    {
+        private static void Prefix(Breakable __instance, out (bool Valid, int PrevHitsLeft, int HitsToBreak) __state)
+        {
+            if (__instance == null || __instance.IsBroken ||
+                GameInterop.BreakableHitsLeft == null || GameInterop.BreakableHitsToBreak == null)
+            {
+                __state = default;
+                return;
+            }
+            int toBreak = GameInterop.BreakableHitsToBreak(__instance);
+            int left = GameInterop.BreakableHitsLeft(__instance);
+            __state = (toBreak > 1 && left > 0, left, toBreak);
+        }
+
+        private static void Postfix(Breakable __instance, (bool Valid, int PrevHitsLeft, int HitsToBreak) __state)
+        {
+            if (!__state.Valid || __instance == null || __instance.IsBroken || GameInterop.BreakableHitsLeft == null)
+                return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+
+            int newLeft = GameInterop.BreakableHitsLeft(__instance);
+            if (newLeft < __state.PrevHitsLeft && newLeft > 0)
+            {
+                int hitsDone = Mathf.Clamp(__state.HitsToBreak - newLeft, 1, 60);
+                rt.Contraptions.OnLocalContraptionTriggered(
+                    __instance, (byte)(SceneObjectAction.HitProgressBase + hitsDone));
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(SuspendedPlatformCut), nameof(SuspendedPlatformCut.Cut))]
+    internal static class SuspendedPlatformCutSyncPatch
+    {
+        private static void Prefix(SuspendedPlatformCut __instance, out bool __state)
+        {
+            __state = __instance != null &&
+                      GameInterop.SuspendedCutActivated != null &&
+                      !GameInterop.SuspendedCutActivated(__instance);
+        }
+
+        private static void Postfix(SuspendedPlatformCut __instance, bool __state)
+        {
+            if (!__state || __instance == null ||
+                GameInterop.SuspendedCutActivated == null ||
+                !GameInterop.SuspendedCutActivated(__instance))
+            {
+                return;
+            }
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Break);
+        }
+    }
+
     [HarmonyPatch(typeof(BellBench), nameof(BellBench.Open))]
     internal static class BellBenchOpenSyncPatch
     {

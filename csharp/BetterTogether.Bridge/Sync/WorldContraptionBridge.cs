@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using BetterTogether.Bridge.Interop;
 using BetterTogether.Native;
 using GlobalEnums;
+using HutongGames.PlayMaker;
+using HutongGames.PlayMaker.Actions;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -13,29 +16,86 @@ namespace BetterTogether.Bridge.Sync
         public const byte Break = 0;
         public const byte Activate = 1;
         public const byte Open = 2;
+        public const byte HitProgressBase = 100;
+        public const byte HitProgressMaxCount = 60;
     }
 
     /// <summary>
-    /// Real-time world contraption & breakable synchronization (prologue vine doors, breakable walls,
-    /// levers, gates, pressure plates, persistent switches, and live in-scene `PersistentBoolItem` /
-    /// `PersistentIntItem` / `PlayerDataBool` refresh).
-    ///
-    /// Zero per-frame scans: the scene object lookup table is built lazily at most once per scene
-    /// when a remote trigger or world flag arrives.
+    /// Real-time world contraption & breakable synchronization:
+    /// - Pure PlayMakerFSM multi-hit vine doors, breakable walls, thread barriers & switches
+    ///   (including prologue `Moss Vine Cluster` doors in `Tut_01` that carry no `Breakable` or `PersistentBoolItem`),
+    ///   analyzed structurally from FSM states/actions with zero hardcoded object or state names.
+    /// - C# contraption & breakable components (`Breakable`, `BreakableObject`, `BreakableInfectedVine`,
+    ///   `BreakablePole`, `BreakablePoleSimple`, `SuspendedPlatformCut`, `Lever`, `Lever_tk2d`, `Gate`,
+    ///   `PersistentActivator`, `PersistentPressurePlate`, `BellBench`).
+    /// - Live in-scene refresh when `PersistentBoolItem`, `PersistentIntItem`, or `PlayerDataBool` updates arrive.
     /// </summary>
     public sealed class WorldContraptionBridge
     {
-        private const float TriggerCooldownSec = 0.15f;
+        private const string ActivatedVarName = "Activated";
+        private const string FinishedEventName = "FINISHED";
+        private const float TriggerCooldownSec = 0.08f;
+        private const float PendingTriggerTtlSec = 3.0f;
+
+        private sealed class PlayMakerContraptionInfo
+        {
+            public readonly PlayMakerFSM Fsm;
+            public readonly FsmBool ActivatedVar;
+            public readonly FsmInt? HitCountVar;
+            public readonly HashSet<string> SetActivatedStates;
+            public readonly Dictionary<int, string> HitStateByCount;
+            public readonly Dictionary<string, int> HitCountByState;
+            public readonly string? LiveBreakState;
+            public readonly string? ReloadBrokenState;
+
+            public PlayMakerContraptionInfo(
+                PlayMakerFSM fsm,
+                FsmBool activatedVar,
+                FsmInt? hitCountVar,
+                HashSet<string> setActivatedStates,
+                Dictionary<int, string> hitStateByCount,
+                Dictionary<string, int> hitCountByState,
+                string? liveBreakState,
+                string? reloadBrokenState)
+            {
+                Fsm = fsm;
+                ActivatedVar = activatedVar;
+                HitCountVar = hitCountVar;
+                SetActivatedStates = setActivatedStates;
+                HitStateByCount = hitStateByCount;
+                HitCountByState = hitCountByState;
+                LiveBreakState = liveBreakState;
+                ReloadBrokenState = reloadBrokenState;
+            }
+        }
+
+        private sealed class PmContraptionCacheBox
+        {
+            public readonly PlayMakerContraptionInfo? Info;
+            public PmContraptionCacheBox(PlayMakerContraptionInfo? info) => Info = info;
+        }
+
+        private struct PendingRemoteTrigger
+        {
+            public uint SceneId;
+            public string ObjectKey;
+            public byte Action;
+            public float ExpireAt;
+        }
+
+        private static readonly ConditionalWeakTable<PlayMakerFSM, PmContraptionCacheBox> PmContraptionCache =
+            new ConditionalWeakTable<PlayMakerFSM, PmContraptionCacheBox>();
 
         private readonly BridgeRuntime _runtime;
-        private readonly Dictionary<string, GameObject> _byExactKey = new Dictionary<string, GameObject>(128);
-        private readonly Dictionary<string, GameObject> _byPath = new Dictionary<string, GameObject>(128);
+        private readonly Dictionary<string, GameObject> _byExactKey = new Dictionary<string, GameObject>(256);
+        private readonly Dictionary<string, GameObject> _byPath = new Dictionary<string, GameObject>(256);
         private readonly Dictionary<string, List<PersistentBoolItem>> _persistentBools = new Dictionary<string, List<PersistentBoolItem>>(64);
         private readonly Dictionary<string, List<PersistentIntItem>> _persistentInts = new Dictionary<string, List<PersistentIntItem>>(32);
         private readonly List<Lever> _levers = new List<Lever>(16);
         private readonly List<Lever_tk2d> _leversTk2d = new List<Lever_tk2d>(16);
         private readonly List<PersistentPressurePlate> _plates = new List<PersistentPressurePlate>(16);
         private readonly Dictionary<string, float> _lastTriggerByKey = new Dictionary<string, float>(32);
+        private readonly List<PendingRemoteTrigger> _pendingTriggers = new List<PendingRemoteTrigger>(8);
 
         private uint _indexedSceneId;
         private int _suppressEmitDepth;
@@ -57,6 +117,7 @@ namespace BetterTogether.Bridge.Sync
             _leversTk2d.Clear();
             _plates.Clear();
             _lastTriggerByKey.Clear();
+            _pendingTriggers.Clear();
             _indexedSceneId = 0;
         }
 
@@ -70,6 +131,29 @@ namespace BetterTogether.Bridge.Sync
         {
             // Force re-index on next query so gates/breakables/items in `<Room>_boss` are included
             _indexedSceneId = 0;
+        }
+
+        public void Tick()
+        {
+            if (_pendingTriggers.Count == 0) return;
+
+            uint curSceneId = _runtime.Session.CurrentSceneId;
+            float now = Time.unscaledTime;
+
+            for (int i = _pendingTriggers.Count - 1; i >= 0; i--)
+            {
+                PendingRemoteTrigger item = _pendingTriggers[i];
+                if (item.SceneId != curSceneId || now >= item.ExpireAt)
+                {
+                    _pendingTriggers.RemoveAt(i);
+                    continue;
+                }
+
+                if (TryResolveAndApplyRemoteTrigger(item.SceneId, item.ObjectKey, item.Action, allowDefer: false))
+                {
+                    _pendingTriggers.RemoveAt(i);
+                }
+            }
         }
 
         public bool IsPersonalOrExcludedPersistentBool(string? sceneName, string? objectId)
@@ -103,10 +187,55 @@ namespace BetterTogether.Bridge.Sync
         }
 
         /// <summary>
+        /// Structural hook called from `FsmState.ActivateActions` Postfix.
+        /// Captures pure PlayMakerFSM multi-hit vine doors (e.g. `Moss Vine Cluster` in `Tut_01`),
+        /// breakable walls, thread barriers, and FSM switches with zero hardcoded object/state names.
+        /// </summary>
+        public void OnLocalFsmStateActivated(PlayMakerFSM? fsm, FsmState? state)
+        {
+            if (_suppressEmitDepth > 0 || fsm == null || state == null || !_runtime.Session.IsActive)
+                return;
+            if (!_runtime.EffectiveSyncWorldProgress)
+                return;
+
+            var rawFsm = fsm.Fsm;
+            if (rawFsm == null || !rawFsm.Started || rawFsm.Host != null)
+                return;
+
+            // Fast O(1) pre-filter: contraption FSMs carry PlayMaker's standard `Activated` FsmBool
+            if (fsm.FsmVariables?.FindFsmBool(ActivatedVarName) == null)
+                return;
+
+            PlayMakerContraptionInfo? info = GetOrAnalyzePlayMakerContraption(fsm);
+            if (info == null)
+                return;
+
+            string stateName = state.Name;
+            if (string.IsNullOrEmpty(stateName))
+                return;
+
+            // 1. Final break / open / activation state (`SetBoolValue(Activated = true)` or `LiveBreakState`)
+            if (info.SetActivatedStates.Contains(stateName) ||
+                string.Equals(stateName, info.LiveBreakState, StringComparison.Ordinal))
+            {
+                OnLocalContraptionTriggered(fsm, SceneObjectAction.Break);
+                return;
+            }
+
+            // 2. Intermediate hit state on multi-hit vine doors / walls (e.g. Hit 1, Hit 2, Hit 3)
+            if (!info.ActivatedVar.Value &&
+                info.HitCountByState.TryGetValue(stateName, out int hitStep) &&
+                hitStep >= 1 && hitStep <= SceneObjectAction.HitProgressMaxCount)
+            {
+                OnLocalContraptionTriggered(fsm, (byte)(SceneObjectAction.HitProgressBase + hitStep));
+            }
+        }
+
+        /// <summary>
         /// Called immediately when a local player breaks a vine/wall/object or triggers a lever/gate/plate.
         /// 1. Flushes any attached `PersistentBoolItem` immediately to `SceneData` (instead of waiting until room exit).
         /// 2. Broadcasts a reliable `SceneObjectTrigger` so same-room peers & late room entrants see the
-        ///    exact visual break/open/activation immediately (even for non-persistent prologue vines/props).
+        ///    exact visual hit/break/open/activation immediately (even for non-persistent prologue vines/props).
         /// </summary>
         public void OnLocalContraptionTriggered(Component? comp, byte action, PersistentBoolItem? explicitPersistent = null)
         {
@@ -123,14 +252,17 @@ namespace BetterTogether.Bridge.Sync
             if (!comp.gameObject.scene.IsValid() || !SceneMembership.BelongsToActiveRoom(comp.gameObject.scene, activeScene))
                 return;
 
-            // 1. Flush PersistentBoolItem immediately so SceneData.PersistentBools replicates NOW rather than on room exit!
-            PersistentBoolItem? pbi = explicitPersistent ?? FindAttachedPersistentBool(comp);
-            if (pbi != null)
+            // 1. Flush PersistentBoolItem immediately on terminal actions so SceneData.PersistentBools replicates NOW!
+            if (action < SceneObjectAction.HitProgressBase)
             {
-                try { pbi.SaveState(); } catch { }
+                PersistentBoolItem? pbi = explicitPersistent ?? FindAttachedPersistentBool(comp);
+                if (pbi != null)
+                {
+                    try { pbi.SaveState(); } catch { }
+                }
             }
 
-            // 2. Emit reliable same-scene contraption trigger (short cooldown allows toggleable contraptions)
+            // 2. Emit reliable same-scene contraption trigger
             string key = BuildObjectKey(comp.transform);
             if (string.IsNullOrEmpty(key)) return;
             string dedupKey = $"{action}:{key}";
@@ -153,16 +285,39 @@ namespace BetterTogether.Bridge.Sync
             if (!_runtime.EffectiveSyncWorldProgress) return;
             if (sceneId != _runtime.Session.CurrentSceneId || string.IsNullOrEmpty(objectKey)) return;
 
+            TryResolveAndApplyRemoteTrigger(sceneId, objectKey, action, allowDefer: true);
+        }
+
+        private bool TryResolveAndApplyRemoteTrigger(uint sceneId, string objectKey, byte action, bool allowDefer)
+        {
             EnsureSceneIndexed(sceneId);
 
-            GameObject? target = null;
-            if (!_byExactKey.TryGetValue(objectKey, out target) || target == null)
+            GameObject? target = LookupTargetObject(objectKey);
+            if (target == null)
             {
-                int atIdx = objectKey.LastIndexOf('@');
-                string path = atIdx > 0 ? objectKey.Substring(0, atIdx) : objectKey;
-                _byPath.TryGetValue(path, out target);
+                // Object may be in an additive sub-scene or late-instantiated hierarchy; force re-index once or defer
+                if (allowDefer)
+                {
+                    _indexedSceneId = 0;
+                    EnsureSceneIndexed(sceneId);
+                    target = LookupTargetObject(objectKey);
+                }
+                if (target == null)
+                {
+                    if (allowDefer)
+                        EnqueuePendingTrigger(sceneId, objectKey, action);
+                    return false;
+                }
             }
-            if (target == null) return;
+
+            // If target is a pure PlayMakerFSM contraption whose FSM hasn't run Start() yet (e.g. frame 0 of late join),
+            // defer by 1-2 frames until `Fsm.Started == true` so its actions & linked CamLocks initialize cleanly first!
+            if (HasUnstartedActivatedFsm(target))
+            {
+                if (allowDefer)
+                    EnqueuePendingTrigger(sceneId, objectKey, action);
+                return false;
+            }
 
             string dedupKey = $"{action}:{objectKey}";
             _lastTriggerByKey[dedupKey] = Time.unscaledTime;
@@ -170,16 +325,61 @@ namespace BetterTogether.Bridge.Sync
             _suppressEmitDepth++;
             try
             {
-                ApplyContraptionAction(target, action);
+                return ApplyContraptionAction(target, action);
             }
             catch (Exception ex)
             {
                 _runtime.Log.LogWarning($"HandleRemoteSceneObjectTrigger('{objectKey}', {action}) failed: {ex.Message}");
+                return true;
             }
             finally
             {
                 _suppressEmitDepth--;
             }
+        }
+
+        private GameObject? LookupTargetObject(string objectKey)
+        {
+            if (_byExactKey.TryGetValue(objectKey, out GameObject? target) && target != null)
+                return target;
+
+            int atIdx = objectKey.LastIndexOf('@');
+            string path = atIdx > 0 ? objectKey.Substring(0, atIdx) : objectKey;
+            _byPath.TryGetValue(path, out target);
+            return target;
+        }
+
+        private void EnqueuePendingTrigger(uint sceneId, string objectKey, byte action)
+        {
+            float expire = Time.unscaledTime + PendingTriggerTtlSec;
+            for (int i = 0; i < _pendingTriggers.Count; i++)
+            {
+                if (_pendingTriggers[i].SceneId == sceneId &&
+                    string.Equals(_pendingTriggers[i].ObjectKey, objectKey, StringComparison.Ordinal))
+                {
+                    // Terminal action (< 100) always supersedes intermediate hit progress (>= 100)
+                    byte prevAct = _pendingTriggers[i].Action;
+                    byte mergedAct = (prevAct < SceneObjectAction.HitProgressBase && action >= SceneObjectAction.HitProgressBase)
+                        ? prevAct
+                        : action;
+                    _pendingTriggers[i] = new PendingRemoteTrigger
+                    {
+                        SceneId = sceneId,
+                        ObjectKey = objectKey,
+                        Action = mergedAct,
+                        ExpireAt = expire,
+                    };
+                    return;
+                }
+            }
+
+            _pendingTriggers.Add(new PendingRemoteTrigger
+            {
+                SceneId = sceneId,
+                ObjectKey = objectKey,
+                Action = action,
+                ExpireAt = expire,
+            });
         }
 
         /// <summary>
@@ -245,7 +445,6 @@ namespace BetterTogether.Bridge.Sync
                 if (pbi == null) continue;
                 if (SceneMembership.IsPersonalOrExcludedItem(pbi)) continue;
 
-                // Avoid duplicate UnityEvent firing if already broken/loaded with this exact value
                 if (pbi.HasLoadedValue && pbi.LoadedValue == val) continue;
 
                 var breakable = pbi.GetComponent<Breakable>();
@@ -257,17 +456,14 @@ namespace BetterTogether.Bridge.Sync
                 var leverTk2d = pbi.GetComponent<Lever_tk2d>();
                 if (leverTk2d != null && GameInterop.LeverTk2dActivated != null && GameInterop.LeverTk2dActivated(leverTk2d) == val) continue;
 
-                // Re-running PreSetup() calls PersistentItem<bool>.Start() which reads the updated
-                // SceneData.PersistentBools entry and invokes OnSetSaveState + SetValueOnFSM across all 50+ classes!
                 pbi.PreSetup();
 
-                // For pure PlayMakerFSM-driven doors/vines (no C# Breakable/Lever/Gate component),
-                // poke standard activation events if the FSM supports them and hasn't transitioned yet.
                 if (val && breakable == null && lever == null && leverTk2d == null &&
                     pbi.GetComponent<UnlockablePropBase>() == null &&
                     pbi.GetComponent<HealthManager>() == null)
                 {
-                    TryPokePersistentFsm(pbi);
+                    if (!TryApplyPlayMakerContraption(pbi.gameObject, SceneObjectAction.Break))
+                        TryPokePersistentFsm(pbi);
                 }
             }
         }
@@ -311,8 +507,26 @@ namespace BetterTogether.Bridge.Sync
             }
         }
 
-        private void ApplyContraptionAction(GameObject target, byte action)
+        private bool ApplyContraptionAction(GameObject target, byte action)
         {
+            // 1. Intermediate cooperative hit progress (`HitProgressBase + hitsDone`)
+            if (action >= SceneObjectAction.HitProgressBase)
+            {
+                int hitsDone = action - SceneObjectAction.HitProgressBase;
+                if (hitsDone <= 0) return true;
+
+                var progBreakable = target.GetComponent<Breakable>();
+                if (progBreakable != null)
+                {
+                    ApplyBreakableHitProgress(progBreakable, hitsDone);
+                    return true;
+                }
+
+                TryApplyPlayMakerContraption(target, action);
+                return true;
+            }
+
+            // 2. Terminal Break / Cut
             if (action == SceneObjectAction.Break)
             {
                 var breakable = target.GetComponent<Breakable>();
@@ -320,77 +534,426 @@ namespace BetterTogether.Bridge.Sync
                 {
                     if (!breakable.IsBroken)
                         breakable.BreakSelf();
-                    return;
+                    return true;
+                }
+
+                var suspendedCut = target.GetComponent<SuspendedPlatformCut>();
+                if (suspendedCut != null)
+                {
+                    if (GameInterop.SuspendedCutActivated == null || !GameInterop.SuspendedCutActivated(suspendedCut))
+                        suspendedCut.Cut();
+                    return true;
                 }
 
                 var breakObj = target.GetComponent<BreakableObject>();
                 if (breakObj != null)
                 {
                     ApplyBreakableObject(breakObj);
-                    return;
+                    return true;
                 }
 
                 var vine = target.GetComponent<BreakableInfectedVine>();
                 if (vine != null)
                 {
                     ApplyBreakableInfectedVine(vine);
-                    return;
+                    return true;
                 }
 
                 var pole = target.GetComponent<BreakablePole>();
                 if (pole != null)
                 {
                     pole.Hit(CreateSyntheticNailHit(target));
-                    return;
+                    return true;
                 }
 
                 var poleSimple = target.GetComponent<BreakablePoleSimple>();
                 if (poleSimple != null)
                 {
                     poleSimple.Hit(CreateSyntheticNailHit(target));
-                    return;
+                    return true;
                 }
+
+                if (TryApplyPlayMakerContraption(target, SceneObjectAction.Break))
+                    return true;
             }
 
+            // 3. Levers, Plates, Gates, Activators & Fallback PlayMakerFSM contraptions
             var lever = target.GetComponent<Lever>();
             if (lever != null)
             {
                 lever.SetActivated(fromStart: false);
-                return;
+                return true;
             }
 
             var leverTk2d = target.GetComponent<Lever_tk2d>();
             if (leverTk2d != null)
             {
                 ActivateLeverTk2d(leverTk2d);
-                return;
+                return true;
             }
 
             var activator = target.GetComponent<PersistentActivator>();
             if (activator != null)
             {
                 activator.Activate();
-                return;
+                return true;
             }
 
             var plate = target.GetComponent<PersistentPressurePlate>();
             if (plate != null)
             {
                 ActivatePressurePlate(plate);
-                return;
+                return true;
             }
 
             var unlockable = target.GetComponent<UnlockablePropBase>();
             if (unlockable != null)
             {
                 unlockable.Open();
-                return;
+                return true;
             }
 
-            // Fallback: if the object has a Breakable even under non-Break action
+            if (TryApplyPlayMakerContraption(target, action))
+                return true;
+
             var fallbackBreakable = target.GetComponent<Breakable>();
             if (fallbackBreakable != null && !fallbackBreakable.IsBroken)
                 fallbackBreakable.BreakSelf();
+
+            return true;
+        }
+
+        private static void ApplyBreakableHitProgress(Breakable breakable, int hitsDone)
+        {
+            if (breakable.IsBroken ||
+                GameInterop.BreakableHitsToBreak == null ||
+                GameInterop.BreakableHitsLeft == null)
+            {
+                return;
+            }
+
+            int toBreak = GameInterop.BreakableHitsToBreak(breakable);
+            if (toBreak <= 1) return;
+
+            int targetLeft = Mathf.Max(1, toBreak - hitsDone);
+            if (GameInterop.BreakableHitsLeft(breakable) > targetLeft)
+                GameInterop.BreakableHitsLeft(breakable) = targetLeft;
+        }
+
+        private static bool HasUnstartedActivatedFsm(GameObject target)
+        {
+            var fsms = target.GetComponents<PlayMakerFSM>();
+            for (int i = 0; i < fsms.Length; i++)
+            {
+                var fsm = fsms[i];
+                if (fsm == null || fsm.Fsm == null) continue;
+                if (fsm.FsmVariables?.FindFsmBool(ActivatedVarName) != null && !fsm.Fsm.Started)
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool TryApplyPlayMakerContraption(GameObject target, byte action)
+        {
+            var fsms = target.GetComponents<PlayMakerFSM>();
+            bool applied = false;
+            for (int i = 0; i < fsms.Length; i++)
+            {
+                var fsm = fsms[i];
+                if (fsm == null || fsm.Fsm == null || !fsm.Fsm.Started) continue;
+                PlayMakerContraptionInfo? info = GetOrAnalyzePlayMakerContraption(fsm);
+                if (info == null) continue;
+
+                if (action >= SceneObjectAction.HitProgressBase)
+                {
+                    int hitsDone = action - SceneObjectAction.HitProgressBase;
+                    if (info.ActivatedVar.Value)
+                    {
+                        applied = true;
+                        continue;
+                    }
+                    if (info.HitCountVar != null && info.HitCountVar.Value < hitsDone)
+                    {
+                        info.HitCountVar.Value = hitsDone;
+                        string curState = fsm.ActiveStateName ?? string.Empty;
+                        if (info.HitStateByCount.TryGetValue(hitsDone, out string? stepState) &&
+                            !string.IsNullOrEmpty(stepState) &&
+                            !string.Equals(curState, stepState, StringComparison.Ordinal) &&
+                            !info.SetActivatedStates.Contains(curState))
+                        {
+                            fsm.SetState(stepState);
+                        }
+                    }
+                    applied = true;
+                    continue;
+                }
+
+                // Terminal break / activate:
+                string active = fsm.ActiveStateName ?? string.Empty;
+                bool alreadyInBreak =
+                    info.SetActivatedStates.Contains(active) ||
+                    (!string.IsNullOrEmpty(info.LiveBreakState) && string.Equals(active, info.LiveBreakState, StringComparison.Ordinal)) ||
+                    (!string.IsNullOrEmpty(info.ReloadBrokenState) && string.Equals(active, info.ReloadBrokenState, StringComparison.Ordinal));
+
+                if (info.ActivatedVar.Value && alreadyInBreak)
+                {
+                    applied = true;
+                    continue;
+                }
+
+                string? destState = info.LiveBreakState ?? info.ReloadBrokenState;
+                info.ActivatedVar.Value = true;
+                if (!string.IsNullOrEmpty(destState) && !alreadyInBreak)
+                {
+                    fsm.SetState(destState);
+                    applied = true;
+                }
+            }
+            return applied;
+        }
+
+        private static PlayMakerContraptionInfo? GetOrAnalyzePlayMakerContraption(PlayMakerFSM fsm)
+        {
+            if (fsm == null || fsm.Fsm == null || !fsm.Fsm.Started || fsm.Fsm.Host != null)
+                return null;
+
+            if (PmContraptionCache.TryGetValue(fsm, out PmContraptionCacheBox? cached))
+                return cached.Info;
+
+            PlayMakerContraptionInfo? analyzed = AnalyzePlayMakerContraption(fsm);
+            PmContraptionCache.Add(fsm, new PmContraptionCacheBox(analyzed));
+            return analyzed;
+        }
+
+        private static PlayMakerContraptionInfo? AnalyzePlayMakerContraption(PlayMakerFSM fsm)
+        {
+            GameObject go = fsm.gameObject;
+            if (go == null) return null;
+
+            // 1. Exclude Hero, HealthManager enemies/bosses, BattleScenes, and dedicated C# contraptions
+            var hero = HeroController.SilentInstance;
+            if (hero != null && fsm.transform.IsChildOf(hero.transform))
+                return null;
+            if (go.GetComponentInParent<HealthManager>(true) != null ||
+                go.GetComponentInChildren<HealthManager>(true) != null)
+            {
+                return null;
+            }
+            if (go.GetComponent<Breakable>() != null ||
+                go.GetComponent<Lever>() != null ||
+                go.GetComponent<Lever_tk2d>() != null ||
+                go.GetComponent<UnlockablePropBase>() != null ||
+                go.GetComponent<BattleScene>() != null)
+            {
+                return null;
+            }
+
+            var pbi = go.GetComponent<PersistentBoolItem>();
+            if (pbi != null && SceneMembership.IsPersonalOrExcludedItem(pbi))
+                return null;
+            if (SceneMembership.IsPersonalOrExcludedObject(go))
+                return null;
+
+            FsmBool? activatedVar = fsm.FsmVariables?.FindFsmBool(ActivatedVarName);
+            if (activatedVar == null)
+                return null;
+
+            var states = fsm.Fsm.States;
+            if (states == null || states.Length == 0)
+                return null;
+
+            bool listensForHeroHits = false;
+            FsmInt? hitCountVar = null;
+            var setActivatedStates = new HashSet<string>(StringComparer.Ordinal);
+            string? reloadBrokenState = null;
+            var rawSwitchCandidates = new List<(FsmState State, IntSwitch Switch)>(2);
+
+            for (int s = 0; s < states.Length; s++)
+            {
+                FsmState? st = states[s];
+                var actions = st?.Actions;
+                if (st == null || actions == null) continue;
+
+                for (int a = 0; a < actions.Length; a++)
+                {
+                    FsmStateAction? act = actions[a];
+                    if (act == null || !act.Enabled) continue;
+
+                    if (act is ReceivedDamageBase)
+                    {
+                        listensForHeroHits = true;
+                    }
+                    else if (act is Trigger2dEvent trig && IsHeroAttackTag(trig.collideTag?.Value))
+                    {
+                        listensForHeroHits = true;
+                    }
+                    else if (act is SetBoolValue sbv &&
+                             string.Equals(sbv.boolVariable?.Name, ActivatedVarName, StringComparison.Ordinal) &&
+                             sbv.boolValue != null && !sbv.boolValue.IsNone && sbv.boolValue.Value)
+                    {
+                        setActivatedStates.Add(st.Name);
+                    }
+                    else if (act is BoolTest bt &&
+                             string.Equals(bt.boolVariable?.Name, ActivatedVarName, StringComparison.Ordinal) &&
+                             bt.isTrue != null && !string.IsNullOrEmpty(bt.isTrue.Name))
+                    {
+                        string? target = FindTransitionTarget(st, bt.isTrue.Name);
+                        if (!string.IsNullOrEmpty(target))
+                            reloadBrokenState ??= target;
+                    }
+                    else if (act is IntAdd ia && !ia.everyFrame &&
+                             ia.intVariable != null && !string.IsNullOrEmpty(ia.intVariable.Name))
+                    {
+                        hitCountVar ??= fsm.FsmVariables?.FindFsmInt(ia.intVariable.Name) ?? ia.intVariable;
+                    }
+                    else if (act is IntSwitch isw && !isw.everyFrame)
+                    {
+                        rawSwitchCandidates.Add((st, isw));
+                    }
+                    else
+                    {
+                        string tn = act.GetType().Name;
+                        if (tn.StartsWith("ReceivedDamage", StringComparison.Ordinal))
+                            listensForHeroHits = true;
+                    }
+                }
+            }
+
+            // Non-persistent FSMs (like prologue `Moss Vine Cluster`) MUST listen for hero attacks to qualify;
+            // persistent FSMs qualify if they either listen for hero attacks or explicitly set `Activated = true`.
+            if (!listensForHeroHits && (pbi == null || setActivatedStates.Count == 0))
+                return null;
+            if (setActivatedStates.Count == 0 && string.IsNullOrEmpty(reloadBrokenState))
+                return null;
+
+            // Determine `LiveBreakState`:
+            // If an `End` state sets `Activated = true` and has a single-exit deterministic `FINISHED` predecessor
+            // without branch tests (e.g. `Hit 4 -> FINISHED -> End` in `Moss Vine Cluster`, where `Hit 4` plays the
+            // final snap animations and sends `VINES CUT` to `CamLock Upper Vine Cluster`), start at that predecessor!
+            string? liveBreakState = null;
+            foreach (string endName in setActivatedStates)
+            {
+                liveBreakState = FindDeterministicPredecessor(states, endName) ?? endName;
+                break;
+            }
+
+            var hitStateByCount = new Dictionary<int, string>(4);
+            var hitCountByState = new Dictionary<string, int>(4, StringComparer.Ordinal);
+            if (hitCountVar != null)
+            {
+                for (int i = 0; i < rawSwitchCandidates.Count; i++)
+                {
+                    var (swState, isw) = rawSwitchCandidates[i];
+                    if (!string.Equals(isw.intVariable?.Name, hitCountVar.Name, StringComparison.Ordinal))
+                        continue;
+                    if (isw.compareTo == null || isw.sendEvent == null)
+                        continue;
+
+                    int len = Mathf.Min(isw.compareTo.Length, isw.sendEvent.Length);
+                    for (int k = 0; k < len; k++)
+                    {
+                        FsmInt? cmp = isw.compareTo[k];
+                        FsmEvent? ev = isw.sendEvent[k];
+                        if (cmp == null || ev == null || string.IsNullOrEmpty(ev.Name)) continue;
+
+                        int countVal = cmp.Value;
+                        if (countVal <= 0 || countVal > SceneObjectAction.HitProgressMaxCount) continue;
+
+                        string? dest = FindTransitionTarget(swState, ev.Name);
+                        if (string.IsNullOrEmpty(dest)) continue;
+                        if (setActivatedStates.Contains(dest!) ||
+                            string.Equals(dest, liveBreakState, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        hitStateByCount[countVal] = dest!;
+                        hitCountByState[dest!] = countVal;
+                    }
+                }
+            }
+
+            return new PlayMakerContraptionInfo(
+                fsm,
+                activatedVar,
+                hitCountVar,
+                setActivatedStates,
+                hitStateByCount,
+                hitCountByState,
+                liveBreakState,
+                reloadBrokenState);
+        }
+
+        private static string? FindDeterministicPredecessor(FsmState[] states, string targetStateName)
+        {
+            string? candidate = null;
+            for (int i = 0; i < states.Length; i++)
+            {
+                FsmState? st = states[i];
+                if (st == null || string.Equals(st.Name, targetStateName, StringComparison.Ordinal))
+                    continue;
+
+                var trs = st.Transitions;
+                if (trs == null || trs.Length != 1)
+                    continue;
+                if (!string.Equals(trs[0].EventName, FinishedEventName, StringComparison.Ordinal) ||
+                    !string.Equals(trs[0].ToState, targetStateName, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                // Must not be a branch/wait-for-hit state (e.g. exclude `PD Bool` with `StringCompare`, or `Init`)
+                if (ContainsBranchOrHitWaitAction(st))
+                    continue;
+
+                if (candidate != null)
+                    return null; // Ambiguous multiple predecessors -> use `targetStateName` directly
+                candidate = st.Name;
+            }
+            return candidate;
+        }
+
+        private static bool ContainsBranchOrHitWaitAction(FsmState state)
+        {
+            var actions = state.Actions;
+            if (actions == null) return false;
+            for (int i = 0; i < actions.Length; i++)
+            {
+                var a = actions[i];
+                if (a == null || !a.Enabled) continue;
+                if (a is BoolTest || a is IntSwitch || a is IntCompare || a is StringCompare ||
+                    a is ReceivedDamageBase || a is Trigger2dEvent || a is NextFrameEvent)
+                {
+                    return true;
+                }
+                string tn = a.GetType().Name;
+                if (tn.IndexOf("CheckAlertRange", StringComparison.Ordinal) >= 0 ||
+                    tn.IndexOf("Compare", StringComparison.Ordinal) >= 0 ||
+                    tn.IndexOf("Test", StringComparison.Ordinal) >= 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static string? FindTransitionTarget(FsmState state, string eventName)
+        {
+            var trs = state.Transitions;
+            if (trs == null) return null;
+            for (int i = 0; i < trs.Length; i++)
+            {
+                if (string.Equals(trs[i]?.EventName, eventName, StringComparison.Ordinal))
+                    return trs[i].ToState;
+            }
+            return null;
+        }
+
+        private static bool IsHeroAttackTag(string? tag)
+        {
+            if (string.IsNullOrEmpty(tag)) return false;
+            return string.Equals(tag, "Nail Attack", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(tag, "Hero Spell", StringComparison.OrdinalIgnoreCase);
         }
 
         private static void ApplyBreakableObject(BreakableObject obj)
@@ -520,7 +1083,6 @@ namespace BetterTogether.Bridge.Sync
             PlayMakerFSM? fsm = GameInterop.PersistentBoolFsm != null ? GameInterop.PersistentBoolFsm(pbi) : null;
             if (fsm == null || fsm.Fsm == null) return;
 
-            // Structural FSM transition analysis: inspect actual outgoing transitions from ActiveState first
             var activeState = fsm.Fsm.ActiveState;
             if (activeState?.Transitions != null)
             {
@@ -593,8 +1155,20 @@ namespace BetterTogether.Bridge.Sync
             IndexComponents<BreakableInfectedVine>(sceneName);
             IndexComponents<BreakablePole>(sceneName);
             IndexComponents<BreakablePoleSimple>(sceneName);
+            IndexComponents<SuspendedPlatformCut>(sceneName);
             IndexComponents<UnlockablePropBase>(sceneName);
             IndexComponents<PersistentActivator>(sceneName);
+
+            // Index pure PlayMakerFSM contraptions carrying `Activated` (e.g. prologue `Moss Vine Cluster`,
+            // multi-hit breakable walls, thread barriers) WITHOUT touching `FsmState.Actions`!
+            var fsms = UnityEngine.Object.FindObjectsByType<PlayMakerFSM>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+            for (int i = 0; i < fsms.Length; i++)
+            {
+                var fsm = fsms[i];
+                if (fsm == null || !IsInScene(fsm.gameObject, sceneName)) continue;
+                if (fsm.FsmVariables?.FindFsmBool(ActivatedVarName) == null) continue;
+                RegisterObjectKeys(fsm.gameObject);
+            }
 
             var levers = UnityEngine.Object.FindObjectsByType<Lever>(FindObjectsInactive.Include, FindObjectsSortMode.None);
             for (int i = 0; i < levers.Length; i++)
@@ -628,6 +1202,7 @@ namespace BetterTogether.Bridge.Sync
             {
                 var pbi = pBools[i];
                 if (pbi == null || !IsInScene(pbi.gameObject, sceneName)) continue;
+                RegisterObjectKeys(pbi.gameObject);
                 string id = pbi.ItemData?.ID ?? pbi.gameObject.name;
                 if (string.IsNullOrEmpty(id)) continue;
                 if (!_persistentBools.TryGetValue(id, out var list))
