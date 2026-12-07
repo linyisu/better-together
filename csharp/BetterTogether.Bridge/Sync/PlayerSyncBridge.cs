@@ -36,6 +36,9 @@ namespace BetterTogether.Bridge.Sync
         private HeroController? _cachedHero;
         private Rigidbody2D? _cachedRb;
         private tk2dSprite? _cachedHeroSprite;
+        private MeshRenderer? _cachedHeroMeshRenderer;
+        private Transform? _harpoonNeedleTransform;
+        private bool _lastHeroMeshVisible = true;
 
         private string _lastSceneName = string.Empty;
         private uint _motionSeq;
@@ -53,6 +56,8 @@ namespace BetterTogether.Bridge.Sync
 
         private readonly Dictionary<ParticleSystem, bool> _trackedParticles = new Dictionary<ParticleSystem, bool>(16);
         private readonly List<(ParticleSystem ps, string path)> _trackedParticleList = new List<(ParticleSystem, string)>(16);
+        private readonly List<(SpriteRenderer sr, string path)> _trackedToggleSpriteList = new List<(SpriteRenderer, string)>(32);
+        private readonly Dictionary<SpriteRenderer, bool> _trackedToggleSprites = new Dictionary<SpriteRenderer, bool>(32);
         private readonly Dictionary<uint, float> _avatarRetryAfter = new Dictionary<uint, float>(8);
         private readonly Dictionary<string, ActiveSubAnimState> _activeSubAnims = new Dictionary<string, ActiveSubAnimState>(16);
         private readonly List<string> _endedSubAnims = new List<string>(8);
@@ -64,6 +69,7 @@ namespace BetterTogether.Bridge.Sync
         private float _lastMainAnimFps;
 
         public HeroController? LocalHero => _cachedHero;
+        public Transform? LocalHarpoonNeedleTemplate => _harpoonNeedleTransform;
 
         public PlayerSyncBridge(BridgeRuntime runtime)
         {
@@ -81,8 +87,13 @@ namespace BetterTogether.Bridge.Sync
             _cachedHero = null;
             _cachedRb = null;
             _cachedHeroSprite = null;
+            _cachedHeroMeshRenderer = null;
+            _harpoonNeedleTransform = null;
+            _lastHeroMeshVisible = true;
             _trackedParticles.Clear();
             _trackedParticleList.Clear();
+            _trackedToggleSprites.Clear();
+            _trackedToggleSpriteList.Clear();
             _avatarRetryAfter.Clear();
             _activeSubAnims.Clear();
             _endedSubAnims.Clear();
@@ -117,6 +128,7 @@ namespace BetterTogether.Bridge.Sync
                 _runtime.Session.CurrentSceneName = sceneName;
                 _runtime.Session.CurrentSceneId = NativeEngine.ComputeSceneId(sceneName);
                 _runtime.Contraptions.OnLocalSceneChanged(_runtime.Session.CurrentSceneId);
+                _runtime.VfxSync.Reset();
                 RefreshHeroCache();
                 RefreshAvatarVisibilities();
 
@@ -217,7 +229,23 @@ namespace BetterTogether.Bridge.Sync
                 }
             }
 
-            // 2. Track local Hornet child ParticleSystem transitions (zero allocations)
+            // 2. Track HeroHidden state (grabbed by boss, Bellway transit, cutscene bed, etc.) + detached Harpoon Needle
+            bool heroVisible = _cachedHeroMeshRenderer == null || _cachedHeroMeshRenderer.enabled;
+            if (heroVisible != _lastHeroMeshVisible)
+            {
+                _lastHeroMeshVisible = heroVisible;
+                _runtime.EnqueueEvent(new BridgeEvent
+                {
+                    Kind = BridgeEventKind.LocalPlayerParticle,
+                    SceneId = _runtime.Session.CurrentSceneId,
+                    TextA = RemotePlayerAvatar.HeroMainVisibleToken,
+                    BoolA = heroVisible,
+                });
+            }
+
+            _runtime.VfxSync.UpdateDetachedHarpoon(_harpoonNeedleTransform, _cachedHero.transform);
+
+            // 3. Track local Hornet child ParticleSystem & toggle-activated SpriteRenderer transitions (Silk Spear, Drifter's Cloak, etc.)
             for (int i = 0; i < _trackedParticleList.Count; i++)
             {
                 var (ps, path) = _trackedParticleList[i];
@@ -232,6 +260,26 @@ namespace BetterTogether.Bridge.Sync
                         SceneId = _runtime.Session.CurrentSceneId,
                         TextA = path,
                         BoolA = playing,
+                    });
+                }
+            }
+
+            for (int i = 0; i < _trackedToggleSpriteList.Count; i++)
+            {
+                var (sr, path) = _trackedToggleSpriteList[i];
+                if (sr == null) continue;
+                // Skip if currently detached from hero (e.g. Harpoon Needle handled above)
+                if (!sr.transform.IsChildOf(_cachedHero.transform)) continue;
+                bool active = sr.enabled && sr.gameObject.activeInHierarchy;
+                if (_trackedToggleSprites.TryGetValue(sr, out bool wasActive) && wasActive != active)
+                {
+                    _trackedToggleSprites[sr] = active;
+                    _runtime.EnqueueEvent(new BridgeEvent
+                    {
+                        Kind = BridgeEventKind.LocalPlayerParticle,
+                        SceneId = _runtime.Session.CurrentSceneId,
+                        TextA = path,
+                        BoolA = active,
                     });
                 }
             }
@@ -505,11 +553,16 @@ namespace BetterTogether.Bridge.Sync
             {
                 _cachedRb = null;
                 _cachedHeroSprite = null;
+                _cachedHeroMeshRenderer = null;
+                _harpoonNeedleTransform = null;
                 return;
             }
 
             _cachedRb = _cachedHero.GetComponent<Rigidbody2D>();
             _cachedHeroSprite = _cachedHero.GetComponent<tk2dSprite>();
+            _cachedHeroMeshRenderer = _cachedHero.GetComponent<MeshRenderer>();
+            _harpoonNeedleTransform = _cachedHero.transform.Find("Effects/Harpoon Needle");
+            _lastHeroMeshVisible = _cachedHeroMeshRenderer == null || _cachedHeroMeshRenderer.enabled;
             ApplyLocalCloakHue();
 
             _trackedParticles.Clear();
@@ -523,6 +576,31 @@ namespace BetterTogether.Bridge.Sync
                 if (string.IsNullOrEmpty(rel) || _trackedParticles.ContainsKey(ps)) continue;
                 _trackedParticles[ps] = ps.isPlaying && ps.gameObject.activeInHierarchy;
                 _trackedParticleList.Add((ps, rel));
+            }
+
+            _trackedToggleSprites.Clear();
+            _trackedToggleSpriteList.Clear();
+            var srAll = _cachedHero.GetComponentsInChildren<SpriteRenderer>(true);
+            for (int i = 0; i < srAll.Length; i++)
+            {
+                var sr = srAll[i];
+                if (sr == null || sr.transform == _cachedHero.transform) continue;
+                if (sr.GetComponent<tk2dSpriteAnimator>() != null) continue;
+                string rel = RemotePlayerAvatar.GetRelativePath(_cachedHero.transform, sr.transform);
+                if (string.IsNullOrEmpty(rel) || _trackedToggleSprites.ContainsKey(sr)) continue;
+                _trackedToggleSprites[sr] = sr.enabled && sr.gameObject.activeInHierarchy;
+                _trackedToggleSpriteList.Add((sr, rel));
+            }
+        }
+
+        public void SyncAmbientTintToAvatars(Color tintColor)
+        {
+            uint myScene = _runtime.Session.CurrentSceneId;
+            foreach (var kv in _runtime.Session.RemotePeers)
+            {
+                var peer = kv.Value;
+                if (peer.SceneId == myScene && peer.Avatar != null)
+                    peer.Avatar.ApplyAmbientTint(tintColor);
             }
         }
 

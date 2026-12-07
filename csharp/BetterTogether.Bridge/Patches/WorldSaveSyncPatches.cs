@@ -1,6 +1,8 @@
 using System;
 using System.Reflection;
+using BetterTogether.Bridge.Interop;
 using HarmonyLib;
+using UnityEngine;
 
 namespace BetterTogether.Bridge.Patches
 {
@@ -162,6 +164,54 @@ namespace BetterTogether.Bridge.Patches
                 rt.WorldSaveSync.EmitPlayerDataBool(fieldName, b);
             else if (value is int n)
                 rt.WorldSaveSync.EmitPlayerDataInt(fieldName, n);
+        }
+    }
+
+    /// <summary>
+    /// Bench / Death Semi-Persistent Reset Guard:
+    /// When a teammate is currently fighting inside the same active room, skip live
+    /// `ResetSemiPersistentObjects` so killed enemies do not suddenly respawn on top of the teammate,
+    /// while still clearing `SceneData.ResetSemiPersistentItems()` and marking active semi-persistent
+    /// items `dontSave = true` so the reset takes effect cleanly on next room load.
+    /// </summary>
+    [HarmonyPatch(typeof(GameManager), "ResetSemiPersistentItems")]
+    internal static class BenchResetSemiPersistentGuardPatch
+    {
+        private static bool Prefix(GameManager __instance)
+        {
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive || __instance == null)
+                return true;
+
+            uint curScene = rt.Session.CurrentSceneId;
+            if (curScene == 0 || rt.Session.CountPlayersInScene(curScene) <= 1)
+                return true;
+
+            var sd = SceneData.instance;
+            if (sd == null || GameInterop.SceneDataResetSemiPersistent == null)
+                return true;
+
+            GameInterop.SceneDataResetSemiPersistent(sd);
+
+            var items = UnityEngine.Object.FindObjectsByType<PersistentBoolItem>(
+                FindObjectsInactive.Include, FindObjectsSortMode.None);
+            for (int i = 0; i < items.Length; i++)
+            {
+                var item = items[i];
+                if (item == null) continue;
+                try
+                {
+                    bool started = GameInterop.PersistentBoolStarted?.Invoke(item) ?? true;
+                    bool dontSave = GameInterop.PersistentBoolDontSave?.Invoke(item) ?? false;
+                    if (started && !dontSave && item.GetIsSemiPersistent() && item.GetCurrentValue() &&
+                        GameInterop.PersistentBoolDontSave != null)
+                    {
+                        GameInterop.PersistentBoolDontSave(item) = true;
+                    }
+                }
+                catch { }
+            }
+            return false;
         }
     }
 }

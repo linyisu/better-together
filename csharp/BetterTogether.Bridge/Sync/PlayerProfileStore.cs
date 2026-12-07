@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using BepInEx.Logging;
 using GlobalEnums;
@@ -66,11 +68,29 @@ namespace BetterTogether.Bridge.Sync
         // Future-ready co-op cosmetic preference (procedural HSV cloak hue shift)
         public float CloakHueShift;
 
+        // Additional personal progression / inventory fields (pouch/kit upgrades, collectables, relics, quill)
+        public int ToolPouchUpgrades;
+        public int ToolKitUpgrades;
+        public int QuillState;
+        public CollectableItemsData? Collectables;
+        public CollectableRelicsData? Relics;
+
+        private static readonly FieldInfo? PdToolPouchUpgradesField =
+            typeof(PlayerData).GetField("ToolPouchUpgrades", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        private static readonly FieldInfo? PdToolKitUpgradesField =
+            typeof(PlayerData).GetField("ToolKitUpgrades", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        private static readonly FieldInfo? PdQuillStateField =
+            typeof(PlayerData).GetField("QuillState", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        private static readonly FieldInfo? PdCollectablesField =
+            typeof(PlayerData).GetField("Collectables", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        private static readonly FieldInfo? PdRelicsField =
+            typeof(PlayerData).GetField("Relics", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
         public static PersonalPlayerProfile ExtractFrom(PlayerData pd, string playerKey, string playerName)
         {
-            return new PersonalPlayerProfile
+            var prof = new PersonalPlayerProfile
             {
-                SchemaVersion = 1,
+                SchemaVersion = 2,
                 PlayerKey = playerKey ?? string.Empty,
                 PlayerName = playerName ?? string.Empty,
                 SavedUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
@@ -108,6 +128,18 @@ namespace BetterTogether.Bridge.Sync
                 HeroDeathSceneSize = pd.HeroDeathSceneSize,
                 IsSilkSpoolBroken = pd.IsSilkSpoolBroken,
             };
+
+            try
+            {
+                if (PdToolPouchUpgradesField?.GetValue(pd) is int pouch) prof.ToolPouchUpgrades = pouch;
+                if (PdToolKitUpgradesField?.GetValue(pd) is int kit) prof.ToolKitUpgrades = kit;
+                if (PdQuillStateField?.GetValue(pd) is int quill) prof.QuillState = quill;
+                if (PdCollectablesField?.GetValue(pd) is CollectableItemsData col) prof.Collectables = col;
+                if (PdRelicsField?.GetValue(pd) is CollectableRelicsData rel) prof.Relics = rel;
+            }
+            catch { }
+
+            return prof;
         }
 
         /// <summary>
@@ -161,6 +193,19 @@ namespace BetterTogether.Bridge.Sync
             targetPd.HeroDeathScenePos = HeroDeathScenePos;
             targetPd.HeroDeathSceneSize = HeroDeathSceneSize;
             targetPd.IsSilkSpoolBroken = IsSilkSpoolBroken;
+
+            try
+            {
+                if (SchemaVersion >= 2)
+                {
+                    PdToolPouchUpgradesField?.SetValue(targetPd, Math.Max(0, ToolPouchUpgrades));
+                    PdToolKitUpgradesField?.SetValue(targetPd, Math.Max(0, ToolKitUpgrades));
+                    PdQuillStateField?.SetValue(targetPd, QuillState);
+                    if (Collectables != null) PdCollectablesField?.SetValue(targetPd, Collectables);
+                    if (Relics != null) PdRelicsField?.SetValue(targetPd, Relics);
+                }
+            }
+            catch { }
         }
     }
 

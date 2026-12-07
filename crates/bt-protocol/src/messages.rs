@@ -47,6 +47,7 @@ pub enum ForwardScope {
 }
 
 /// Equipped crest identifier for visual synchronization on remote Hornet avatars.
+/// Existing discriminants `0..=7` are preserved for wire/golden compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum ToolCrestId {
@@ -59,6 +60,10 @@ pub enum ToolCrestId {
     Witch = 5,
     Toolmaster = 6,
     Spell = 7,
+    Hunter = 8,
+    HunterV2 = 9,
+    Cursed = 10,
+    Cloakless = 11,
 }
 
 /// Host save synchronization mode requested by a joining peer.

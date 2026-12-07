@@ -97,6 +97,30 @@ namespace BetterTogether.Bridge.Interop
 
         public static readonly AccessTools.FieldRef<PersistentItem<bool>, PlayMakerFSM?>? PersistentBoolFsm =
             TryFieldRef<PersistentItem<bool>, PlayMakerFSM?>("fsm");
+        public static readonly AccessTools.FieldRef<PersistentItem<bool>, bool>? PersistentBoolStarted =
+            TryFieldRef<PersistentItem<bool>, bool>("started");
+        public static readonly AccessTools.FieldRef<PersistentItem<bool>, bool>? PersistentBoolDontSave =
+            TryFieldRef<PersistentItem<bool>, bool>("dontSave");
+
+        // ---- Bench & Semi-Persistent SceneData Reset ----
+        public static readonly Action<SceneData>? SceneDataResetSemiPersistent =
+            CompileVoidMethod<SceneData>("ResetSemiPersistentItems");
+
+        // ---- BattleScene Internals ----
+        public static readonly AccessTools.FieldRef<BattleScene, int>? BattleLoopsUntilDeactivate =
+            TryFieldRef<BattleScene, int>("loopsUntilDeactivate");
+        public static readonly AccessTools.FieldRef<BattleScene, int>? BattleCurrentEnemies =
+            TryFieldRef<BattleScene, int>("currentEnemies");
+        public static readonly AccessTools.FieldRef<BattleScene, GameObject[]?>? BattleCamLocks =
+            TryFieldRef<BattleScene, GameObject[]?>("camLocks");
+        public static readonly AccessTools.FieldRef<BattleScene, PlayMakerFSM[]?>? BattleGates =
+            TryFieldRef<BattleScene, PlayMakerFSM[]?>("gates");
+        public static readonly Action<BattleScene>? BattleCompletedCall =
+            CompileVoidMethod<BattleScene>("BattleCompleted");
+        public static readonly Func<BattleScene, int, System.Collections.IEnumerator?>? BattleStartWave =
+            CompileBattleStartWave();
+        public static readonly Func<BattleScene, bool, System.Collections.IEnumerator?>? BattleEndBattle =
+            CompileBattleEndBattle();
 
         public static void LogMissingBindings(ManualLogSource? log)
         {
@@ -164,6 +188,40 @@ namespace BetterTogether.Bridge.Interop
                 var call = Expression.Call(pMap, mi, pPos, pScene, pObj, pScenePos, pSceneSize);
                 return Expression.Lambda<Func<GameMap, Vector2, GameMapScene?, GameObject?, Vector2, Vector2, Vector2>>(
                     call, pMap, pPos, pScene, pObj, pScenePos, pSceneSize).Compile();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static Func<BattleScene, int, System.Collections.IEnumerator?>? CompileBattleStartWave()
+        {
+            try
+            {
+                MethodInfo? mi = typeof(BattleScene).GetMethod("StartWave", AnyInstance, null, new[] { typeof(int) }, null);
+                if (mi == null || !typeof(System.Collections.IEnumerator).IsAssignableFrom(mi.ReturnType)) return null;
+                var pInst = Expression.Parameter(typeof(BattleScene), "inst");
+                var pWave = Expression.Parameter(typeof(int), "wave");
+                var call = Expression.Convert(Expression.Call(pInst, mi, pWave), typeof(System.Collections.IEnumerator));
+                return Expression.Lambda<Func<BattleScene, int, System.Collections.IEnumerator?>>(call, pInst, pWave).Compile();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static Func<BattleScene, bool, System.Collections.IEnumerator?>? CompileBattleEndBattle()
+        {
+            try
+            {
+                MethodInfo? mi = typeof(BattleScene).GetMethod("EndBattle", AnyInstance, null, new[] { typeof(bool) }, null);
+                if (mi == null || !typeof(System.Collections.IEnumerator).IsAssignableFrom(mi.ReturnType)) return null;
+                var pInst = Expression.Parameter(typeof(BattleScene), "inst");
+                var pWait = Expression.Parameter(typeof(bool), "waitExtra");
+                var call = Expression.Convert(Expression.Call(pInst, mi, pWait), typeof(System.Collections.IEnumerator));
+                return Expression.Lambda<Func<BattleScene, bool, System.Collections.IEnumerator?>>(call, pInst, pWait).Compile();
             }
             catch
             {

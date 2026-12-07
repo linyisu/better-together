@@ -23,10 +23,39 @@ namespace BetterTogether.Bridge.Patches
     }
 
     /// <summary>
-    /// Always captures every HealthManager's immutable spawn position and hierarchy path at Awake()
-    /// (even before a co-op session begins), so Host and Guest always compute identical EntityIds
-    /// regardless of enemy movement or room entry order.
+    /// Prevents Non-Owner teammates across the room from being yanked/stunned/grabbed when
+    /// a remote SceneOwner boss enters a grab/catch state (`HERO GRAB`, `MULTI HIT CONNECT`,
+    /// `HORNET CAUGHT`, `GRAB HERO`, etc.) whose `OnEnter` dispatches an event onto local Hornet.
     /// </summary>
+    [HarmonyPatch(typeof(PlayMakerFSM), nameof(PlayMakerFSM.SendEvent), new[] { typeof(string) })]
+    internal static class SuppressRemoteGrabOnLocalHeroPatch
+    {
+        private static readonly HashSet<string> HeroGrabOrControlEvents = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "HERO GRAB",
+            "HERO GRAB VULNERABLE",
+            "MULTI HIT CONNECT",
+            "HORNET CAUGHT",
+            "GRAB HERO",
+            "FSM CANCEL",
+        };
+
+        private static bool Prefix(PlayMakerFSM __instance, string eventName)
+        {
+            if (!EnemySyncBridge.IsApplyingRemoteFsmState || __instance == null || string.IsNullOrEmpty(eventName))
+                return true;
+
+            if (!HeroGrabOrControlEvents.Contains(eventName))
+                return true;
+
+            var localHero = HeroController.SilentInstance;
+            if (localHero != null && __instance.transform.IsChildOf(localHero.transform))
+                return false;
+
+            return true;
+        }
+    }
+
     [HarmonyPatch(typeof(HealthManager), "Awake")]
     internal static class EnemyAwakeCapturePatch
     {
@@ -83,26 +112,86 @@ namespace BetterTogether.Bridge.Patches
     }
 
     /// <summary>
-    /// Prevents SceneOwner's local Hornet from receiving phantom silk, recoil, or pogo bounce
-    /// when applying a remote teammate's forwarded hit to an enemy.
+    /// Scales/forwards poison & burn DoT ticks (`HealthManager.ApplyExtraDamage(int)`).
     /// </summary>
+    [HarmonyPatch(typeof(HealthManager), nameof(HealthManager.ApplyExtraDamage), new[] { typeof(int) })]
+    internal static class EnemyApplyExtraDamagePatch
+    {
+        private static bool Prefix(
+            HealthManager __instance,
+            ref int damageAmount,
+            out (bool Forward, uint SceneId, uint EntityId, int SavedHp, int RawAmount) __state)
+        {
+            __state = default;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return true;
+            return rt.EnemySync.OnBeforeApplyExtraDamage(__instance, ref damageAmount, out __state);
+        }
+
+        private static void Postfix(
+            HealthManager __instance,
+            (bool Forward, uint SceneId, uint EntityId, int SavedHp, int RawAmount) __state)
+        {
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.EnemySync.OnAfterApplyExtraDamage(__instance, __state);
+        }
+    }
+
+    /// <summary>
+    /// Divides boss stance/stagger buildup (`HealthManager.ApplyStunDamage(float)`) by the exact
+    /// cooperative HP multiplier so multi-player teams don't stagger bosses 2x–4x too frequently.
+    /// </summary>
+    [HarmonyPatch(typeof(HealthManager), "ApplyStunDamage", new[] { typeof(float) })]
+    internal static class EnemyApplyStunDamagePatch
+    {
+        private static void Prefix(HealthManager __instance, ref float stunDamage)
+        {
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.EnemySync.ScaleStunDamageIfNeeded(__instance, ref stunDamage);
+        }
+    }
+
     [HarmonyPatch(typeof(HeroController), nameof(HeroController.NailHitEnemy),
         new[] { typeof(HealthManager), typeof(HitInstance) })]
     internal static class SuppressRemoteHitNailFeedbackPatch
     {
-        private static bool Prefix()
-        {
-            return !EnemySyncBridge.IsApplyingRemoteDamage;
-        }
+        private static bool Prefix() => !EnemySyncBridge.IsApplyingRemoteDamage;
     }
 
     [HarmonyPatch(typeof(HeroController), nameof(HeroController.SilkGain),
         new[] { typeof(HitInstance) })]
     internal static class SuppressRemoteHitSilkGainPatch
     {
-        private static bool Prefix()
+        private static bool Prefix() => !EnemySyncBridge.IsApplyingRemoteDamage;
+    }
+
+    /// <summary>
+    /// Prevents forwarded Guest crits/parries/witch-binds from freezing SceneOwner's `Time.timeScale`
+    /// mid-jump, while still allowing room-wide boss/arena victory slow-motion (`BossDeathStrike`,
+    /// `BossDeathSlow`, `EnemyBattleEndSlow`, `RaceWinSlow`) to play for everyone!
+    /// </summary>
+    [HarmonyPatch(typeof(GameManager), nameof(GameManager.FreezeMoment),
+        new[] { typeof(FreezeMomentTypes), typeof(Action) })]
+    internal static class CoOpFreezeMomentGuardPatch
+    {
+        private static bool Prefix(FreezeMomentTypes type, Action? callBack)
         {
-            return !EnemySyncBridge.IsApplyingRemoteDamage;
+            if (!EnemySyncBridge.IsApplyingRemoteDamage)
+                return true;
+
+            bool isSharedVictoryMoment =
+                type == FreezeMomentTypes.BossDeathStrike ||
+                type == FreezeMomentTypes.BossDeathSlow ||
+                type == FreezeMomentTypes.EnemyBattleEndSlow ||
+                type == FreezeMomentTypes.RaceWinSlow;
+
+            if (isSharedVictoryMoment)
+                return true;
+
+            callBack?.Invoke();
+            return false;
         }
     }
 
@@ -144,7 +233,7 @@ namespace BetterTogether.Bridge.Patches
         private static void Postfix(BattleScene __instance)
         {
             var rt = BridgeRuntime.Instance;
-            if (rt == null || !rt.Session.IsActive) return;
+            if (rt == null || !rt.Session.IsActive || __instance == null) return;
             rt.EnemySync.OnLocalBattleWave(__instance, __instance.currentWave, completed: false);
         }
     }
@@ -162,104 +251,216 @@ namespace BetterTogether.Bridge.Patches
     }
 
     /// <summary>
-    /// ZERO-REFLECTION HOT-PATH PlayMaker target redirection.
-    /// Compiles strongly-typed Expression field getter/setter delegates ONCE per PlayMaker action type
-    /// during startup patching so per-frame OnEnter/OnUpdate executes direct field access with 0 reflection.
+    /// Suppresses independent wave enemy-death counting on Non-Owner so Non-Owner follows
+    /// SceneOwner's authoritative wave progressions instead of double-advancing waves.
+    /// </summary>
+    [HarmonyPatch]
+    internal static class BattleSceneNonOwnerProgressGuardPatch
+    {
+        private static readonly string[] MethodNames = { "DecrementEnemy", "DecrementBigEnemy", "DoCheckEnemiesNew" };
+
+        private static IEnumerable<MethodBase> TargetMethods()
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            for (int i = 0; i < MethodNames.Length; i++)
+            {
+                MethodInfo? mi = typeof(BattleScene).GetMethod(MethodNames[i], flags);
+                if (mi != null)
+                    yield return mi;
+            }
+        }
+
+        private static bool Prefix()
+        {
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return true;
+            return rt.Session.IsCurrentSceneOwner();
+        }
+    }
+
+    /// <summary>
+    /// Asymmetric Arena Gate Guard: when an arena starts remotely while local Hornet is still outside
+    /// its trigger collider in the same room, keep `Gate.ForceClose` open until local Hornet walks in!
+    /// </summary>
+    [HarmonyPatch(typeof(Gate), nameof(Gate.ForceClose))]
+    internal static class ArenaAsymmetricGateForceClosePatch
+    {
+        private static bool Prefix(Gate __instance)
+        {
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive || __instance == null)
+                return true;
+            return !rt.EnemySync.ShouldDeferArenaGateClose(__instance);
+        }
+    }
+
+    /// <summary>
+    /// Auto-discovered, zero-reflection-hot-path PlayMaker enemy target redirection.
+    /// Automatically reflects `FsmGameObject` fields across all targeting PlayMaker action types once
+    /// at startup and compiles strongly-typed Expression getters/setters for `OnEnter` & `OnUpdate`.
     /// </summary>
     [HarmonyPatch]
     internal static class TargetRedirectPatches
     {
-        private sealed class CompiledTargetAccessor
+        private sealed class CompiledFieldAccessor
         {
-            public readonly Func<object, FsmGameObject?> GetTarget;
-            public readonly Action<object, FsmGameObject?> SetTarget;
+            public readonly Func<object, FsmGameObject?> Get;
+            public readonly Action<object, FsmGameObject?> Set;
 
-            public CompiledTargetAccessor(Func<object, FsmGameObject?> get, Action<object, FsmGameObject?> set)
+            public CompiledFieldAccessor(Func<object, FsmGameObject?> get, Action<object, FsmGameObject?> set)
             {
-                GetTarget = get;
-                SetTarget = set;
+                Get = get;
+                Set = set;
             }
         }
 
-        private static readonly Dictionary<Type, CompiledTargetAccessor> Accessors =
-            new Dictionary<Type, CompiledTargetAccessor>(32);
+        private static readonly Dictionary<Type, CompiledFieldAccessor[]> TypeAccessors =
+            new Dictionary<Type, CompiledFieldAccessor[]>(48);
 
-        private static readonly (string typeName, string fieldName, string methodName)[] Targets =
+        private static readonly string[] TargetedActionClassNames =
         {
-            ("HutongGames.PlayMaker.Actions.ChaseObject", "target", "DoBuzz"),
-            ("HutongGames.PlayMaker.Actions.ChaseObjectV2", "target", "DoChase"),
-            ("HutongGames.PlayMaker.Actions.ChaseObjectV3", "target", "DoChase"),
-            ("HutongGames.PlayMaker.Actions.ChaseObjectGround", "target", "DoChase"),
-            ("HutongGames.PlayMaker.Actions.ChaseObjectVertical", "target", "DoChase"),
-            ("HutongGames.PlayMaker.Actions.FaceObject", "objectB", "DoFace"),
-            ("HutongGames.PlayMaker.Actions.FaceObjectV2", "objectB", "DoFace"),
-            ("HutongGames.PlayMaker.Actions.FaceObjectV3", "ObjectB", "DoFace"),
-            ("HutongGames.PlayMaker.Actions.FaceObjectV4", "ObjectB", "DoFace"),
-            ("HutongGames.PlayMaker.Actions.GetDistance", "target", "DoGetDistance"),
-            ("HutongGames.PlayMaker.Actions.GetXDistance", "target", "DoGetDistance"),
-            ("HutongGames.PlayMaker.Actions.CheckTargetDirection", "target", "DoCheckDirection"),
+            "ChaseObject",
+            "ChaseObjectV2",
+            "ChaseObjectV3",
+            "ChaseObjectGround",
+            "ChaseObjectVertical",
+            "ChaseObjectWisp",
+            "DistanceFly",
+            "DistanceFlyV2",
+            "DistanceFlyV3",
+            "DistanceFlySmooth",
+            "DistanceFlyHorizontal",
+            "DistanceWalk",
+            "DistanceWalkV2",
+            "FaceObject",
+            "FaceObjectV2",
+            "FaceObjectV3",
+            "FaceObjectV4",
+            "FaceObjectV5",
+            "FaceDirection",
+            "FireAtTarget",
+            "GetDistance",
+            "GetDistanceV2",
+            "GetXDistance",
+            "GetYDistance",
+            "GetAngleToTarget2D",
+            "DistanceBetweenPoints2D",
+            "CheckTargetDirection",
+            "CheckFacingTarget",
+            "CheckPassedTarget",
+            "MovedPastTargetEvent",
+            "CheckXPosition",
+            "CheckYPosition",
+            "GetPosition",
+            "GetPosition2D",
+            "SetPositionToObject2D",
         };
 
         private static IEnumerable<MethodBase> TargetMethods()
         {
-            var result = new List<MethodBase>();
+            var result = new List<MethodBase>(64);
             var assemblies = AppDomain.CurrentDomain.GetAssemblies();
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
 
-            for (int i = 0; i < Targets.Length; i++)
+            int boundTypes = 0;
+            for (int i = 0; i < TargetedActionClassNames.Length; i++)
             {
-                var (typeName, fieldName, methodName) = Targets[i];
-                Type? t = FindType(assemblies, typeName);
-                if (t == null) continue;
-
-                FieldInfo? field = t.GetField(fieldName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                MethodInfo? method = t.GetMethod(methodName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                if (field == null || method == null || field.FieldType != typeof(FsmGameObject))
-                {
-                    BridgeRuntime.Instance?.Log?.LogWarning(
-                        $"TargetRedirectPatches skipped {typeName}.{methodName} (field={field != null}, method={method != null})");
+                string shortName = TargetedActionClassNames[i];
+                Type? t = FindActionType(assemblies, shortName);
+                if (t == null || !typeof(FsmStateAction).IsAssignableFrom(t))
                     continue;
-                }
 
-                Accessors[t] = CompileAccessor(t, field);
-                result.Add(method);
+                var fields = CollectFsmGameObjectFields(t);
+                if (fields.Count == 0)
+                    continue;
+
+                var methods = new List<MethodInfo>(3);
+                AddDeclaredMethodIfPresent(t, "OnEnter", flags, methods);
+                AddDeclaredMethodIfPresent(t, "OnUpdate", flags, methods);
+                AddDeclaredMethodIfPresent(t, "OnFixedUpdate", flags, methods);
+                if (methods.Count == 0)
+                    continue;
+
+                var compiled = new CompiledFieldAccessor[fields.Count];
+                for (int f = 0; f < fields.Count; f++)
+                    compiled[f] = CompileAccessor(t, fields[f]);
+
+                TypeAccessors[t] = compiled;
+                boundTypes++;
+                for (int m = 0; m < methods.Count; m++)
+                    result.Add(methods[m]);
             }
 
             BridgeRuntime.Instance?.Log?.LogInfo(
-                $"TargetRedirectPatches bound {result.Count}/{Targets.Length} PlayMaker enemy targeting actions.");
+                $"TargetRedirectPatches auto-bound {boundTypes} PlayMaker enemy targeting action types ({result.Count} methods).");
             return result;
         }
 
-        private static void Prefix(FsmStateAction __instance, out GameObject? __state)
+        private static void Prefix(FsmStateAction __instance, out (int Index, GameObject Original)? __state)
         {
             __state = null;
             var rt = BridgeRuntime.Instance;
             if (rt == null || !rt.Session.IsActive || __instance?.Owner == null) return;
 
-            if (!Accessors.TryGetValue(__instance.GetType(), out var acc)) return;
-            FsmGameObject? fsmTarget = acc.GetTarget(__instance);
-            if (fsmTarget == null) return;
-
+            if (!TypeAccessors.TryGetValue(__instance.GetType(), out var accessors)) return;
             GameObject? heroGo = rt.PlayerSync.LocalHero != null ? rt.PlayerSync.LocalHero.gameObject : null;
-            if (heroGo == null || fsmTarget.Value != heroGo) return;
+            if (heroGo == null) return;
 
-            GameObject? redirected = rt.EnemySync.ResolveTargetObject(__instance.Owner);
-            if (redirected != null && redirected != heroGo)
+            for (int i = 0; i < accessors.Length; i++)
             {
-                __state = heroGo;
-                fsmTarget.Value = redirected;
+                FsmGameObject? fg = accessors[i].Get(__instance);
+                if (fg != null && fg.Value == heroGo)
+                {
+                    GameObject? redirected = rt.EnemySync.ResolveTargetObject(__instance.Owner);
+                    if (redirected != null && redirected != heroGo)
+                    {
+                        __state = (i, heroGo);
+                        fg.Value = redirected;
+                    }
+                    return;
+                }
             }
         }
 
-        private static void Postfix(FsmStateAction __instance, GameObject? __state)
+        private static void Postfix(FsmStateAction __instance, (int Index, GameObject Original)? __state)
         {
             if (__state == null || __instance == null) return;
-            if (!Accessors.TryGetValue(__instance.GetType(), out var acc)) return;
-            FsmGameObject? fsmTarget = acc.GetTarget(__instance);
-            if (fsmTarget != null)
-                fsmTarget.Value = __state;
+            if (!TypeAccessors.TryGetValue(__instance.GetType(), out var accessors)) return;
+            var (idx, orig) = __state.Value;
+            if (idx >= 0 && idx < accessors.Length)
+            {
+                FsmGameObject? fg = accessors[idx].Get(__instance);
+                if (fg != null)
+                    fg.Value = orig;
+            }
         }
 
-        private static CompiledTargetAccessor CompileAccessor(Type ownerType, FieldInfo field)
+        private static List<FieldInfo> CollectFsmGameObjectFields(Type t)
+        {
+            var list = new List<FieldInfo>(2);
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            Type? cur = t;
+            while (cur != null && cur != typeof(FsmStateAction) && cur != typeof(object))
+            {
+                var fields = cur.GetFields(flags | BindingFlags.DeclaredOnly);
+                for (int i = 0; i < fields.Length; i++)
+                {
+                    if (fields[i].FieldType == typeof(FsmGameObject))
+                        list.Add(fields[i]);
+                }
+                cur = cur.BaseType;
+            }
+            return list;
+        }
+
+        private static void AddDeclaredMethodIfPresent(Type t, string name, BindingFlags flags, List<MethodInfo> dst)
+        {
+            MethodInfo? mi = t.GetMethod(name, flags, null, Type.EmptyTypes, null);
+            if (mi != null)
+                dst.Add(mi);
+        }
+
+        private static CompiledFieldAccessor CompileAccessor(Type ownerType, FieldInfo field)
         {
             ParameterExpression objParam = Expression.Parameter(typeof(object), "obj");
             UnaryExpression typedObj = Expression.Convert(objParam, ownerType);
@@ -270,14 +471,15 @@ namespace BetterTogether.Bridge.Patches
             BinaryExpression assignExpr = Expression.Assign(fieldExpr, valParam);
             Action<object, FsmGameObject?> setter = Expression.Lambda<Action<object, FsmGameObject?>>(assignExpr, objParam, valParam).Compile();
 
-            return new CompiledTargetAccessor(getter, setter);
+            return new CompiledFieldAccessor(getter, setter);
         }
 
-        private static Type? FindType(Assembly[] assemblies, string fullName)
+        private static Type? FindActionType(Assembly[] assemblies, string shortName)
         {
+            string qualified = "HutongGames.PlayMaker.Actions." + shortName;
             for (int i = 0; i < assemblies.Length; i++)
             {
-                Type? t = assemblies[i].GetType(fullName, false);
+                Type? t = assemblies[i].GetType(qualified, false) ?? assemblies[i].GetType(shortName, false);
                 if (t != null) return t;
             }
             return null;
@@ -320,7 +522,7 @@ namespace BetterTogether.Bridge.Patches
         {
             if (_terrainMask != 0) return _terrainMask;
             int mask = LayerMask.GetMask("Terrain");
-            _terrainMask = mask != 0 ? mask : (1 << (int)GlobalEnums.PhysLayers.TERRAIN);
+            _terrainMask = mask != 0 ? mask : (1 << (int)PhysLayers.TERRAIN);
             return _terrainMask;
         }
 

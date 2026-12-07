@@ -68,6 +68,8 @@ namespace BetterTogether.Bridge.Sync
     /// </summary>
     public sealed class RemotePlayerAvatar : MonoBehaviour
     {
+        public const string HeroMainVisibleToken = "__bt_hero_visible__";
+
         private static readonly Dictionary<ToolCrestId, ToolCrest> CrestCache =
             new Dictionary<ToolCrestId, ToolCrest>();
         private static readonly List<ToolCrest> AllDiscoveredCrests = new List<ToolCrest>(12);
@@ -89,11 +91,13 @@ namespace BetterTogether.Bridge.Sync
 
         private tk2dSprite? _sprite;
         private tk2dSpriteAnimator? _animator;
+        private MeshRenderer? _mainMeshRenderer;
         private Vector3 _baseScale = Vector3.one;
         private float _defaultHeroZ = 0.004f;
 
         private readonly Dictionary<string, SubAnimEntry> _subAnims = new Dictionary<string, SubAnimEntry>(32);
         private readonly Dictionary<string, ParticleSystem> _subParticles = new Dictionary<string, ParticleSystem>(16);
+        private readonly Dictionary<string, GameObject> _subToggleVisuals = new Dictionary<string, GameObject>(32);
         private readonly List<SubAnimEntry> _subAnimList = new List<SubAnimEntry>(32);
 
         private GameObject? _sparHitboxGo;
@@ -157,10 +161,9 @@ namespace BetterTogether.Bridge.Sync
             if (heroMesh != null)
             {
                 var mr = gameObject.GetComponent<MeshRenderer>();
+                _mainMeshRenderer = mr;
                 if (mr != null)
                 {
-                    // Must match heroMesh.sortingOrder (NOT -1!): Silksong backgrounds share sortingOrder=0
-                    // and sort by Z-depth, so sortingOrder=-1 pushes remote players behind all backgrounds.
                     mr.sortingLayerID = heroMesh.sortingLayerID;
                     mr.sortingOrder = heroMesh.sortingOrder;
                 }
@@ -390,15 +393,56 @@ namespace BetterTogether.Bridge.Sync
 
         public void ApplyParticle(string relativePath, bool playing)
         {
-            if (!_subParticles.TryGetValue(relativePath, out ParticleSystem? ps) || ps == null) return;
-            if (playing)
+            if (string.Equals(relativePath, HeroMainVisibleToken, StringComparison.Ordinal))
             {
-                if (!ps.gameObject.activeSelf) ps.gameObject.SetActive(true);
-                ps.Play(true);
+                if (_mainMeshRenderer != null)
+                    _mainMeshRenderer.enabled = playing;
+                return;
             }
-            else
+
+            if (_subParticles.TryGetValue(relativePath, out ParticleSystem? ps) && ps != null)
             {
-                ps.Stop(true, ParticleSystemStopBehavior.StopEmitting);
+                if (playing)
+                {
+                    ActivateParentsToAvatarRoot(ps.transform);
+                    ps.Play(true);
+                }
+                else
+                {
+                    ps.Stop(true, ParticleSystemStopBehavior.StopEmitting);
+                }
+                return;
+            }
+
+            if (_subToggleVisuals.TryGetValue(relativePath, out GameObject? toggleGo) && toggleGo != null)
+            {
+                if (playing)
+                {
+                    ActivateParentsToAvatarRoot(toggleGo.transform);
+                    toggleGo.SetActive(true);
+                }
+                else
+                {
+                    toggleGo.SetActive(false);
+                }
+            }
+        }
+
+        public void ApplyAmbientTint(Color tintColor)
+        {
+            _baseSpriteColor = new Color(tintColor.r * 0.96f, tintColor.g * 0.97f, tintColor.b, 0.96f);
+            if (_flashTimer <= 0f && _sprite != null)
+                _sprite.color = _baseSpriteColor;
+        }
+
+        private void ActivateParentsToAvatarRoot(Transform leaf)
+        {
+            Transform? cur = leaf;
+            while (cur != null && cur != transform)
+            {
+                if (!cur.gameObject.activeSelf)
+                    cur.gameObject.SetActive(true);
+                cur = cur.parent;
             }
         }
 
@@ -843,6 +887,35 @@ namespace BetterTogether.Bridge.Sync
                         ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
                         _subParticles[relPath] = ps;
                     }
+                }
+
+                // Mirror toggle-activated SpriteRenderer visual nodes (Silk Spear, Drifter's Cloak, Brolly Spike, NA Charge, etc.)
+                var spriteRenderers = heroRoot.GetComponentsInChildren<SpriteRenderer>(true);
+                for (int i = 0; i < spriteRenderers.Length; i++)
+                {
+                    var srcSr = spriteRenderers[i];
+                    if (srcSr == null || srcSr.transform == heroRoot) continue;
+                    if (srcSr.GetComponent<tk2dSpriteAnimator>() != null) continue;
+                    string relPath = GetRelativePath(heroRoot, srcSr.transform);
+                    if (string.IsNullOrEmpty(relPath) || _subAnims.ContainsKey(relPath) ||
+                        _subParticles.ContainsKey(relPath) || _subToggleVisuals.ContainsKey(relPath))
+                    {
+                        continue;
+                    }
+
+                    var mirror = EnsureChildPath(transform, heroRoot, srcSr.transform);
+                    mirror.layer = srcSr.gameObject.layer;
+                    var dstSr = mirror.GetComponent<SpriteRenderer>() ?? mirror.AddComponent<SpriteRenderer>();
+                    dstSr.sprite = srcSr.sprite;
+                    dstSr.color = srcSr.color;
+                    dstSr.flipX = srcSr.flipX;
+                    dstSr.flipY = srcSr.flipY;
+                    dstSr.sortingLayerID = srcSr.sortingLayerID;
+                    dstSr.sortingOrder = srcSr.sortingOrder;
+                    if (srcSr.sharedMaterial != null)
+                        dstSr.sharedMaterial = srcSr.sharedMaterial;
+                    mirror.SetActive(false);
+                    _subToggleVisuals[relPath] = mirror;
                 }
             }
             finally

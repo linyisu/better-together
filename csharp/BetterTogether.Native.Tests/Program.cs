@@ -15,6 +15,7 @@ static class Program
         TestLiveNativeP2pRoundtrip();
         TestLiveSteamBridgeAndSparHit();
         TestLiveDirectLanSaveAndPeerNotice();
+        TestSceneOwnerHandoverBossHpAndSeqReset();
         Console.WriteLine("ALL C# NATIVE CONFORMANCE & FFI P2P TESTS PASSED.");
         return 0;
     }
@@ -487,5 +488,174 @@ static class Program
             throw new Exception("Protocol v4 SceneObjectTrigger late-entry replay failed");
 
         Console.WriteLine("[PASS] Live DirectLan TCP PeerNotice + HostSaveData + Protocol v4 Identity/Rules/Profile/Contraptions roundtrip");
+    }
+
+    static void TestSceneOwnerHandoverBossHpAndSeqReset()
+    {
+        var opts = new EngineOptions
+        {
+            Backend = TransportBackend.SteamSockets,
+            UseRelay = false,
+            EnableLanDiscovery = false,
+            AutoReconnect = false,
+            InterpolationDelayMs = 20,
+            MaxPlayers = 4,
+        };
+
+        using var host = new NativeEngine(opts);
+        using var guest = new NativeEngine(opts);
+
+        const ulong hostSteamId = 76561198000020001UL;
+        const ulong guestSteamId = 76561198000020002UL;
+
+        host.HostRoom("BossHandover", "0000", "Host");
+        guest.JoinRoom($"STEAM:{hostSteamId}", "0000", "Guest");
+        host.SteamOnPeerConnected(guestSteamId);
+        guest.SteamOnPeerConnected(hostSteamId);
+
+        var hostOut = new List<SteamOutboundFrame>();
+        var guestOut = new List<SteamOutboundFrame>();
+        var hostCmds = new List<BridgeCommand>();
+        var guestCmds = new List<BridgeCommand>();
+
+        void Pump(ulong nowMs)
+        {
+            guest.SteamPollOutbound(guestOut);
+            foreach (var f in guestOut)
+                host.SteamOnPacket(guestSteamId, f.Reliable, f.Payload);
+
+            host.SteamPollOutbound(hostOut);
+            foreach (var f in hostOut)
+                guest.SteamOnPacket(hostSteamId, f.Reliable, f.Payload);
+
+            host.Tick(nowMs, hostCmds);
+            guest.Tick(nowMs, guestCmds);
+        }
+
+        for (ulong s = 0; s < 10; s++) Pump(s * 20);
+
+        uint bossScene = NativeEngine.ComputeSceneId("Shellwood_Boss");
+        uint benchScene = NativeEngine.ComputeSceneId("Shellwood_Bench");
+        uint bossEntity = NativeEngine.ComputeEntityId("Shellwood_Boss", "Lace", 15f, 4f, 0);
+
+        // 1. Host enters boss scene alone, streams high-seq (5000) enemy motion & wounds boss to 92 HP
+        host.PushEvents(new[]
+        {
+            new BridgeEvent { Kind = BridgeEventKind.LocalSceneChanged, TextA = "Shellwood_Boss" },
+            new BridgeEvent
+            {
+                Kind = BridgeEventKind.LocalEnemyHp,
+                SceneId = bossScene,
+                EntityId = bossEntity,
+                IntA = 92,
+            },
+        });
+        Pump(300);
+
+        // 2. Guest arrives late -> MUST receive replayed RemoteEnemyHp(92)!
+        guest.PushEvents(new[] { new BridgeEvent { Kind = BridgeEventKind.LocalSceneChanged, TextA = "Shellwood_Boss" } });
+        bool guestGotBossHp = false;
+        for (ulong t = 320; t <= 420; t += 20)
+        {
+            Pump(t);
+            if (guestCmds.Any(c => c.Kind == BridgeCommandKind.RemoteEnemyHp && c.EntityId == bossEntity && c.IntA == 92))
+                guestGotBossHp = true;
+        }
+        if (!guestGotBossHp)
+            throw new Exception("Late-entrant Guest did not receive replayed wounded boss HP (92)");
+
+        // 3. Host streams high-sequence enemy motion (seq = 5000..5002) to Guest
+        for (uint seq = 5000; seq <= 5002; seq++)
+        {
+            host.PushEvents(new[]
+            {
+                new BridgeEvent
+                {
+                    Kind = BridgeEventKind.LocalEnemyMotion,
+                    SceneId = bossScene,
+                    EntityId = bossEntity,
+                    Snapshot = new MotionSnapshot { Seq = seq, TimestampMs = 450 + seq, X = 10f, Y = 2f, ScaleX = 1f },
+                }
+            });
+            Pump(450 + (seq - 5000) * 20);
+        }
+
+        // 4. Host dies/leaves to bench (Guest becomes SceneOwner), then Host returns to Shellwood_Boss.
+        //    Guest now streams EnemyMotion starting from seq = 1: Host MUST accept it immediately (no stale_dropped freeze)!
+        host.PushEvents(new[] { new BridgeEvent { Kind = BridgeEventKind.LocalSceneChanged, TextA = "Shellwood_Bench" } });
+        Pump(600);
+        host.PushEvents(new[] { new BridgeEvent { Kind = BridgeEventKind.LocalSceneChanged, TextA = "Shellwood_Boss" } });
+        Pump(640);
+
+        bool hostGotNewOwnerPose = false;
+        for (uint seq = 1; seq <= 6; seq++)
+        {
+            ulong t = 660 + seq * 20;
+            guest.PushEvents(new[]
+            {
+                new BridgeEvent
+                {
+                    Kind = BridgeEventKind.LocalEnemyMotion,
+                    SceneId = bossScene,
+                    EntityId = bossEntity,
+                    Snapshot = new MotionSnapshot { Seq = seq, TimestampMs = (uint)t, X = 25f + seq, Y = 6f, ScaleX = -1f },
+                }
+            });
+            Pump(t);
+            if (hostCmds.Any(c => c.Kind == BridgeCommandKind.RemoteEnemyPose && c.EntityId == bossEntity && c.Pose.X >= 25f))
+                hostGotNewOwnerPose = true;
+        }
+        if (!hostGotNewOwnerPose)
+            throw new Exception("SceneOwner handover froze enemy interpolation on new owner's seq=1.. packets!");
+
+        // 5. Verify Cloakless crest enum & WorldFlagFilter blocking IsSilkSpoolBroken while syncing defeatedSilkBoss
+        guest.PushEvents(new[]
+        {
+            new BridgeEvent
+            {
+                Kind = BridgeEventKind.LocalPlayerAnim,
+                SceneId = bossScene,
+                TextA = "Idle",
+                Crest = ToolCrestId.Cloakless,
+                IntA = 0,
+                FloatA = 12f,
+            },
+            new BridgeEvent
+            {
+                Kind = BridgeEventKind.LocalWorldFlag,
+                WorldFlag = new WorldFlagValue { Kind = WorldFlagKind.PlayerDataBool, Key = "IsSilkSpoolBroken", BoolValue = true },
+            },
+            new BridgeEvent
+            {
+                Kind = BridgeEventKind.LocalWorldFlag,
+                WorldFlag = new WorldFlagValue { Kind = WorldFlagKind.PlayerDataBool, Key = "defeatedSilkBoss", BoolValue = true },
+            },
+        });
+
+        bool gotCloakless = false;
+        bool leakedBrokenSpool = false;
+        bool gotSilkBossFlag = false;
+        for (ulong t = 820; t <= 920; t += 20)
+        {
+            Pump(t);
+            foreach (var c in hostCmds)
+            {
+                if (c.Kind == BridgeCommandKind.RemotePlayerAnim && c.Crest == ToolCrestId.Cloakless)
+                    gotCloakless = true;
+                if (c.Kind == BridgeCommandKind.ApplyWorldFlag && c.WorldFlag.Key == "IsSilkSpoolBroken")
+                    leakedBrokenSpool = true;
+                if (c.Kind == BridgeCommandKind.ApplyWorldFlag && c.WorldFlag.Key == "defeatedSilkBoss")
+                    gotSilkBossFlag = true;
+            }
+        }
+
+        if (!gotCloakless)
+            throw new Exception("ToolCrestId.Cloakless did not roundtrip over FFI");
+        if (leakedBrokenSpool)
+            throw new Exception("Personal IsSilkSpoolBroken leaked across WorldFlagFilter!");
+        if (!gotSilkBossFlag)
+            throw new Exception("Shared defeatedSilkBoss was unexpectedly filtered out!");
+
+        Console.WriteLine("[PASS] Live Boss HP handover replay, seq-reset anti-freeze, Cloakless crest & WorldFlagFilter hardening");
     }
 }

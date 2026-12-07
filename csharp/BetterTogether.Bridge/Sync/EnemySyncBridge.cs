@@ -1,11 +1,11 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Text;
 using BetterTogether.Bridge.Interop;
 using BetterTogether.Native;
 using GlobalEnums;
-using HarmonyLib;
 using HutongGames.PlayMaker;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -29,9 +29,15 @@ namespace BetterTogether.Bridge.Sync
         public uint SceneId;
         public HealthManager Hm = null!;
         public Rigidbody2D? Rb;
+        public SpriteFlash? Flash;
         public PlayMakerFSM[] Fsms = Array.Empty<PlayMakerFSM>();
+        public readonly Dictionary<string, PlayMakerFSM> FsmsByKey = new Dictionary<string, PlayMakerFSM>(8, StringComparer.Ordinal);
+        public readonly Dictionary<string, uint> LastAppliedFsmSeq = new Dictionary<string, uint>(8, StringComparer.Ordinal);
+        public uint NextFsmStepSeq;
+        public int InitHp;
         public bool IsBoss;
         public uint TargetPlayerId;
+        public float TargetHoldUntil;
         public float FractionalDamageCarry;
         /// <summary>True only while applying an authoritative remote death/FSM state on a non-owner.</summary>
         public bool SuppressLocalBroadcast;
@@ -44,11 +50,22 @@ namespace BetterTogether.Bridge.Sync
     }
 
     /// <summary>
-    /// Authoritative SceneOwner enemy & boss synchronization using deterministic Rust `NetEntityId`
-    /// (`scene + hierarchy_path_or_kind + awake_spawn_pos + ordinal`) and Rust Hermite interpolation.
+    /// Authoritative SceneOwner enemy, multi-part boss, and BattleScene arena synchronization:
+    /// - Supports additive boss sub-scenes (`<Room>_boss` / `<Room>_boss_defeated`).
+    /// - Preserves detached multi-part boss hand/weapon FSM bindings (`FsmOwnerTable`) with
+    ///   relative hierarchy keys (`"HandL::Control"` vs `"HandR::Control"`).
+    /// - Monotonically orders FSM transitions so late packets never rewind boss attacks.
+    /// - Protects Non-Owner teammates across the room from remote grab/catch hero-stunning events.
+    /// - Scales enemy HP, DoT (`ApplyExtraDamage`), and Boss Stance/Stun (`ApplyStunDamage`) without
+    ///   mutating `HealthManager.hp` phase thresholds, while exempting full-HP 1-shot fodder kills.
+    /// - Synchronizes `BattleScene` waves, completion, gate unlocking, and asymmetric co-op entry gates.
     /// </summary>
     public sealed class EnemySyncBridge
     {
+        private const float TargetEvalIntervalSec = 0.25f;
+        private const float TargetHoldDurationSec = 3.0f;
+        private const float TargetSwitchDistanceAdvantage = 0.72f;
+
         private sealed class EnemySpawnInfo
         {
             public string KeyKind = string.Empty;
@@ -57,22 +74,51 @@ namespace BetterTogether.Bridge.Sync
             public string SceneName = string.Empty;
         }
 
+        private sealed class FsmOwnerBinding
+        {
+            public readonly TrackedEnemy Enemy;
+            public readonly string FsmKey;
+
+            public FsmOwnerBinding(TrackedEnemy enemy, string fsmKey)
+            {
+                Enemy = enemy;
+                FsmKey = fsmKey;
+            }
+        }
+
+        private struct PendingBattleWaveUpdate
+        {
+            public uint SceneId;
+            public string BattleName;
+            public int WaveIndex;
+            public bool Completed;
+        }
+
         private static readonly ConditionalWeakTable<HealthManager, EnemySpawnInfo> SpawnInfoTable =
             new ConditionalWeakTable<HealthManager, EnemySpawnInfo>();
+        private static readonly ConditionalWeakTable<PlayMakerFSM, FsmOwnerBinding> FsmOwnerTable =
+            new ConditionalWeakTable<PlayMakerFSM, FsmOwnerBinding>();
 
         private static int _applyingRemoteDamageDepth;
+        private static int _applyingRemoteFsmDepth;
+        private static int _applyingRemoteBattleStartDepth;
+
         public static bool IsApplyingRemoteDamage => _applyingRemoteDamageDepth > 0;
+        public static bool IsApplyingRemoteFsmState => _applyingRemoteFsmDepth > 0;
+        public static bool IsApplyingRemoteBattleStart => _applyingRemoteBattleStartDepth > 0;
 
         private readonly BridgeRuntime _runtime;
         private readonly Dictionary<uint, TrackedEnemy> _byId = new Dictionary<uint, TrackedEnemy>(64);
         private readonly Dictionary<HealthManager, TrackedEnemy> _byHm = new Dictionary<HealthManager, TrackedEnemy>(64);
         private readonly Dictionary<GameObject, TrackedEnemy> _byGo = new Dictionary<GameObject, TrackedEnemy>(64);
         private readonly Dictionary<string, BattleScene> _battleScenesByName = new Dictionary<string, BattleScene>(8);
+        private readonly List<PendingBattleWaveUpdate> _pendingBattleWaves = new List<PendingBattleWaveUpdate>(4);
+        private readonly List<(BattleScene Arena, Gate Gate)> _heldArenaGates = new List<(BattleScene, Gate)>(4);
         private readonly List<TrackedEnemy> _list = new List<TrackedEnemy>(64);
         private readonly HashSet<uint> _deadInScene = new HashSet<uint>();
-
         private readonly Dictionary<string, ushort> _ordinalCounts = new Dictionary<string, ushort>(32);
 
+        private BattleScene? _currentRemoteStartingArena;
         private uint _scannedSceneId;
         private float _lastMotionSend;
         private float _lastTargetEval;
@@ -84,15 +130,13 @@ namespace BetterTogether.Bridge.Sync
         }
 
         /// <summary>
-        /// Records immutable spawn position & hierarchy path at Awake() before AI/physics can move the enemy.
-        /// Safe to call even before joining/hosting a room.
+        /// Records immutable spawn position & hierarchy path at Awake() before AI/physics/unparenting runs.
         /// </summary>
         public static void CaptureSpawnInfo(HealthManager hm)
         {
             if (hm == null) return;
             if (SpawnInfoTable.TryGetValue(hm, out var existing))
             {
-                // Pooled (Clone) enemies reused in a new scene or respawned alive get refreshed spawn coords
                 if (existing.IsClone && !hm.isDead && hm.hp > 0)
                 {
                     string curScene = hm.gameObject.scene.IsValid() ? hm.gameObject.scene.name : string.Empty;
@@ -122,10 +166,59 @@ namespace BetterTogether.Bridge.Sync
             _byHm.Clear();
             _byGo.Clear();
             _battleScenesByName.Clear();
+            _pendingBattleWaves.Clear();
+            _heldArenaGates.Clear();
+            _currentRemoteStartingArena = null;
             _list.Clear();
             _deadInScene.Clear();
             _ordinalCounts.Clear();
             _scannedSceneId = 0;
+        }
+
+        public void OnAdditiveSubSceneLoaded(Scene additiveScene)
+        {
+            if (!_runtime.Session.IsActive || !additiveScene.IsValid()) return;
+            uint curSceneId = _runtime.Session.CurrentSceneId;
+            if (curSceneId == 0) return;
+
+            if (_scannedSceneId != curSceneId)
+            {
+                EnsureSceneScanned();
+                return;
+            }
+
+            string activeRoomName = SceneManager.GetActiveScene().name;
+            if (string.IsNullOrEmpty(activeRoomName)) return;
+
+            var roots = additiveScene.GetRootGameObjects();
+            var candidates = new List<(HealthManager hm, EnemySpawnInfo info)>(16);
+            for (int r = 0; r < roots.Length; r++)
+            {
+                if (roots[r] == null) continue;
+                var hms = roots[r].GetComponentsInChildren<HealthManager>(true);
+                for (int i = 0; i < hms.Length; i++)
+                {
+                    var hm = hms[i];
+                    if (hm == null || _byHm.ContainsKey(hm)) continue;
+                    CaptureSpawnInfo(hm);
+                    if (SpawnInfoTable.TryGetValue(hm, out var info))
+                        candidates.Add((hm, info));
+                }
+
+                var battles = roots[r].GetComponentsInChildren<BattleScene>(true);
+                for (int b = 0; b < battles.Length; b++)
+                {
+                    if (battles[b] != null)
+                        _battleScenesByName[battles[b].gameObject.name] = battles[b];
+                }
+            }
+
+            SortEnemyCandidates(candidates);
+            bool isBossScene = BossSceneController.IsBossScene || additiveScene.name.IndexOf("_boss", StringComparison.OrdinalIgnoreCase) >= 0;
+            int bossHpThreshold = Mathf.Max(1, _runtime.EffectiveBossHpThreshold);
+
+            for (int i = 0; i < candidates.Count; i++)
+                RegisterEnemyInternal(candidates[i].hm, activeRoomName, curSceneId, isBossScene, bossHpThreshold);
         }
 
         public TrackedEnemy? FindByHealthManager(HealthManager hm) =>
@@ -144,9 +237,43 @@ namespace BetterTogether.Bridge.Sync
             return null;
         }
 
+        private bool TryResolveEnemyFsm(PlayMakerFSM fsm, out TrackedEnemy enemy, out string fsmKey)
+        {
+            if (FsmOwnerTable.TryGetValue(fsm, out FsmOwnerBinding? binding) &&
+                binding != null &&
+                binding.Enemy.SceneId == _runtime.Session.CurrentSceneId)
+            {
+                enemy = binding.Enemy;
+                fsmKey = binding.FsmKey;
+                return true;
+            }
+
+            var found = FindByGameObject(fsm.gameObject);
+            if (found != null)
+            {
+                string key = BuildFsmKey(found.Hm.transform, fsm);
+                found.FsmsByKey[key] = fsm;
+                FsmOwnerTable.Remove(fsm);
+                FsmOwnerTable.Add(fsm, new FsmOwnerBinding(found, key));
+                enemy = found;
+                fsmKey = key;
+                return true;
+            }
+
+            enemy = null!;
+            fsmKey = string.Empty;
+            return false;
+        }
+
         public GameObject? ResolveTargetObject(GameObject enemyGo)
         {
-            var tracked = FindByGameObject(enemyGo);
+            TrackedEnemy? tracked = FindByGameObject(enemyGo);
+            if (tracked == null && enemyGo != null)
+            {
+                var fsm = enemyGo.GetComponent<PlayMakerFSM>();
+                if (fsm != null && FsmOwnerTable.TryGetValue(fsm, out var binding))
+                    tracked = binding.Enemy;
+            }
             if (tracked == null || tracked.TargetPlayerId == 0) return null;
             if (tracked.TargetPlayerId == _runtime.Session.LocalPlayerId)
                 return _runtime.PlayerSync.LocalHero != null ? _runtime.PlayerSync.LocalHero.gameObject : null;
@@ -172,7 +299,12 @@ namespace BetterTogether.Bridge.Sync
             if (battleWaves != null && !_runtime.Session.IsSceneOwner(sceneId))
             {
                 for (int i = 0; i < battleWaves.Count; i++)
-                    HandleRemoteBattleWave(sceneId, battleWaves[i].BattleObjectName, battleWaves[i].WaveIndex, completed: false);
+                {
+                    int rawWave = battleWaves[i].WaveIndex;
+                    bool isCompleted = rawWave == int.MaxValue;
+                    int cleanWave = isCompleted ? 0 : rawWave;
+                    HandleRemoteBattleWave(sceneId, battleWaves[i].BattleObjectName, cleanWave, isCompleted);
+                }
             }
         }
 
@@ -190,16 +322,19 @@ namespace BetterTogether.Bridge.Sync
                 ScanCurrentSceneEnemies();
             }
 
+            FlushPendingBattleWaves(curScene);
+            CheckHeldArenaGates();
+
             bool isOwner = _runtime.Session.IsSceneOwner(curScene);
             if (!isOwner) return;
 
             float now = Time.unscaledTime;
 
-            // 1. Evaluate closest player target for each active enemy (~4 Hz)
-            if (now - _lastTargetEval >= 0.25f)
+            // 1. Evaluate player target for each active enemy with hysteresis (~4 Hz)
+            if (now - _lastTargetEval >= TargetEvalIntervalSec)
             {
                 _lastTargetEval = now;
-                EvaluateTargets(curScene);
+                EvaluateTargets(curScene, now);
             }
 
             // 2. Stream authoritative enemy motion snapshots at configured Hz
@@ -214,7 +349,6 @@ namespace BetterTogether.Bridge.Sync
                 var e = _list[i];
                 if (e.Dead || e.Hm == null || !e.Hm.gameObject.activeInHierarchy) continue;
 
-                // Safety net: if an enemy's isDead became true outside patched Die paths, broadcast death immediately
                 if (e.Hm.isDead)
                 {
                     OnLocalEnemyDied(e.Hm);
@@ -225,7 +359,6 @@ namespace BetterTogether.Bridge.Sync
                 Vector2 vel = e.Rb != null ? e.Rb.linearVelocity : Vector2.zero;
                 float scaleX = e.Hm.transform.localScale.x < 0f ? -1f : 1f;
 
-                // Skip stationary enemies except a 1Hz heartbeat (cuts Host->Guest traffic by ~90% in quiet rooms!)
                 float dx = pos.x - e.LastSentPos.x;
                 float dy = pos.y - e.LastSentPos.y;
                 bool moved = (dx * dx + dy * dy) > 0.0004f || vel.sqrMagnitude > 0.01f || scaleX != e.LastSentScaleX;
@@ -257,17 +390,25 @@ namespace BetterTogether.Bridge.Sync
         public void OnLocalFsmStateActivated(PlayMakerFSM fsm, FsmState state)
         {
             if (!_runtime.Session.IsActive || !_runtime.Session.IsCurrentSceneOwner()) return;
-            if (fsm == null || state == null) return;
-            var e = FindByGameObject(fsm.gameObject);
-            if (e == null || e.Dead || e.SuppressLocalBroadcast) return;
+            if (fsm == null || state == null || state.Fsm == null) return;
+
+            // Ignore internal RunFSM sub-template transitions (`Fsm.Host != null`), which are not top-level states
+            if (state.Fsm.Host != null) return;
+
+            if (!TryResolveEnemyFsm(fsm, out TrackedEnemy e, out string fsmKey))
+                return;
+            if (e.Dead || e.SuppressLocalBroadcast) return;
+
+            uint stepSeq = ++e.NextFsmStepSeq;
+            string stateName = state.Name ?? string.Empty;
 
             _runtime.EnqueueEvent(new BridgeEvent
             {
                 Kind = BridgeEventKind.LocalEnemyFsmState,
                 SceneId = e.SceneId,
                 EntityId = e.EntityId,
-                TextA = fsm.FsmName ?? string.Empty,
-                TextB = state.Name ?? string.Empty,
+                TextA = fsmKey,
+                TextB = $"{stepSeq}#{stateName}",
             });
         }
 
@@ -276,19 +417,12 @@ namespace BetterTogether.Bridge.Sync
             state = default;
             if (!_runtime.Session.IsActive || hm == null) return true;
 
-            var e = FindByHealthManager(hm);
-            if (e == null)
-            {
-                RegisterEnemy(hm);
-                e = FindByHealthManager(hm);
-            }
+            var e = EnsureTracked(hm);
             if (e == null) return true;
             if (e.SuppressLocalBroadcast || e.ApplyingRemoteDamage) return true;
 
             uint sceneId = e.SceneId != 0 ? e.SceneId : _runtime.Session.CurrentSceneId;
 
-            // Non-owner: let Silksong execute full local hit feel (flash, VFX, audio, silk gain, pogo bounce)
-            // without killing the local enemy or mutating HP to a magic probe value, then forward exact damage.
             if (!_runtime.Session.IsSceneOwner(sceneId))
             {
                 HealthManager? forwarded = GameInterop.HmSendDamageTo != null ? GameInterop.HmSendDamageTo(hm) : null;
@@ -307,7 +441,6 @@ namespace BetterTogether.Bridge.Sync
                 return true;
             }
 
-            // SceneOwner applies cooperative HP scaling divisor while preserving exact Boss phase HP thresholds!
             ApplyDamageScaling(e, ref hit);
             return true;
         }
@@ -329,13 +462,11 @@ namespace BetterTogether.Bridge.Sync
                         dealt = fwdDealt;
                 }
 
-                // If NonLethal clamped HP at 1 while raw damage exceeded remaining HP, preserve full raw damage
                 float rawMult = state.OriginalHit.Multiplier <= 0f ? 1f : state.OriginalHit.Multiplier;
                 int rawHitDamage = Mathf.RoundToInt(state.OriginalHit.DamageDealt * rawMult);
                 if (dealt > 0 && rawHitDamage > dealt && state.SavedHp <= rawHitDamage)
                     dealt = rawHitDamage;
 
-                // If dealt <= 0, the enemy was genuinely immune to this attack locally (e.g. IsImmuneTo returned early)
                 if (dealt <= 0) return;
 
                 _runtime.EnqueueEvent(new BridgeEvent
@@ -359,11 +490,71 @@ namespace BetterTogether.Bridge.Sync
             OnOwnerHealthChanged(hm);
         }
 
+        public bool OnBeforeApplyExtraDamage(HealthManager hm, ref int damageAmount, out (bool Forward, uint SceneId, uint EntityId, int SavedHp, int RawAmount) state)
+        {
+            state = default;
+            if (!_runtime.Session.IsActive || hm == null || damageAmount <= 0) return true;
+
+            var e = EnsureTracked(hm);
+            if (e == null || e.SuppressLocalBroadcast || e.ApplyingRemoteDamage) return true;
+
+            uint sceneId = e.SceneId != 0 ? e.SceneId : _runtime.Session.CurrentSceneId;
+            if (!_runtime.Session.IsSceneOwner(sceneId))
+            {
+                state = (true, sceneId, e.EntityId, hm.hp, damageAmount);
+                return false; // Forward DoT tick to SceneOwner without killing or desyncing local HP
+            }
+
+            damageAmount = ScaleScalarDamage(e, damageAmount);
+            return true;
+        }
+
+        public void OnAfterApplyExtraDamage(HealthManager hm, in (bool Forward, uint SceneId, uint EntityId, int SavedHp, int RawAmount) state)
+        {
+            if (!_runtime.Session.IsActive || hm == null) return;
+            if (state.Forward)
+            {
+                hm.hp = state.SavedHp;
+                if (state.RawAmount > 0)
+                {
+                    _runtime.EnqueueEvent(new BridgeEvent
+                    {
+                        Kind = BridgeEventKind.LocalEnemyDamage,
+                        Damage = new EnemyDamageInfo
+                        {
+                            SceneId = state.SceneId,
+                            EntityId = state.EntityId,
+                            DamageDealt = state.RawAmount,
+                            Multiplier = 1f,
+                            AttackType = (byte)AttackTypes.Generic,
+                            Direction = 0f,
+                            MagnitudeMultiplier = 0f,
+                            SpecialType = 0,
+                        },
+                    });
+                }
+                return;
+            }
+
+            OnOwnerHealthChanged(hm);
+        }
+
+        public void ScaleStunDamageIfNeeded(HealthManager hm, ref float stunDamage)
+        {
+            if (!_runtime.Session.IsActive || hm == null || stunDamage <= 0f) return;
+            var e = FindByHealthManager(hm);
+            if (e == null) return;
+
+            float divisor = GetCoopDivisor(e);
+            if (divisor > 1.01f)
+                stunDamage /= divisor;
+        }
+
         public void OnOwnerHealthChanged(HealthManager hm)
         {
-            if (!_runtime.Session.IsActive || !_runtime.Session.IsCurrentSceneOwner() || hm == null) return;
+            if (!_runtime.Session.IsActive || hm == null) return;
             var e = FindByHealthManager(hm);
-            if (e == null || e.Dead) return;
+            if (e == null || e.SuppressLocalBroadcast || !_runtime.Session.IsSceneOwner(e.SceneId)) return;
 
             _runtime.EnqueueEvent(new BridgeEvent
             {
@@ -377,18 +568,11 @@ namespace BetterTogether.Bridge.Sync
         public void OnLocalEnemyDied(HealthManager hm)
         {
             if (!_runtime.Session.IsActive || hm == null) return;
-            var e = FindByHealthManager(hm);
-            if (e == null)
-            {
-                RegisterEnemy(hm);
-                e = FindByHealthManager(hm);
-            }
+            var e = EnsureTracked(hm);
             if (e == null || e.Dead) return;
             e.Dead = true;
             _deadInScene.Add(e.EntityId);
 
-            // NOTE: ApplyingRemoteDamage is intentionally NOT checked here — when a Guest lands the killing
-            // blow forwarded to SceneOwner, SceneOwner MUST broadcast LocalEnemyDie back to all peers!
             if (!e.SuppressLocalBroadcast && _runtime.Session.IsSceneOwner(e.SceneId))
             {
                 _runtime.EnqueueEvent(new BridgeEvent
@@ -398,11 +582,10 @@ namespace BetterTogether.Bridge.Sync
                     EntityId = e.EntityId,
                 });
 
-                // Immediately persist permanent enemy/destructible deaths so SceneData syncs right away
                 if (!hm.ignorePersistence)
                 {
                     var pbi = hm.GetComponent<PersistentBoolItem>();
-                    if (pbi != null)
+                    if (pbi != null && !SceneMembership.IsPersonalOrExcludedItem(pbi))
                     {
                         try { pbi.SaveState(); } catch { }
                     }
@@ -412,7 +595,14 @@ namespace BetterTogether.Bridge.Sync
 
         public void OnLocalBattleWave(BattleScene battle, int waveIndex, bool completed)
         {
-            if (!_runtime.Session.IsActive || !_runtime.Session.IsCurrentSceneOwner() || battle == null) return;
+            if (!_runtime.Session.IsActive || battle == null || IsApplyingRemoteBattleStart) return;
+
+            bool isOwner = _runtime.Session.IsCurrentSceneOwner();
+            // Allow Non-Owner walking into an unstarted arena trigger (`waveIndex == 0 && !completed`)
+            // to notify SceneOwner so SceneOwner starts the battle authoritatively!
+            if (!isOwner && (completed || waveIndex > 0))
+                return;
+
             _runtime.EnqueueEvent(new BridgeEvent
             {
                 Kind = BridgeEventKind.LocalBattleWave,
@@ -421,6 +611,18 @@ namespace BetterTogether.Bridge.Sync
                 IntA = waveIndex,
                 BoolA = completed,
             });
+        }
+
+        public bool ShouldDeferArenaGateClose(Gate gate)
+        {
+            if (!IsApplyingRemoteBattleStart || _currentRemoteStartingArena == null || gate == null)
+                return false;
+
+            if (IsLocalHeroInsideArena(_currentRemoteStartingArena))
+                return false;
+
+            _heldArenaGates.Add((_currentRemoteStartingArena, gate));
+            return true;
         }
 
         public void HandleRemotePose(uint sceneId, uint entityId, in InterpolatedPose pose)
@@ -434,38 +636,65 @@ namespace BetterTogether.Bridge.Sync
             float sign = pose.ScaleX < 0f ? -1f : 1f;
             t.localScale = new Vector3(Mathf.Abs(sc.x) * sign, sc.y, sc.z);
 
-            // Dampen local Rigidbody2D drift on Non-Owner so enemies don't slide/fall out of sync with SceneOwner
             if (e.Rb != null && e.Rb.bodyType == RigidbodyType2D.Dynamic)
             {
                 e.Rb.linearVelocity = Vector2.zero;
             }
         }
 
-        public void HandleRemoteFsmState(uint sceneId, uint entityId, string fsmName, string stateName)
+        public void HandleRemoteFsmState(uint sceneId, uint entityId, string fsmKey, string encodedState)
         {
             if (sceneId != _runtime.Session.CurrentSceneId || _runtime.Session.IsSceneOwner(sceneId)) return;
             if (!_byId.TryGetValue(entityId, out var e) || e.Dead || e.Hm == null) return;
 
-            for (int i = 0; i < e.Fsms.Length; i++)
+            string stateName = encodedState;
+            uint seq = 0;
+            int hashIdx = encodedState.IndexOf('#');
+            if (hashIdx > 0 && uint.TryParse(encodedState.Substring(0, hashIdx), out uint parsedSeq))
             {
-                var fsm = e.Fsms[i];
-                if (fsm == null || fsm.Fsm == null) continue;
-                if (!string.Equals(fsm.FsmName, fsmName, StringComparison.Ordinal)) continue;
-                if (fsm.ActiveStateName == stateName) return;
+                seq = parsedSeq;
+                stateName = encodedState.Substring(hashIdx + 1);
+            }
 
-                e.SuppressLocalBroadcast = true;
-                try
+            if (seq != 0 && e.LastAppliedFsmSeq.TryGetValue(fsmKey, out uint prevSeq))
+            {
+                if ( unchecked((int)(seq - prevSeq)) <= 0 )
+                    return; // Reject stale / out-of-order FSM state packet
+            }
+
+            PlayMakerFSM? targetFsm = null;
+            if (!e.FsmsByKey.TryGetValue(fsmKey, out targetFsm) || targetFsm == null)
+            {
+                // Fallback match by plain FsmName for backward compatibility
+                for (int i = 0; i < e.Fsms.Length; i++)
                 {
-                    FsmState? targetState = fsm.Fsm.GetState(stateName);
-                    if (targetState != null)
-                        fsm.Fsm.SwitchState(targetState);
+                    var candidate = e.Fsms[i];
+                    if (candidate != null && string.Equals(candidate.FsmName, fsmKey, StringComparison.Ordinal))
+                    {
+                        targetFsm = candidate;
+                        break;
+                    }
                 }
-                catch { }
-                finally
-                {
-                    e.SuppressLocalBroadcast = false;
-                }
-                return;
+            }
+
+            if (targetFsm == null || targetFsm.Fsm == null) return;
+            if (seq != 0)
+                e.LastAppliedFsmSeq[fsmKey] = seq;
+            if (targetFsm.ActiveStateName == stateName) return;
+
+            e.SuppressLocalBroadcast = true;
+            _applyingRemoteFsmDepth++;
+            try
+            {
+                FsmState? targetState = targetFsm.Fsm.GetState(stateName);
+                if (targetState != null)
+                    targetFsm.Fsm.SwitchState(targetState);
+            }
+            catch { }
+            finally
+            {
+                _applyingRemoteFsmDepth--;
+                e.SuppressLocalBroadcast = false;
             }
         }
 
@@ -482,8 +711,6 @@ namespace BetterTogether.Bridge.Sync
             EnsureSceneScanned();
             if (!_byId.TryGetValue(dmg.EntityId, out var e) || e.Dead || e.Hm == null) return;
 
-            // Use the remote attacker's Avatar as HitInstance.Source so directional shields & knockback
-            // evaluate from the attacker's actual side rather than the SceneOwner's position!
             GameObject sourceObj = e.Hm.gameObject;
             if (fromPlayerId != 0 &&
                 _runtime.Session.RemotePeers.TryGetValue(fromPlayerId, out var attacker) &&
@@ -502,12 +729,11 @@ namespace BetterTogether.Bridge.Sync
                 MagnitudeMultiplier = dmg.MagnitudeMultiplier,
                 SpecialType = (SpecialTypes)dmg.SpecialType,
                 IsFirstHit = true,
-                IgnoreInvulnerable = true,
+                IgnoreInvulnerable = false,
                 CanWeakHit = true,
             };
             ApplyDamageScaling(e, ref hit);
 
-            // Clear brief per-hit evasion window so simultaneous Host + Guest attacks never swallow each other
             if (GameInterop.HmEvasionByHitRemaining != null)
                 GameInterop.HmEvasionByHitRemaining(e.Hm) = -1f;
 
@@ -541,11 +767,18 @@ namespace BetterTogether.Bridge.Sync
         public void HandleRemoteHp(uint sceneId, uint entityId, int hp)
         {
             if (sceneId != _runtime.Session.CurrentSceneId || _runtime.Session.IsSceneOwner(sceneId)) return;
+            EnsureSceneScanned();
             if (!_byId.TryGetValue(entityId, out var e) || e.Dead || e.Hm == null) return;
+
+            int prevHp = e.Hm.hp;
             e.Hm.hp = hp;
             if (hp <= 0)
             {
                 ApplyRemoteDeath(entityId);
+            }
+            else if (hp < prevHp && e.Flash != null)
+            {
+                try { e.Flash.flashFocusHeal(); } catch { }
             }
         }
 
@@ -561,40 +794,224 @@ namespace BetterTogether.Bridge.Sync
             if (_battleScenesByName.TryGetValue(battleObjName, out var cached) && cached != null)
                 return cached;
 
+            string activeScene = SceneManager.GetActiveScene().name;
             var battles = UnityEngine.Object.FindObjectsByType<BattleScene>(
                 FindObjectsInactive.Include, FindObjectsSortMode.None);
             for (int i = 0; i < battles.Length; i++)
             {
                 var b = battles[i];
-                if (b == null) continue;
+                if (b == null || !SceneMembership.BelongsToActiveRoom(b.gameObject.scene, activeScene))
+                    continue;
                 _battleScenesByName[b.gameObject.name] = b;
-                if (b.gameObject.name == battleObjName)
-                    return b;
             }
-            return null;
+            return _battleScenesByName.TryGetValue(battleObjName, out cached) ? cached : null;
         }
 
         public void HandleRemoteBattleWave(uint sceneId, string battleObjName, int waveIndex, bool completed)
         {
-            if (sceneId != _runtime.Session.CurrentSceneId || _runtime.Session.IsSceneOwner(sceneId)) return;
-            if (string.IsNullOrEmpty(battleObjName)) return;
+            if (sceneId != _runtime.Session.CurrentSceneId || string.IsNullOrEmpty(battleObjName)) return;
+
+            bool isOwner = _runtime.Session.IsSceneOwner(sceneId);
+            // SceneOwner only accepts remote wave=0 start requests when a Guest stepped into the arena first
+            if (isOwner && (completed || waveIndex > 0))
+                return;
 
             var battle = FindBattleSceneByName(battleObjName);
             if (battle == null) return;
 
+            // Wait for BattleScene's post-load wave-deactivation countdown (`loopsUntilDeactivate`)
+            if (!completed && GameInterop.BattleLoopsUntilDeactivate != null && GameInterop.BattleLoopsUntilDeactivate(battle) > 0)
+            {
+                _pendingBattleWaves.Add(new PendingBattleWaveUpdate
+                {
+                    SceneId = sceneId,
+                    BattleName = battleObjName,
+                    WaveIndex = waveIndex,
+                    Completed = completed,
+                });
+                return;
+            }
+
+            ApplyBattleWaveImmediate(battle, waveIndex, completed, isOwner);
+        }
+
+        private void ApplyBattleWaveImmediate(BattleScene battle, int waveIndex, bool completed, bool isOwner)
+        {
             try
             {
-                if (completed && GameInterop.BattleCompleted != null)
+                if (completed)
                 {
-                    GameInterop.BattleCompleted(battle) = true;
-                    battle.gameObject.SetActive(false);
+                    bool alreadyDone = GameInterop.BattleCompleted != null && GameInterop.BattleCompleted(battle);
+                    if (!alreadyDone)
+                    {
+                        _applyingRemoteBattleStartDepth++;
+                        try
+                        {
+                            if (battle.gameObject.activeInHierarchy && GameInterop.BattleEndBattle != null)
+                            {
+                                IEnumerator? endRoutine = GameInterop.BattleEndBattle(battle, false);
+                                if (endRoutine != null)
+                                {
+                                    battle.StartCoroutine(endRoutine);
+                                    return;
+                                }
+                            }
+
+                            if (GameInterop.BattleCompleted != null)
+                                GameInterop.BattleCompleted(battle) = true;
+                            GameInterop.BattleCompletedCall?.Invoke(battle);
+                        }
+                        finally
+                        {
+                            _applyingRemoteBattleStartDepth--;
+                        }
+                    }
+
+                    // Ensure arena gates open and camera locks release so Non-Owner is never softlocked!
+                    ReleaseArenaGatesAndCamLocks(battle);
+                    return;
                 }
-                else if (GameInterop.BattleStarted != null && !GameInterop.BattleStarted(battle))
+
+                bool started = GameInterop.BattleStarted != null && GameInterop.BattleStarted(battle);
+                if (!started)
                 {
-                    battle.StartBattle();
+                    if (isOwner)
+                    {
+                        battle.StartBattle();
+                    }
+                    else
+                    {
+                        _applyingRemoteBattleStartDepth++;
+                        _currentRemoteStartingArena = battle;
+                        try
+                        {
+                            battle.StartBattle();
+                        }
+                        finally
+                        {
+                            _currentRemoteStartingArena = null;
+                            _applyingRemoteBattleStartDepth--;
+                        }
+                    }
+                }
+
+                if (!isOwner && waveIndex > battle.currentWave && battle.gameObject.activeInHierarchy && GameInterop.BattleStartWave != null)
+                {
+                    _applyingRemoteBattleStartDepth++;
+                    try
+                    {
+                        IEnumerator? waveRoutine = GameInterop.BattleStartWave(battle, waveIndex);
+                        if (waveRoutine != null)
+                            battle.StartCoroutine(waveRoutine);
+                    }
+                    finally
+                    {
+                        _applyingRemoteBattleStartDepth--;
+                    }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                _runtime.Log.LogDebug($"ApplyBattleWaveImmediate('{battle.name}') error: {ex.Message}");
+            }
+        }
+
+        private void ReleaseArenaGatesAndCamLocks(BattleScene battle)
+        {
+            if (GameInterop.BattleGates != null)
+            {
+                var gates = GameInterop.BattleGates(battle);
+                if (gates != null)
+                {
+                    for (int i = 0; i < gates.Length; i++)
+                    {
+                        if (gates[i] != null)
+                        {
+                            try { gates[i].SendEvent("BG OPEN"); } catch { }
+                        }
+                    }
+                }
+            }
+
+            if (GameInterop.BattleCamLocks != null)
+            {
+                var locks = GameInterop.BattleCamLocks(battle);
+                if (locks != null)
+                {
+                    for (int i = 0; i < locks.Length; i++)
+                    {
+                        if (locks[i] != null)
+                            locks[i].SetActive(false);
+                    }
+                }
+            }
+
+            for (int i = _heldArenaGates.Count - 1; i >= 0; i--)
+            {
+                if (_heldArenaGates[i].Arena == battle)
+                    _heldArenaGates.RemoveAt(i);
+            }
+        }
+
+        private void FlushPendingBattleWaves(uint curSceneId)
+        {
+            if (_pendingBattleWaves.Count == 0) return;
+            for (int i = _pendingBattleWaves.Count - 1; i >= 0; i--)
+            {
+                var p = _pendingBattleWaves[i];
+                if (p.SceneId != curSceneId)
+                {
+                    _pendingBattleWaves.RemoveAt(i);
+                    continue;
+                }
+
+                var battle = FindBattleSceneByName(p.BattleName);
+                if (battle == null)
+                {
+                    _pendingBattleWaves.RemoveAt(i);
+                    continue;
+                }
+
+                if (!p.Completed && GameInterop.BattleLoopsUntilDeactivate != null && GameInterop.BattleLoopsUntilDeactivate(battle) > 0)
+                    continue;
+
+                _pendingBattleWaves.RemoveAt(i);
+                ApplyBattleWaveImmediate(battle, p.WaveIndex, p.Completed, _runtime.Session.IsSceneOwner(curSceneId));
+            }
+        }
+
+        private void CheckHeldArenaGates()
+        {
+            if (_heldArenaGates.Count == 0) return;
+            for (int i = _heldArenaGates.Count - 1; i >= 0; i--)
+            {
+                var (arena, gate) = _heldArenaGates[i];
+                if (arena == null || gate == null || (GameInterop.BattleCompleted != null && GameInterop.BattleCompleted(arena)))
+                {
+                    _heldArenaGates.RemoveAt(i);
+                    continue;
+                }
+
+                if (IsLocalHeroInsideArena(arena))
+                {
+                    _heldArenaGates.RemoveAt(i);
+                    try { gate.ForceClose(); } catch { }
+                }
+            }
+        }
+
+        private bool IsLocalHeroInsideArena(BattleScene arena)
+        {
+            var hero = _runtime.PlayerSync.LocalHero;
+            if (hero == null || arena == null) return false;
+            var cols = arena.GetComponents<Collider2D>();
+            Vector2 heroPos = hero.transform.position;
+            for (int i = 0; i < cols.Length; i++)
+            {
+                if (cols[i] != null && cols[i].OverlapPoint(heroPos))
+                    return true;
+            }
+            return false;
         }
 
         private void ApplyRemoteDeath(uint entityId)
@@ -608,30 +1025,7 @@ namespace BetterTogether.Bridge.Sync
                 e.Hm.hp = 0;
                 if (!e.Hm.isDead)
                 {
-                    e.Hm.Die(
-                        attackDirection: 0f,
-                        attackType: AttackTypes.Generic,
-                        nailElement: NailElements.None,
-                        damageSource: null,
-                        ignoreEvasion: true,
-                        corpseFlingMultiplier: 1f,
-                        overrideSpecialDeath: false,
-                        disallowDropFling: false);
-                }
-
-                // Fallback: HealthManager.Die() does NOT deactivate GameObjects when EnemyDeathEffects is null
-                // (or if non-special-death Die early-returned). Guarantee dead enemies don't stay alive on screen!
-                if (e.Hm != null && e.Hm.gameObject != null)
-                {
-                    if (!e.Hm.isDead && !e.Hm.hasSpecialDeath)
-                    {
-                        e.Hm.SetDead();
-                        e.Hm.gameObject.SetActive(false);
-                    }
-                    else if (e.Hm.isDead && e.Hm.gameObject.activeSelf && e.Hm.GetComponent<EnemyDeathEffects>() == null)
-                    {
-                        e.Hm.gameObject.SetActive(false);
-                    }
+                    e.Hm.Die(0f, AttackTypes.Generic, NailElements.None, null, false, 1f, true, false);
                 }
             }
             catch
@@ -645,31 +1039,57 @@ namespace BetterTogether.Bridge.Sync
             }
         }
 
-        private void ApplyDamageScaling(TrackedEnemy e, ref HitInstance hit)
+        private float GetCoopDivisor(TrackedEnemy e)
         {
             int players = _runtime.Session.CountPlayersInScene(e.SceneId);
-            if (players <= 1) return;
+            if (players <= 1) return 1f;
 
             float multPerExtra = e.IsBoss
                 ? Mathf.Max(0f, _runtime.EffectiveBossHpMultiplier)
                 : Mathf.Max(0f, _runtime.EffectiveEnemyHpMultiplier);
-            float divisor = 1f + multPerExtra * (players - 1);
+            return 1f + multPerExtra * (players - 1);
+        }
+
+        private int ScaleScalarDamage(TrackedEnemy e, int rawDamage)
+        {
+            if (rawDamage <= 0) return rawDamage;
+            // Exempt full-HP one-shot kills on non-boss enemies (required by specific wishes/puzzles)
+            if (!e.IsBoss && e.InitHp > 0 && e.Hm.hp >= e.InitHp && rawDamage >= e.Hm.hp)
+                return rawDamage;
+
+            float divisor = GetCoopDivisor(e);
+            if (divisor <= 1.01f) return rawDamage;
+
+            float scaled = rawDamage / divisor + e.FractionalDamageCarry;
+            int finalInt = Mathf.FloorToInt(scaled);
+            if (finalInt < 1)
+                finalInt = 1;
+            e.FractionalDamageCarry = Mathf.Clamp(scaled - finalInt, -0.5f, 0.5f);
+            return finalInt;
+        }
+
+        private void ApplyDamageScaling(TrackedEnemy e, ref HitInstance hit)
+        {
+            float mult = hit.Multiplier <= 0f ? 1f : hit.Multiplier;
+            float raw = hit.DamageDealt * mult;
+            if (raw <= 0f) return;
+
+            if (!e.IsBoss && e.InitHp > 0 && e.Hm.hp >= e.InitHp && raw >= e.Hm.hp)
+                return;
+
+            float divisor = GetCoopDivisor(e);
             if (divisor <= 1.01f) return;
 
-            float raw = hit.DamageDealt * (hit.Multiplier <= 0f ? 1f : hit.Multiplier);
             float scaled = raw / divisor + e.FractionalDamageCarry;
             int finalInt = Mathf.FloorToInt(scaled);
-            if (finalInt < 1 && raw > 0f)
-            {
-                // Guarantee hit-confirm (at least 1 damage) while keeping exact long-run damage via signed carry
+            if (finalInt < 1)
                 finalInt = 1;
-            }
-            e.FractionalDamageCarry = scaled - finalInt;
+            e.FractionalDamageCarry = Mathf.Clamp(scaled - finalInt, -0.5f, 0.5f);
             hit.DamageDealt = finalInt;
             hit.Multiplier = 1f;
         }
 
-        private void EvaluateTargets(uint sceneId)
+        private void EvaluateTargets(uint sceneId, float now)
         {
             var hero = _runtime.PlayerSync.LocalHero;
             Vector3 localPos = hero != null ? hero.transform.position : Vector3.zero;
@@ -683,12 +1103,25 @@ namespace BetterTogether.Bridge.Sync
                 Vector3 ePos = e.Hm.transform.position;
                 uint bestId = localId;
                 float bestSq = hero != null ? (ePos - localPos).sqrMagnitude : float.MaxValue;
+                float currentTargetSq = float.MaxValue;
+                bool currentTargetValid = false;
+
+                if (e.TargetPlayerId == localId && hero != null)
+                {
+                    currentTargetValid = true;
+                    currentTargetSq = bestSq;
+                }
 
                 foreach (var kv in _runtime.Session.RemotePeers)
                 {
                     var peer = kv.Value;
                     if (peer.SceneId != sceneId || peer.Avatar == null || !peer.Avatar.IsVisible) continue;
                     float sq = (ePos - peer.Avatar.transform.position).sqrMagnitude;
+                    if (peer.PlayerId == e.TargetPlayerId)
+                    {
+                        currentTargetValid = true;
+                        currentTargetSq = sq;
+                    }
                     if (sq < bestSq)
                     {
                         bestSq = sq;
@@ -696,9 +1129,17 @@ namespace BetterTogether.Bridge.Sync
                     }
                 }
 
+                // Target hold hysteresis: keep current target during hold window unless invalid or another player is significantly closer
+                if (currentTargetValid && bestId != e.TargetPlayerId && now < e.TargetHoldUntil)
+                {
+                    if (bestSq > currentTargetSq * TargetSwitchDistanceAdvantage)
+                        continue;
+                }
+
                 if (bestId != 0 && bestId != e.TargetPlayerId)
                 {
                     e.TargetPlayerId = bestId;
+                    e.TargetHoldUntil = now + TargetHoldDurationSec;
                     _runtime.EnqueueEvent(new BridgeEvent
                     {
                         Kind = BridgeEventKind.LocalEnemyTarget,
@@ -708,6 +1149,17 @@ namespace BetterTogether.Bridge.Sync
                     });
                 }
             }
+        }
+
+        private TrackedEnemy? EnsureTracked(HealthManager hm)
+        {
+            var e = FindByHealthManager(hm);
+            if (e == null)
+            {
+                RegisterEnemy(hm);
+                e = FindByHealthManager(hm);
+            }
+            return e;
         }
 
         private void EnsureSceneScanned()
@@ -720,20 +1172,16 @@ namespace BetterTogether.Bridge.Sync
             }
         }
 
-        /// <summary>
-        /// O(1) event-driven registration called from `HealthManager.OnEnable` / `Start`.
-        /// Verifies the enemy belongs to the active scene to avoid additive scene-load races.
-        /// </summary>
         public void RegisterEnemy(HealthManager hm)
         {
             if (hm == null || !_runtime.Session.IsActive) return;
             uint curSceneId = _runtime.Session.CurrentSceneId;
             if (curSceneId == 0) return;
 
-            string hmSceneName = hm.gameObject.scene.IsValid() ? hm.gameObject.scene.name : SceneManager.GetActiveScene().name;
-            if (string.IsNullOrEmpty(hmSceneName)) return;
-            uint hmSceneId = NativeEngine.ComputeSceneId(hmSceneName);
-            if (hmSceneId != curSceneId) return;
+            string activeRoomName = SceneManager.GetActiveScene().name;
+            if (string.IsNullOrEmpty(activeRoomName)) return;
+            if (hm.gameObject.scene.IsValid() && !SceneMembership.BelongsToActiveRoom(hm.gameObject.scene, activeRoomName))
+                return;
 
             if (_scannedSceneId != curSceneId)
             {
@@ -751,14 +1199,22 @@ namespace BetterTogether.Bridge.Sync
             }
 
             CaptureSpawnInfo(hm);
-            RegisterEnemyInternal(hm, hmSceneName, curSceneId, BossSceneController.IsBossScene, Mathf.Max(1, _runtime.EffectiveBossHpThreshold));
+            RegisterEnemyInternal(hm, activeRoomName, curSceneId, BossSceneController.IsBossScene, Mathf.Max(1, _runtime.EffectiveBossHpThreshold));
         }
 
         private void ScanCurrentSceneEnemies()
         {
-            string sceneName = SceneManager.GetActiveScene().name;
-            if (string.IsNullOrEmpty(sceneName)) return;
+            string activeRoomName = SceneManager.GetActiveScene().name;
+            if (string.IsNullOrEmpty(activeRoomName)) return;
             uint sceneId = _runtime.Session.CurrentSceneId;
+
+            var battles = UnityEngine.Object.FindObjectsByType<BattleScene>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+            for (int i = 0; i < battles.Length; i++)
+            {
+                var b = battles[i];
+                if (b != null && SceneMembership.BelongsToActiveRoom(b.gameObject.scene, activeRoomName))
+                    _battleScenesByName[b.gameObject.name] = b;
+            }
 
             var hms = UnityEngine.Object.FindObjectsByType<HealthManager>(FindObjectsInactive.Include, FindObjectsSortMode.None);
             var candidates = new List<(HealthManager hm, EnemySpawnInfo info)>(hms.Length);
@@ -767,14 +1223,25 @@ namespace BetterTogether.Bridge.Sync
             {
                 var hm = hms[i];
                 if (hm == null || _byHm.ContainsKey(hm)) continue;
-                if (!hm.gameObject.scene.IsValid() || !string.Equals(hm.gameObject.scene.name, sceneName, StringComparison.Ordinal))
+                if (!SceneMembership.BelongsToActiveRoom(hm.gameObject.scene, activeRoomName))
                     continue;
                 CaptureSpawnInfo(hm);
                 if (SpawnInfoTable.TryGetValue(hm, out var info))
                     candidates.Add((hm, info));
             }
 
-            // Deterministic ordering so duplicate-bucket ordinals NEVER differ between Host & Guest!
+            SortEnemyCandidates(candidates);
+            bool isBossScene = BossSceneController.IsBossScene;
+            int bossHpThreshold = Mathf.Max(1, _runtime.EffectiveBossHpThreshold);
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                RegisterEnemyInternal(candidates[i].hm, activeRoomName, sceneId, isBossScene, bossHpThreshold);
+            }
+        }
+
+        private static void SortEnemyCandidates(List<(HealthManager hm, EnemySpawnInfo info)> candidates)
+        {
             candidates.Sort((a, b) =>
             {
                 int cmp = string.CompareOrdinal(a.info.KeyKind, b.info.KeyKind);
@@ -785,17 +1252,9 @@ namespace BetterTogether.Bridge.Sync
                 if (cmp != 0) return cmp;
                 return Mathf.RoundToInt(a.info.SpawnPos.z * 4f).CompareTo(Mathf.RoundToInt(b.info.SpawnPos.z * 4f));
             });
-
-            bool isBossScene = BossSceneController.IsBossScene;
-            int bossHpThreshold = Mathf.Max(1, _runtime.EffectiveBossHpThreshold);
-
-            for (int i = 0; i < candidates.Count; i++)
-            {
-                RegisterEnemyInternal(candidates[i].hm, sceneName, sceneId, isBossScene, bossHpThreshold);
-            }
         }
 
-        private void RegisterEnemyInternal(HealthManager hm, string sceneName, uint sceneId, bool isBossScene, int bossHpThreshold)
+        private void RegisterEnemyInternal(HealthManager hm, string roomSceneName, uint sceneId, bool isBossScene, int bossHpThreshold)
         {
             CaptureSpawnInfo(hm);
             string keyKind;
@@ -811,30 +1270,49 @@ namespace BetterTogether.Bridge.Sync
                 spawnPos = hm.transform.position;
             }
 
-            // Quantize at 0.25 units (* 4f) to match Rust NetEntityId::from_spawn exactly.
             string bucketKey = $"{keyKind}_{Mathf.RoundToInt(spawnPos.x * 4f)}_{Mathf.RoundToInt(spawnPos.y * 4f)}";
             _ordinalCounts.TryGetValue(bucketKey, out ushort ord);
             _ordinalCounts[bucketKey] = (ushort)(ord + 1);
 
-            uint entityId = NativeEngine.ComputeEntityId(sceneName, keyKind, spawnPos.x, spawnPos.y, ord);
+            uint entityId = NativeEngine.ComputeEntityId(roomSceneName, keyKind, spawnPos.x, spawnPos.y, ord);
             while (_byId.ContainsKey(entityId))
             {
                 ord++;
-                entityId = NativeEngine.ComputeEntityId(sceneName, keyKind, spawnPos.x, spawnPos.y, ord);
+                entityId = NativeEngine.ComputeEntityId(roomSceneName, keyKind, spawnPos.x, spawnPos.y, ord);
             }
 
+            var fsms = hm.GetComponentsInChildren<PlayMakerFSM>(true);
             var tracked = new TrackedEnemy
             {
                 EntityId = entityId,
                 SceneId = sceneId,
                 Hm = hm,
                 Rb = hm.GetComponent<Rigidbody2D>(),
-                Fsms = hm.GetComponentsInChildren<PlayMakerFSM>(true),
+                Flash = hm.GetComponent<SpriteFlash>() ?? hm.GetComponentInChildren<SpriteFlash>(true),
+                Fsms = fsms,
+                InitHp = hm.hp,
                 IsBoss = isBossScene
                     || hm.hp >= bossHpThreshold
                     || hm.gameObject.name.IndexOf("Boss", StringComparison.OrdinalIgnoreCase) >= 0,
                 TargetPlayerId = _runtime.Session.LocalPlayerId,
             };
+
+            // Bind every child PlayMakerFSM (including multi-part boss hands that unparent later!)
+            for (int i = 0; i < fsms.Length; i++)
+            {
+                var fsm = fsms[i];
+                if (fsm == null) continue;
+                // Do not claim FSMs belonging to nested independent child HealthManagers
+                var owningHm = fsm.GetComponentInParent<HealthManager>(true);
+                if (owningHm != null && owningHm != hm)
+                    continue;
+
+                string fsmKey = BuildFsmKey(hm.transform, fsm);
+                tracked.FsmsByKey[fsmKey] = fsm;
+                _byGo[fsm.gameObject] = tracked;
+                FsmOwnerTable.Remove(fsm);
+                FsmOwnerTable.Add(fsm, new FsmOwnerBinding(tracked, fsmKey));
+            }
 
             _byId[entityId] = tracked;
             _byHm[hm] = tracked;
@@ -843,6 +1321,15 @@ namespace BetterTogether.Bridge.Sync
 
             if (_deadInScene.Contains(entityId))
                 ApplyRemoteDeath(entityId);
+        }
+
+        private static string BuildFsmKey(Transform enemyRoot, PlayMakerFSM fsm)
+        {
+            string fsmName = fsm.FsmName ?? string.Empty;
+            if (fsm.transform == enemyRoot)
+                return fsmName;
+            string rel = RemotePlayerAvatar.GetRelativePath(enemyRoot, fsm.transform);
+            return string.IsNullOrEmpty(rel) ? fsmName : $"{rel}::{fsmName}";
         }
 
         public static string BuildHierarchyPath(Transform tr)
@@ -870,18 +1357,6 @@ namespace BetterTogether.Bridge.Sync
             int cloneIdx = name.IndexOf("(Clone)", StringComparison.Ordinal);
             if (cloneIdx > 0) name = name.Substring(0, cloneIdx);
             return name.Trim();
-        }
-
-        private static AccessTools.FieldRef<T, TField>? TryFieldRef<T, TField>(string fieldName) where T : class
-        {
-            try
-            {
-                return AccessTools.FieldRefAccess<T, TField>(fieldName);
-            }
-            catch
-            {
-                return null;
-            }
         }
     }
 }

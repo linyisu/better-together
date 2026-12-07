@@ -938,6 +938,9 @@ impl CoopEngine {
                 player_to_handle,
                 ..
             } => {
+                if matches!(&packet, WirePacket::SceneChange { .. }) {
+                    self.enemy_interps.clear();
+                }
                 let dispatches = room.route_packet(PlayerId::HOST, packet, now_ms);
                 let local_deliveries = execute_host_dispatches(
                     dispatches,
@@ -1483,6 +1486,10 @@ impl CoopEngine {
                 dead_entities,
                 battle_waves,
             } => {
+                // Reset all enemy interpolators in this scene so the new SceneOwner's local
+                // sequence counter (`seq = 1..`) is accepted immediately instead of dropped as stale,
+                // and a newly promoted local SceneOwner stops extrapolating old snapshots.
+                self.enemy_interps.retain(|&(sid, _), _| sid != scene_id);
                 if let SessionRole::Client { scene_owners, .. } = &mut self.role {
                     scene_owners.insert(scene_id, owner_id);
                 }

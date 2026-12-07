@@ -8,41 +8,35 @@ using UnityEngine;
 namespace BetterTogether.Bridge.Sync
 {
     /// <summary>
-    /// Synchronizes ObjectPool-spawned Hornet skills, tools, silk projectiles, and impact VFX
-    /// as pure-visual stripped ghosts (all damage/physics/FSM scripts removed on remote clients).
-    ///
-    /// Key design details:
-    /// - Filters out audio-only prefabs (e.g. AudioEvent.SpawnAndPlayOneShot) that have no Renderer/ParticleSystem
-    ///   so they never waste bandwidth, stall remote Instantiate, or consume VFX throttle budgets.
-    /// - Defers LocalVfxSpawn emission to TickCollect() so callers (HeroController.Dash / ThrowTool / PlayMaker)
-    ///   finish flipping `localScale.x`, rotating, and activating child sprites BEFORE we capture the initial pose.
-    /// - Resolves unknown remote prefab names from Silksong's ObjectPool even if the local player hasn't cast that
-    ///   skill/tool yet during this session.
+    /// Synchronizes Hornet's ObjectPool-spawned thrown tools (Straight Pin, Threefold Pin, Longpin,
+    /// Tacks, Sting Shards, Boomerangs, Cogflies, Silk Snare), silk projectiles, movement VFX
+    /// (Dash Puff, parent-attached Faydown Cloak Double Jump wings), and detached Harpoon Needle + Thread.
     /// </summary>
     public sealed class VfxSyncBridge
     {
-        private const int MaxLocalTracked = 32;
-        private const int MaxRemoteGhosts = 32;
-        private const float PerPrefabThrottleSec = 0.04f;
+        public const uint HarpoonReservedInstanceId = 0xFFFFFFF0u;
+        private const string HeroAttachedPrefix = "@hero:";
+        private const string HarpoonSpecialPrefab = "@harpoon";
 
-        private readonly BridgeRuntime _runtime;
-        private uint _nextInstanceId = 1;
-        private float _lastTrackTime;
-        private GameObject? _stagingRoot;
+        private const int MaxLocalTracked = 64;
+        private const int MaxRemoteGhosts = 64;
+        private const int MaxSameFrameBurstPerPrefab = 8;
+        private const float PerPrefabBurstWindowSec = 0.03f;
+        private const float MaxLocalTrapLifetimeSec = 30.0f;
+        private const float OrphanGhostSafetyTimeoutSec = 35.0f;
 
-        private readonly Dictionary<string, GameObject?> _prefabCache = new Dictionary<string, GameObject?>(64);
-        private readonly Dictionary<string, bool> _prefabIsVisual = new Dictionary<string, bool>(64);
-        private readonly Dictionary<string, float> _lastSpawnByPrefab = new Dictionary<string, float>(32);
-        private readonly List<PendingLocalSpawn> _pendingLocalSpawns = new List<PendingLocalSpawn>(16);
-        private readonly List<TrackedLocalVfx> _localActive = new List<TrackedLocalVfx>(32);
-        private readonly Dictionary<(uint playerId, uint instanceId), RemoteGhostVfx> _remoteGhosts =
-            new Dictionary<(uint, uint), RemoteGhostVfx>(32);
-        private readonly List<(uint, uint)> _expiredKeys = new List<(uint, uint)>(16);
+        private struct PrefabBurstTracker
+        {
+            public int LastFrame;
+            public int CountInWindow;
+            public float WindowStartTime;
+        }
 
         private struct PendingLocalSpawn
         {
-            public string PrefabName;
+            public string WirePrefabName;
             public GameObject Go;
+            public bool AttachedToHero;
             public float QueuedTime;
         }
 
@@ -50,6 +44,7 @@ namespace BetterTogether.Bridge.Sync
         {
             public uint InstanceId;
             public GameObject Go = null!;
+            public bool AttachedToHero;
             public Vector3 LastPos;
             public float LastRotZ;
             public float LastScaleX;
@@ -58,9 +53,31 @@ namespace BetterTogether.Bridge.Sync
 
         private sealed class RemoteGhostVfx
         {
+            public uint OwnerPlayerId;
             public GameObject Go = null!;
-            public float LastUpdated;
+            public LineRenderer? HarpoonThreadLine;
+            public bool AttachedToAvatar;
+            public float SpawnedAt;
         }
+
+        private readonly BridgeRuntime _runtime;
+        private static Material? _cachedSilkThreadMat;
+        private uint _nextInstanceId = 1;
+        private float _lastTrackTime;
+        private GameObject? _stagingRoot;
+
+        private readonly Dictionary<string, GameObject?> _prefabCache = new Dictionary<string, GameObject?>(64);
+        private readonly Dictionary<string, bool> _prefabIsVisual = new Dictionary<string, bool>(64);
+        private readonly Dictionary<string, PrefabBurstTracker> _burstByPrefab = new Dictionary<string, PrefabBurstTracker>(32);
+        private readonly List<PendingLocalSpawn> _pendingLocalSpawns = new List<PendingLocalSpawn>(16);
+        private readonly List<TrackedLocalVfx> _localActive = new List<TrackedLocalVfx>(64);
+        private readonly Dictionary<(uint playerId, uint instanceId), RemoteGhostVfx> _remoteGhosts =
+            new Dictionary<(uint, uint), RemoteGhostVfx>(64);
+        private readonly List<(uint, uint)> _expiredKeys = new List<(uint, uint)>(16);
+
+        private bool _localHarpoonActive;
+        private Vector3 _lastHarpoonPos;
+        private float _lastHarpoonRotZ;
 
         public VfxSyncBridge(BridgeRuntime runtime)
         {
@@ -71,7 +88,8 @@ namespace BetterTogether.Bridge.Sync
         {
             _pendingLocalSpawns.Clear();
             _localActive.Clear();
-            _lastSpawnByPrefab.Clear();
+            _burstByPrefab.Clear();
+            _localHarpoonActive = false;
             foreach (var kv in _remoteGhosts)
             {
                 if (kv.Value.Go != null) UnityEngine.Object.Destroy(kv.Value.Go);
@@ -84,7 +102,7 @@ namespace BetterTogether.Bridge.Sync
             }
         }
 
-        public void OnLocalPoolSpawn(GameObject prefab, GameObject spawned, Vector3 worldPosition, Quaternion worldRotation)
+        public void OnLocalPoolSpawn(GameObject prefab, GameObject spawned, bool attachedToHero)
         {
             if (!_runtime.Session.IsActive || prefab == null || spawned == null) return;
             var hero = _runtime.PlayerSync.LocalHero;
@@ -96,32 +114,114 @@ namespace BetterTogether.Bridge.Sync
             if (!_prefabCache.TryGetValue(prefabName, out var cached) || cached == null)
                 _prefabCache[prefabName] = prefab;
 
-            // Skip pure-audio or non-visual pooled objects (AudioEvent.SpawnAndPlayOneShot, logic markers, etc.)
             if (!IsVisualPrefab(prefabName, prefab))
                 return;
 
-            float now = Time.unscaledTime;
             if (_localActive.Count + _pendingLocalSpawns.Count >= MaxLocalTracked)
                 return;
-            if (_lastSpawnByPrefab.TryGetValue(prefabName, out float lastAt) && (now - lastAt) < PerPrefabThrottleSec)
-                return;
-            _lastSpawnByPrefab[prefabName] = now;
 
-            // Defer capture to TickCollect so HeroController.Dash / ThrowTool / PlayMaker finishes
-            // flipping localScale.x and setting rotation after ObjectPool.Spawn returns.
+            // Allow multi-projectile bursts in the same frame/window (e.g. Threefold Pin = 3, Tacks = 4-6)
+            float now = Time.unscaledTime;
+            int fc = Time.frameCount;
+            if (_burstByPrefab.TryGetValue(prefabName, out var burst))
+            {
+                if (fc != burst.LastFrame && (now - burst.WindowStartTime) >= PerPrefabBurstWindowSec)
+                {
+                    burst.LastFrame = fc;
+                    burst.WindowStartTime = now;
+                    burst.CountInWindow = 1;
+                }
+                else
+                {
+                    if (burst.CountInWindow >= MaxSameFrameBurstPerPrefab)
+                        return;
+                    burst.CountInWindow++;
+                }
+            }
+            else
+            {
+                burst = new PrefabBurstTracker { LastFrame = fc, CountInWindow = 1, WindowStartTime = now };
+            }
+            _burstByPrefab[prefabName] = burst;
+
             _pendingLocalSpawns.Add(new PendingLocalSpawn
             {
-                PrefabName = prefabName,
+                WirePrefabName = attachedToHero ? (HeroAttachedPrefix + prefabName) : prefabName,
                 Go = spawned,
+                AttachedToHero = attachedToHero,
                 QueuedTime = now,
             });
+        }
+
+        public void UpdateDetachedHarpoon(Transform? harpoonNeedle, Transform? heroRoot)
+        {
+            if (!_runtime.Session.IsActive || heroRoot == null)
+                return;
+
+            bool isDetachedActive = harpoonNeedle != null &&
+                                    harpoonNeedle.gameObject.activeInHierarchy &&
+                                    !harpoonNeedle.IsChildOf(heroRoot);
+
+            if (!isDetachedActive)
+            {
+                if (_localHarpoonActive)
+                {
+                    _localHarpoonActive = false;
+                    _runtime.EnqueueEvent(new BridgeEvent
+                    {
+                        Kind = BridgeEventKind.LocalVfxDespawn,
+                        SceneId = _runtime.Session.CurrentSceneId,
+                        InstanceId = HarpoonReservedInstanceId,
+                    });
+                }
+                return;
+            }
+
+            Vector3 pos = harpoonNeedle!.position;
+            float rotZ = harpoonNeedle.eulerAngles.z;
+            Vector3 sc = harpoonNeedle.lossyScale;
+
+            if (!_localHarpoonActive)
+            {
+                _localHarpoonActive = true;
+                _lastHarpoonPos = pos;
+                _lastHarpoonRotZ = rotZ;
+                _runtime.EnqueueEvent(new BridgeEvent
+                {
+                    Kind = BridgeEventKind.LocalVfxSpawn,
+                    SceneId = _runtime.Session.CurrentSceneId,
+                    InstanceId = HarpoonReservedInstanceId,
+                    TextA = HarpoonSpecialPrefab,
+                    FloatA = pos.x,
+                    FloatB = pos.y,
+                    FloatC = rotZ,
+                    FloatD = sc.x,
+                    FloatE = sc.y,
+                });
+            }
+            else if ((pos - _lastHarpoonPos).sqrMagnitude > 0.001f || Mathf.Abs(Mathf.DeltaAngle(rotZ, _lastHarpoonRotZ)) > 1.5f)
+            {
+                _lastHarpoonPos = pos;
+                _lastHarpoonRotZ = rotZ;
+                _runtime.EnqueueEvent(new BridgeEvent
+                {
+                    Kind = BridgeEventKind.LocalVfxMove,
+                    SceneId = _runtime.Session.CurrentSceneId,
+                    InstanceId = HarpoonReservedInstanceId,
+                    FloatA = pos.x,
+                    FloatB = pos.y,
+                    FloatC = rotZ,
+                    FloatD = sc.x,
+                });
+            }
         }
 
         public void TickCollect()
         {
             float now = Time.unscaledTime;
+            var hero = _runtime.PlayerSync.LocalHero;
 
-            // 1. Flush deferred spawns immediately with their final post-Spawn scale/rotation/position
+            // 1. Flush deferred spawns with final post-Spawn scale/rotation/position
             if (_pendingLocalSpawns.Count > 0)
             {
                 if (_runtime.Session.IsActive)
@@ -132,15 +232,27 @@ namespace BetterTogether.Bridge.Sync
                         if (p.Go == null || !p.Go.activeInHierarchy) continue;
 
                         uint id = _nextInstanceId++;
+                        if (id >= HarpoonReservedInstanceId)
+                        {
+                            _nextInstanceId = 1;
+                            id = 1;
+                        }
+
                         Transform tr = p.Go.transform;
-                        Vector3 pos = tr.position;
-                        Vector3 sc = tr.lossyScale;
+                        bool stillAttached = p.AttachedToHero && hero != null && tr.IsChildOf(hero.transform);
+                        Vector3 pos = stillAttached ? (tr.position - hero!.transform.position) : tr.position;
+                        Vector3 sc = stillAttached ? tr.localScale : tr.lossyScale;
                         float rotZ = tr.eulerAngles.z;
+
+                        string wireName = p.WirePrefabName;
+                        if (p.AttachedToHero && !stillAttached && wireName.StartsWith(HeroAttachedPrefix, StringComparison.Ordinal))
+                            wireName = wireName.Substring(HeroAttachedPrefix.Length);
 
                         _localActive.Add(new TrackedLocalVfx
                         {
                             InstanceId = id,
                             Go = p.Go,
+                            AttachedToHero = stillAttached,
                             LastPos = pos,
                             LastRotZ = rotZ,
                             LastScaleX = sc.x,
@@ -152,7 +264,7 @@ namespace BetterTogether.Bridge.Sync
                             Kind = BridgeEventKind.LocalVfxSpawn,
                             SceneId = _runtime.Session.CurrentSceneId,
                             InstanceId = id,
-                            TextA = p.PrefabName,
+                            TextA = wireName,
                             FloatA = pos.x,
                             FloatB = pos.y,
                             FloatC = rotZ,
@@ -164,12 +276,24 @@ namespace BetterTogether.Bridge.Sync
                 _pendingLocalSpawns.Clear();
             }
 
-            // 2. Expire orphaned remote ghosts
+            // 2. Maintain harpoon thread lines & expire orphaned remote ghosts
             _expiredKeys.Clear();
             foreach (var kv in _remoteGhosts)
             {
-                if (kv.Value.Go == null || now - kv.Value.LastUpdated > 5.0f)
+                var g = kv.Value;
+                if (g.Go == null || (now - g.SpawnedAt) > OrphanGhostSafetyTimeoutSec)
+                {
                     _expiredKeys.Add(kv.Key);
+                    continue;
+                }
+
+                if (g.HarpoonThreadLine != null &&
+                    _runtime.Session.RemotePeers.TryGetValue(g.OwnerPlayerId, out var ownerPeer) &&
+                    ownerPeer.Avatar != null && ownerPeer.Avatar.IsVisible)
+                {
+                    g.HarpoonThreadLine.SetPosition(0, ownerPeer.Avatar.transform.position);
+                    g.HarpoonThreadLine.SetPosition(1, g.Go.transform.position);
+                }
             }
             for (int i = 0; i < _expiredKeys.Count; i++)
             {
@@ -179,7 +303,7 @@ namespace BetterTogether.Bridge.Sync
                 _remoteGhosts.Remove(k);
             }
 
-            // 3. Stream movement/rotation/flip updates for live local projectiles & VFX at 25 Hz
+            // 3. Stream movement/rotation/flip updates for live local projectiles & traps at 25 Hz
             if (!_runtime.Session.IsActive || _localActive.Count == 0) return;
             if (now - _lastTrackTime < 0.04f) return;
             _lastTrackTime = now;
@@ -187,7 +311,7 @@ namespace BetterTogether.Bridge.Sync
             for (int i = _localActive.Count - 1; i >= 0; i--)
             {
                 var entry = _localActive[i];
-                bool dead = entry.Go == null || !entry.Go.activeInHierarchy || (now - entry.SpawnTime > 6.0f);
+                bool dead = entry.Go == null || !entry.Go.activeInHierarchy || (now - entry.SpawnTime > MaxLocalTrapLifetimeSec);
                 if (dead)
                 {
                     _runtime.EnqueueEvent(new BridgeEvent
@@ -199,6 +323,9 @@ namespace BetterTogether.Bridge.Sync
                     _localActive.RemoveAt(i);
                     continue;
                 }
+
+                if (entry.AttachedToHero)
+                    continue; // Parented directly to RemotePlayerAvatar on peers — moves automatically!
 
                 Transform tr = entry.Go!.transform;
                 Vector3 pos = tr.position;
@@ -229,43 +356,70 @@ namespace BetterTogether.Bridge.Sync
         public void HandleRemoteSpawn(uint playerId, uint sceneId, uint instanceId, string prefabName,
             float x, float y, float rotZ, float scaleX, float scaleY)
         {
-            if (sceneId != _runtime.Session.CurrentSceneId) return;
+            if (sceneId != _runtime.Session.CurrentSceneId || string.IsNullOrEmpty(prefabName)) return;
             if (_remoteGhosts.Count >= MaxRemoteGhosts) return;
-
-            GameObject? prefab = ResolvePrefabByName(prefabName);
-            if (prefab == null) return;
 
             var key = (playerId, instanceId);
             if (_remoteGhosts.TryGetValue(key, out var existing) && existing.Go != null)
                 UnityEngine.Object.Destroy(existing.Go);
 
+            if (string.Equals(prefabName, HarpoonSpecialPrefab, StringComparison.Ordinal))
+            {
+                SpawnRemoteHarpoonGhost(playerId, key, x, y, rotZ, scaleX, scaleY);
+                return;
+            }
+
+            bool attachToAvatar = false;
+            string actualPrefabName = prefabName;
+            if (prefabName.StartsWith(HeroAttachedPrefix, StringComparison.Ordinal))
+            {
+                attachToAvatar = true;
+                actualPrefabName = prefabName.Substring(HeroAttachedPrefix.Length);
+            }
+
+            GameObject? prefab = ResolvePrefabByName(actualPrefabName);
+            if (prefab == null) return;
+
             var localHero = _runtime.PlayerSync.LocalHero;
             float z = localHero != null ? localHero.transform.position.z : prefab.transform.position.z;
 
-            // Instantiate under a persistent inactive staging parent with ObjectPoolVfxPatch suppressed so
-            // stripped gameplay scripts (PlayMakerFSM / Enemy / Projectile Awake) NEVER run or ping-pong back!
-            if (_stagingRoot == null)
-            {
-                _stagingRoot = new GameObject("_BT_VfxStaging");
-                _stagingRoot.SetActive(false);
-                UnityEngine.Object.DontDestroyOnLoad(_stagingRoot);
-            }
+            RemotePlayerAvatar? ownerAvatar = null;
+            if (attachToAvatar && _runtime.Session.RemotePeers.TryGetValue(playerId, out var peer))
+                ownerAvatar = peer.Avatar;
+
+            EnsureStagingRoot();
 
             bool prevSuppress = ObjectPoolVfxPatch.Suppress;
             ObjectPoolVfxPatch.Suppress = true;
             GameObject? ghost = null;
             try
             {
-                ghost = UnityEngine.Object.Instantiate(prefab, _stagingRoot.transform);
+                ghost = UnityEngine.Object.Instantiate(prefab, _stagingRoot!.transform);
                 ghost.name = $"BT_VfxGhost_{playerId}_{instanceId}";
                 StripGhostComponentsImmediate(ghost);
-                ghost.transform.SetParent(null, false);
-                ghost.transform.position = new Vector3(x, y, z);
-                ghost.transform.rotation = Quaternion.Euler(0f, 0f, rotZ);
-                ghost.transform.localScale = new Vector3(
-                    Mathf.Abs(scaleX) > 0.001f ? scaleX : 1f,
-                    Mathf.Abs(scaleY) > 0.001f ? scaleY : 1f,
-                    1f);
+
+                if (attachToAvatar && ownerAvatar != null)
+                {
+                    ghost.transform.SetParent(ownerAvatar.transform, false);
+                    ghost.transform.localPosition = new Vector3(x, y, -0.002f);
+                    ghost.transform.localRotation = Quaternion.Euler(0f, 0f, rotZ);
+                    ghost.transform.localScale = new Vector3(
+                        Mathf.Abs(scaleX) > 0.001f ? scaleX : 1f,
+                        Mathf.Abs(scaleY) > 0.001f ? scaleY : 1f,
+                        1f);
+                }
+                else
+                {
+                    attachToAvatar = false;
+                    ghost.transform.SetParent(null, false);
+                    ghost.transform.position = new Vector3(x, y, z);
+                    ghost.transform.rotation = Quaternion.Euler(0f, 0f, rotZ);
+                    ghost.transform.localScale = new Vector3(
+                        Mathf.Abs(scaleX) > 0.001f ? scaleX : 1f,
+                        Mathf.Abs(scaleY) > 0.001f ? scaleY : 1f,
+                        1f);
+                }
+
                 ghost.SetActive(true);
                 EnsureGhostVisualsActive(ghost);
             }
@@ -277,20 +431,102 @@ namespace BetterTogether.Bridge.Sync
             if (ghost == null) return;
             _remoteGhosts[key] = new RemoteGhostVfx
             {
+                OwnerPlayerId = playerId,
                 Go = ghost,
-                LastUpdated = Time.unscaledTime,
+                AttachedToAvatar = attachToAvatar,
+                SpawnedAt = Time.unscaledTime,
             };
+        }
+
+        private void SpawnRemoteHarpoonGhost(
+            uint playerId,
+            (uint, uint) key,
+            float x,
+            float y,
+            float rotZ,
+            float scaleX,
+            float scaleY)
+        {
+            var localHero = _runtime.PlayerSync.LocalHero;
+            float z = localHero != null ? localHero.transform.position.z : 0.004f;
+            Transform? needleTemplate = _runtime.PlayerSync.LocalHarpoonNeedleTemplate;
+
+            EnsureStagingRoot();
+            GameObject ghost;
+            bool prevSuppress = ObjectPoolVfxPatch.Suppress;
+            ObjectPoolVfxPatch.Suppress = true;
+            try
+            {
+                if (needleTemplate != null)
+                {
+                    ghost = UnityEngine.Object.Instantiate(needleTemplate.gameObject, _stagingRoot!.transform);
+                    StripGhostComponentsImmediate(ghost);
+                }
+                else
+                {
+                    ghost = new GameObject();
+                }
+
+                ghost.name = $"BT_HarpoonGhost_{playerId}";
+                ghost.transform.SetParent(null, false);
+                ghost.transform.position = new Vector3(x, y, z);
+                ghost.transform.rotation = Quaternion.Euler(0f, 0f, rotZ);
+                ghost.transform.localScale = new Vector3(
+                    Mathf.Abs(scaleX) > 0.001f ? scaleX : 1f,
+                    Mathf.Abs(scaleY) > 0.001f ? scaleY : 1f,
+                    1f);
+
+                // Attach clean silk thread LineRenderer linking remote Hornet to the harpoon tip
+                var lr = ghost.GetComponent<LineRenderer>() ?? ghost.AddComponent<LineRenderer>();
+                lr.useWorldSpace = true;
+                lr.positionCount = 2;
+                lr.startWidth = 0.045f;
+                lr.endWidth = 0.035f;
+                if (_cachedSilkThreadMat == null)
+                {
+                    Shader? sh = Shader.Find("Sprites/Default");
+                    if (sh != null)
+                        _cachedSilkThreadMat = new Material(sh);
+                }
+                if (_cachedSilkThreadMat != null)
+                    lr.sharedMaterial = _cachedSilkThreadMat;
+                Color silkColor = new Color(0.96f, 0.97f, 1.0f, 0.85f);
+                lr.startColor = silkColor;
+                lr.endColor = silkColor;
+                Vector3 origin = new Vector3(x, y, z);
+                if (_runtime.Session.RemotePeers.TryGetValue(playerId, out var peer) && peer.Avatar != null)
+                    origin = peer.Avatar.transform.position;
+                lr.SetPosition(0, origin);
+                lr.SetPosition(1, new Vector3(x, y, z));
+
+                ghost.SetActive(true);
+                EnsureGhostVisualsActive(ghost);
+
+                _remoteGhosts[key] = new RemoteGhostVfx
+                {
+                    OwnerPlayerId = playerId,
+                    Go = ghost,
+                    HarpoonThreadLine = lr,
+                    AttachedToAvatar = false,
+                    SpawnedAt = Time.unscaledTime,
+                };
+            }
+            finally
+            {
+                ObjectPoolVfxPatch.Suppress = prevSuppress;
+            }
         }
 
         public void HandleRemoteMove(uint playerId, uint sceneId, uint instanceId, float x, float y, float rotZ, float scaleX)
         {
             if (sceneId != _runtime.Session.CurrentSceneId) return;
             if (!_remoteGhosts.TryGetValue((playerId, instanceId), out var ghost) || ghost.Go == null) return;
+            if (ghost.AttachedToAvatar) return;
+
             ghost.Go.transform.position = new Vector3(x, y, ghost.Go.transform.position.z);
             ghost.Go.transform.rotation = Quaternion.Euler(0f, 0f, rotZ);
             var sc = ghost.Go.transform.localScale;
-            ghost.Go.transform.localScale = new Vector3(scaleX, sc.y, sc.z);
-            ghost.LastUpdated = Time.unscaledTime;
+            ghost.Go.transform.localScale = new Vector3(Mathf.Abs(scaleX) > 0.001f ? scaleX : sc.x, sc.y, sc.z);
         }
 
         public void HandleRemoteDespawn(uint playerId, uint instanceId)
@@ -300,6 +536,16 @@ namespace BetterTogether.Bridge.Sync
             {
                 if (ghost.Go != null) UnityEngine.Object.Destroy(ghost.Go);
                 _remoteGhosts.Remove(key);
+            }
+        }
+
+        private void EnsureStagingRoot()
+        {
+            if (_stagingRoot == null)
+            {
+                _stagingRoot = new GameObject("_BT_VfxStaging");
+                _stagingRoot.SetActive(false);
+                UnityEngine.Object.DontDestroyOnLoad(_stagingRoot);
             }
         }
 
@@ -323,7 +569,6 @@ namespace BetterTogether.Bridge.Sync
             GameObject? found = null;
             try
             {
-                // 1. Search ObjectPool's startupPools & pooledObjects (already loaded in memory for hero skills/tools)
                 var pool = ObjectPool.instance;
                 if (pool != null)
                 {
@@ -354,7 +599,6 @@ namespace BetterTogether.Bridge.Sync
                     }
                 }
 
-                // 2. Fallback: loaded prefab GameObjects (only runs once per unseen prefab name)
                 if (found == null)
                 {
                     var all = Resources.FindObjectsOfTypeAll<GameObject>();
@@ -362,7 +606,7 @@ namespace BetterTogether.Bridge.Sync
                     {
                         var go = all[i];
                         if (go == null || go.name != prefabName) continue;
-                        if (go.scene.IsValid()) continue; // prefer prefab asset over live scene instance
+                        if (go.scene.IsValid()) continue;
                         found = go;
                         break;
                     }
@@ -374,10 +618,6 @@ namespace BetterTogether.Bridge.Sync
             return found;
         }
 
-        /// <summary>
-        /// Handles script-driven VFX prefabs like DashEffect whose children are all disabled by default
-        /// until their MonoBehaviour.Play() activates them (which was stripped on the ghost).
-        /// </summary>
         private static void EnsureGhostVisualsActive(GameObject ghost)
         {
             var renderers = ghost.GetComponentsInChildren<Renderer>(false);
@@ -386,7 +626,6 @@ namespace BetterTogether.Bridge.Sync
             var particles = ghost.GetComponentsInChildren<ParticleSystem>(false);
             if (particles.Length > 0) return;
 
-            // Activate primary child tk2dSpriteAnimator(s) (e.g. DashEffect's heroDashPuff)
             var anims = ghost.GetComponentsInChildren<tk2dSpriteAnimator>(true);
             for (int i = 0; i < anims.Length; i++)
             {

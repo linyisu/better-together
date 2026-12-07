@@ -10,6 +10,7 @@ use bt_protocol::{
 pub struct SceneAuthority {
     pub owner_id: PlayerId,
     pub dead_entities: HashSet<NetEntityId>,
+    pub enemy_hp: HashMap<NetEntityId, i32>,
     pub battle_waves: HashMap<String, i32>,
     /// Triggered contraptions / breakables in this active scene (replayed to late entrants,
     /// cleared when the scene empties to match Silksong's non-persistent reset behavior).
@@ -201,9 +202,7 @@ impl RoomState {
 
         // Reconcile ownership of the departed player's scene
         if removed.scene_id != SceneId::NONE {
-            if let Some(d) = self.reconcile_scene_departure(removed.scene_id, player_id) {
-                dispatches.push(d);
-            }
+            dispatches.extend(self.reconcile_scene_departure(removed.scene_id, player_id));
         }
 
         dispatches
@@ -249,9 +248,7 @@ impl RoomState {
 
         // Old scene departure handover
         if old_scene != SceneId::NONE && old_scene != scene_id {
-            if let Some(d) = self.reconcile_scene_departure(old_scene, player_id) {
-                dispatches.push(d);
-            }
+            dispatches.extend(self.reconcile_scene_departure(old_scene, player_id));
         }
 
         // New scene ownership check / snapshot sync
@@ -277,8 +274,14 @@ impl RoomState {
                     });
                 }
             } else {
-                // Send current owner + dead enemies + battle waves to the newly entered peer
+                // Send current owner + dead enemies + battle waves + live wounded enemy HP to the newly entered peer
                 let packet = build_scene_owner_packet(scene_id, entry);
+                let replay_hp: Vec<(NetEntityId, i32)> = entry
+                    .enemy_hp
+                    .iter()
+                    .filter(|(eid, _)| !entry.dead_entities.contains(eid))
+                    .map(|(&eid, &hp)| (eid, hp))
+                    .collect();
                 let replay_triggers: Vec<(String, u8)> = entry
                     .triggered_objects
                     .iter()
@@ -291,6 +294,19 @@ impl RoomState {
                         packet,
                     },
                 });
+                for (entity_id, hp) in replay_hp {
+                    dispatches.push(RoomDispatch {
+                        targets: vec![player_id],
+                        envelope: WireEnvelope {
+                            sender: PlayerId::NONE,
+                            packet: WirePacket::EnemyHp {
+                                scene_id,
+                                entity_id,
+                                hp,
+                            },
+                        },
+                    });
+                }
                 for (object_key, action) in replay_triggers {
                     dispatches.push(RoomDispatch {
                         targets: vec![player_id],
@@ -335,6 +351,26 @@ impl RoomState {
             WirePacket::SceneChange { scene_name, scene_id } => {
                 return self.handle_scene_change(sender, scene_name, scene_id);
             }
+            WirePacket::EnemyHp {
+                scene_id,
+                entity_id,
+                hp,
+            } => {
+                let eff = if scene_id == SceneId::NONE {
+                    self.peer_scene(sender)
+                } else {
+                    scene_id
+                };
+                if eff != SceneId::NONE {
+                    let auth = self.scenes.entry(eff).or_default();
+                    if hp <= 0 {
+                        auth.enemy_hp.remove(&entity_id);
+                        auth.dead_entities.insert(entity_id);
+                    } else if !auth.dead_entities.contains(&entity_id) {
+                        auth.enemy_hp.insert(entity_id, hp);
+                    }
+                }
+            }
             WirePacket::EnemyDie { scene_id, entity_id } => {
                 let eff = if scene_id == SceneId::NONE {
                     self.peer_scene(sender)
@@ -342,7 +378,9 @@ impl RoomState {
                     scene_id
                 };
                 if eff != SceneId::NONE {
-                    self.scenes.entry(eff).or_default().dead_entities.insert(entity_id);
+                    let auth = self.scenes.entry(eff).or_default();
+                    auth.enemy_hp.remove(&entity_id);
+                    auth.dead_entities.insert(entity_id);
                 }
             }
             WirePacket::BattleWave {
@@ -436,14 +474,14 @@ impl RoomState {
         &mut self,
         scene_id: SceneId,
         departed: PlayerId,
-    ) -> Option<RoomDispatch> {
+    ) -> Vec<RoomDispatch> {
         let is_owner = self
             .scenes
             .get(&scene_id)
             .map(|s| s.owner_id == departed)
             .unwrap_or(false);
         if !is_owner {
-            return None;
+            return Vec::new();
         }
 
         let next_owner = self
@@ -453,30 +491,56 @@ impl RoomState {
             .map(|p| p.player_id)
             .unwrap_or(PlayerId::NONE);
 
-        let entry = self.scenes.get_mut(&scene_id)?;
+        let Some(entry) = self.scenes.get_mut(&scene_id) else {
+            return Vec::new();
+        };
         entry.owner_id = next_owner;
 
         if !next_owner.is_valid() {
-            // Scene is now empty; clear transient dead-enemy/wave/contraption records
+            // Scene is now empty; clear transient dead-enemy/hp/wave/contraption records
             entry.dead_entities.clear();
+            entry.enemy_hp.clear();
             entry.battle_waves.clear();
             entry.triggered_objects.clear();
-            return None;
+            return Vec::new();
         }
 
-        let packet = build_scene_owner_packet(scene_id, entry);
+        let replay_hp: Vec<(NetEntityId, i32)> = entry
+            .enemy_hp
+            .iter()
+            .filter(|(eid, _)| !entry.dead_entities.contains(eid))
+            .map(|(&eid, &hp)| (eid, hp))
+            .collect();
+        let owner_packet = build_scene_owner_packet(scene_id, entry);
         let in_scene = self.members_in_scene(scene_id);
         if in_scene.is_empty() {
-            None
-        } else {
-            Some(RoomDispatch {
-                targets: in_scene,
+            return Vec::new();
+        }
+
+        let mut out = Vec::with_capacity(1 + replay_hp.len());
+        // Deliver latest wounded enemy HP BEFORE promoting `next_owner`, so `next_owner`
+        // applies authoritative residual boss/enemy HP while still a Non-Owner (never full-healing!).
+        for (entity_id, hp) in replay_hp {
+            out.push(RoomDispatch {
+                targets: in_scene.clone(),
                 envelope: WireEnvelope {
                     sender: PlayerId::NONE,
-                    packet,
+                    packet: WirePacket::EnemyHp {
+                        scene_id,
+                        entity_id,
+                        hp,
+                    },
                 },
-            })
+            });
         }
+        out.push(RoomDispatch {
+            targets: in_scene,
+            envelope: WireEnvelope {
+                sender: PlayerId::NONE,
+                packet: owner_packet,
+            },
+        });
+        out
     }
 
     fn is_player_in_scene(&self, player_id: PlayerId, scene_id: SceneId) -> bool {
@@ -646,5 +710,68 @@ mod tests {
             d.envelope.packet,
             WirePacket::SceneObjectTrigger { .. }
         )));
+    }
+
+    #[test]
+    fn wounded_boss_hp_replays_to_late_entrant_and_before_owner_handover() {
+        let mut room = RoomState::new("BossRoom", "", "Host", 4);
+        let (p2, _) = room
+            .accept_hello(PROTOCOL_VERSION, "", "Guest".into(), 100)
+            .unwrap();
+        let scene = SceneId::from_name("DeepDocks_Boss");
+        let bench = SceneId::from_name("DeepDocks_Bench");
+        let boss_id = NetEntityId::from_spawn("DeepDocks_Boss", "Lace", 12.0, 4.0, 0);
+
+        // Host enters boss room alone and wounds boss down to 145 HP
+        let _ = room.handle_scene_change(PlayerId::HOST, "DeepDocks_Boss".into(), scene);
+        let _ = room.route_packet(
+            PlayerId::HOST,
+            WirePacket::EnemyHp {
+                scene_id: scene,
+                entity_id: boss_id,
+                hp: 145,
+            },
+            200,
+        );
+
+        // Guest arrives mid-fight -> immediately receives replayed 145 HP!
+        let d_join = room.handle_scene_change(p2, "DeepDocks_Boss".into(), scene);
+        assert!(d_join.iter().any(|d| d.targets == vec![p2]
+            && matches!(
+                d.envelope.packet,
+                WirePacket::EnemyHp { entity_id, hp: 145, .. } if entity_id == boss_id
+            )));
+
+        // Host wounds boss further to 80 HP, then dies/leaves to bench ->
+        // Guest receives EnemyHp(80) BEFORE SceneOwnerChanged(owner = p2)!
+        let _ = room.route_packet(
+            PlayerId::HOST,
+            WirePacket::EnemyHp {
+                scene_id: scene,
+                entity_id: boss_id,
+                hp: 80,
+            },
+            250,
+        );
+        let d_handover = room.handle_scene_change(PlayerId::HOST, "DeepDocks_Bench".into(), bench);
+        let hp_pos = d_handover.iter().position(|d| {
+            d.targets == vec![p2]
+                && matches!(
+                    d.envelope.packet,
+                    WirePacket::EnemyHp { entity_id, hp: 80, .. } if entity_id == boss_id
+                )
+        });
+        let owner_pos = d_handover.iter().position(|d| {
+            d.targets == vec![p2]
+                && matches!(
+                    d.envelope.packet,
+                    WirePacket::SceneOwnerChanged { owner_id, .. } if owner_id == p2
+                )
+        });
+        assert!(hp_pos.is_some() && owner_pos.is_some());
+        assert!(
+            hp_pos.unwrap() < owner_pos.unwrap(),
+            "EnemyHp must arrive before SceneOwnerChanged so newly promoted owner never full-heals boss"
+        );
     }
 }

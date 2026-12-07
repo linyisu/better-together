@@ -11,17 +11,19 @@ namespace BetterTogether.Bridge.Sync
     internal static class CrestCatalog
     {
         private static readonly Dictionary<string, ToolCrestId> NameToId =
-            new Dictionary<string, ToolCrestId>(StringComparer.Ordinal)
+            new Dictionary<string, ToolCrestId>(StringComparer.OrdinalIgnoreCase)
             {
                 ["Hunter_v3"] = ToolCrestId.HunterV3,
-                ["Hunter_v2"] = ToolCrestId.HunterV3,
-                ["Hunter"] = ToolCrestId.HunterV3,
+                ["Hunter_v2"] = ToolCrestId.HunterV2,
+                ["Hunter"] = ToolCrestId.Hunter,
                 ["Reaper"] = ToolCrestId.Reaper,
                 ["Wanderer"] = ToolCrestId.Wanderer,
                 ["Warrior"] = ToolCrestId.Warrior,
                 ["Witch"] = ToolCrestId.Witch,
                 ["Toolmaster"] = ToolCrestId.Toolmaster,
                 ["Spell"] = ToolCrestId.Spell,
+                ["Cursed"] = ToolCrestId.Cursed,
+                ["Cloakless"] = ToolCrestId.Cloakless,
             };
 
         public static ToolCrestId FromName(string? crestName)

@@ -66,6 +66,34 @@ namespace BetterTogether.Bridge.Sync
                 Reset();
         }
 
+        public void OnAdditiveSubSceneLoaded()
+        {
+            // Force re-index on next query so gates/breakables/items in `<Room>_boss` are included
+            _indexedSceneId = 0;
+        }
+
+        public bool IsPersonalOrExcludedPersistentBool(string? sceneName, string? objectId)
+        {
+            if (string.IsNullOrEmpty(objectId)) return false;
+            string activeScene = SceneManager.GetActiveScene().name;
+            if (string.IsNullOrEmpty(activeScene) || !ScenesMatch(activeScene, sceneName ?? string.Empty))
+                return false;
+
+            uint curSceneId = _runtime.Session.CurrentSceneId;
+            if (curSceneId != 0)
+                EnsureSceneIndexed(curSceneId);
+
+            if (!_persistentBools.TryGetValue(objectId!, out var items))
+                return false;
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (SceneMembership.IsPersonalOrExcludedItem(items[i]))
+                    return true;
+            }
+            return false;
+        }
+
         public static string BuildObjectKey(Transform tr)
         {
             if (tr == null) return string.Empty;
@@ -91,8 +119,8 @@ namespace BetterTogether.Bridge.Sync
             if (_indexedSceneId != 0 && _indexedSceneId != curSceneId)
                 Reset();
 
-            string objScene = comp.gameObject.scene.IsValid() ? comp.gameObject.scene.name : SceneManager.GetActiveScene().name;
-            if (string.IsNullOrEmpty(objScene) || NativeEngine.ComputeSceneId(objScene) != curSceneId)
+            string activeScene = SceneManager.GetActiveScene().name;
+            if (!comp.gameObject.scene.IsValid() || !SceneMembership.BelongsToActiveRoom(comp.gameObject.scene, activeScene))
                 return;
 
             // 1. Flush PersistentBoolItem immediately so SceneData.PersistentBools replicates NOW rather than on room exit!
@@ -215,6 +243,7 @@ namespace BetterTogether.Bridge.Sync
             {
                 var pbi = items[i];
                 if (pbi == null) continue;
+                if (SceneMembership.IsPersonalOrExcludedItem(pbi)) continue;
 
                 // Avoid duplicate UnityEvent firing if already broken/loaded with this exact value
                 if (pbi.HasLoadedValue && pbi.LoadedValue == val) continue;
@@ -648,7 +677,7 @@ namespace BetterTogether.Bridge.Sync
 
         private static bool IsInScene(GameObject go, string sceneName)
         {
-            return go != null && go.scene.IsValid() && string.Equals(go.scene.name, sceneName, StringComparison.Ordinal);
+            return go != null && SceneMembership.BelongsToActiveRoom(go.scene, sceneName);
         }
 
         private static bool ScenesMatch(string activeScene, string flagScene)

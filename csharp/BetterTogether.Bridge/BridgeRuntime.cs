@@ -9,6 +9,7 @@ using BetterTogether.Bridge.Steam;
 using BetterTogether.Bridge.Sync;
 using BetterTogether.Native;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace BetterTogether.Bridge
 {
@@ -160,6 +161,17 @@ namespace BetterTogether.Bridge
 
             EnsureEngineCreated(config.PreferredBackend.Value);
             GameInterop.LogMissingBindings(log);
+            SceneManager.sceneLoaded += OnUnitySceneLoaded;
+        }
+
+        private void OnUnitySceneLoaded(Scene scene, LoadSceneMode mode)
+        {
+            if (mode == LoadSceneMode.Additive && SceneMembership.IsAdditiveSubSceneOfActiveRoom(scene, out _))
+            {
+                Log?.LogInfo($"Indexed additive boss/room sub-scene '{scene.name}' into active room '{Session.CurrentSceneName}'");
+                Contraptions?.OnAdditiveSubSceneLoaded();
+                EnemySync?.OnAdditiveSubSceneLoaded(scene);
+            }
         }
 
         public void EnqueueEvent(in BridgeEvent ev)
@@ -989,6 +1001,7 @@ namespace BetterTogether.Bridge
 
         private void OnDestroy()
         {
+            SceneManager.sceneLoaded -= OnUnitySceneLoaded;
             if (Instance == this) Instance = null;
             ShutdownEngine();
         }

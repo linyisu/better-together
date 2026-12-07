@@ -420,6 +420,11 @@ namespace BetterTogether.Bridge.Sync
         public void EmitPersistentBool(string sceneName, string id, bool val)
         {
             if (_suppressFlagEmit || !_runtime.Session.IsActive || !_runtime.EffectiveSyncWorldProgress) return;
+            // Never broadcast personal pickups (Mask Shards, Spool Pieces, Tools, Crests, Rosary chests)
+            // or semi-persistent bench-resetting spawns — teammates must still be able to collect their own!
+            if (_runtime.Contraptions.IsPersonalOrExcludedPersistentBool(sceneName, id))
+                return;
+
             _runtime.EnqueueEvent(new BridgeEvent
             {
                 Kind = BridgeEventKind.LocalWorldFlag,
@@ -488,6 +493,8 @@ namespace BetterTogether.Bridge.Sync
                 switch (flag.Kind)
                 {
                     case WorldFlagKind.PersistentBool:
+                        if (_runtime.Contraptions.IsPersonalOrExcludedPersistentBool(flag.SceneName, flag.Key))
+                            return;
                         if (SceneData.instance != null)
                         {
                             SceneData.instance.PersistentBools.SetValue(new PersistentItemData<bool>
@@ -718,9 +725,23 @@ namespace BetterTogether.Bridge.Sync
                     }
                     else
                     {
-                        // HostWorldOnly: keep guest's personal character, replace SceneData world state
+                        // HostWorldOnly: adopt Host's world SceneData AND story/boss/bellway PlayerData flags
+                        // while preserving 100% of Guest's personal profile (crests, tools, upgrades, currency, bench, cocoon)!
+                        var liveGuestPd = PlayerData.instance;
+                        PersonalPlayerProfile? guestPersonal = liveGuestPd != null
+                            ? PersonalPlayerProfile.ExtractFrom(liveGuestPd, GetLocalPlayerKey(), _runtime.Config.PlayerName.Value)
+                            : null;
+
+                        hostSave.playerData.ResetNonSerializableFields();
+                        guestPersonal?.ApplyTo(hostSave.playerData);
+                        PlayerData.instance = hostSave.playerData;
                         SceneData.instance = hostSave.sceneData;
+                        gm.playerData = hostSave.playerData;
                         gm.sceneData = hostSave.sceneData;
+                        hostSave.playerData.SetupExistingPlayerData();
+                        gm.inputHandler?.RefreshPlayerData();
+                        if (_runtime.PlayerSync.LocalHero != null)
+                            _runtime.PlayerSync.LocalHero.playerData = hostSave.playerData;
                     }
                 }
                 finally

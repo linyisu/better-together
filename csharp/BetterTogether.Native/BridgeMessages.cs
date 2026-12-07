@@ -37,6 +37,10 @@ namespace BetterTogether.Native
         Witch = 5,
         Toolmaster = 6,
         Spell = 7,
+        Hunter = 8,
+        HunterV2 = 9,
+        Cursed = 10,
+        Cloakless = 11,
     }
 
     public enum HostSaveSyncMode : byte

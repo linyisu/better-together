@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+using System.Reflection;
 using HarmonyLib;
 using UnityEngine;
 
@@ -79,6 +81,35 @@ namespace BetterTogether.Bridge.Patches
                 float dur = clip.frames != null ? clip.frames.Length / fps : 0.25f;
                 rt.PlayerSync.OnLocalSubAnimPlayed(t, clip.name, dur);
             }
+        }
+    }
+
+    /// <summary>
+    /// Propagates Silksong room darkness/ambient `CharacterTint` updates from local Hornet onto
+    /// same-scene `RemotePlayerAvatar`s (whose non-player trigger layers otherwise miss room tint zones).
+    /// </summary>
+    [HarmonyPatch]
+    internal static class HeroCharacterTintSyncPatch
+    {
+        private static IEnumerable<MethodBase> TargetMethods()
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            MethodInfo? mi = typeof(CharacterTint).GetMethod("UpdateTint", flags);
+            if (mi != null)
+                yield return mi;
+        }
+
+        private static void Postfix(CharacterTint __instance)
+        {
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive || __instance == null) return;
+
+            var hero = rt.PlayerSync.LocalHero;
+            if (hero == null || __instance.gameObject != hero.gameObject) return;
+
+            var heroSprite = hero.GetComponent<tk2dSprite>();
+            if (heroSprite != null)
+                rt.PlayerSync.SyncAmbientTintToAvatars(heroSprite.color);
         }
     }
 }
