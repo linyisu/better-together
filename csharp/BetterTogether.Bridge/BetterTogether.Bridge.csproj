@@ -41,6 +41,10 @@
       <HintPath>$(ManagedDir)/TeamCherry.Localization.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="TeamCherry.SharedUtils">
+      <HintPath>$(ManagedDir)/TeamCherry.SharedUtils.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="com.rlabrecque.steamworks.net">
       <HintPath>$(ManagedDir)/com.rlabrecque.steamworks.net.dll</HintPath>
       <Private>false</Private>

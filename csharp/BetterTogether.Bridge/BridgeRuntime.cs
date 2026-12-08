@@ -925,7 +925,10 @@ namespace BetterTogether.Bridge
                         pState.SceneId = cmd.SceneId;
                         PlayerSync.RefreshAvatarVisibilities();
                         if (cmd.SceneId != 0 && cmd.SceneId == Session.CurrentSceneId)
+                        {
                             PlayerSync.BroadcastCurrentMainAnimImmediate();
+                            EnemySync.OnPeerEnteredCurrentScene();
+                        }
                     }
                     return true;
 

@@ -269,7 +269,11 @@ impl RoomState {
             let needs_owner = self
                 .scenes
                 .get(&scene_id)
-                .map(|s| !s.owner_id.is_valid() || !self.is_player_in_scene(s.owner_id, scene_id))
+                .map(|s| {
+                    !s.owner_id.is_valid()
+                        || !self.is_player_in_scene(s.owner_id, scene_id)
+                        || self.paused_peers.contains(&s.owner_id)
+                })
                 .unwrap_or(true);
 
             let entry = self.scenes.entry(scene_id).or_default();

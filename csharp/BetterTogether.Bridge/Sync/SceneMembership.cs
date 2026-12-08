@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using HutongGames.PlayMaker;
 using UnityEngine;
@@ -13,8 +15,10 @@ namespace BetterTogether.Bridge.Sync
     ///    the active room's `SceneId`, whereas preloaded adjacent rooms (`GameManager.nextSceneName`
     ///    or `<ActiveScene>b` without `_`) are distinct rooms and must NOT be scanned early.
     /// 2. `PersistentBoolItem`s representing personal player loot (Mask Shards, Silk Spool Pieces,
-    ///    Tools, Crests, Memory Lockets, Rosary caches, shop items, or semi-persistent bench-reset
-    ///    spawns) are detected structurally by component/FSM actions — zero hardcoded item ID lists.
+    ///    Memory Lockets, Personal/Shop Tools, Relics, Rosary caches, or semi-persistent bench-reset
+    ///    spawns) are detected structurally by component/FSM actions — zero hardcoded item ID lists —
+    ///    and remembered across scene unloads so cross-scene `PersistentBool` broadcasts never wipe
+    ///    uncollected personal loot in another player's world.
     /// </summary>
     internal static class SceneMembership
     {
@@ -26,6 +30,9 @@ namespace BetterTogether.Bridge.Sync
 
         private static readonly ConditionalWeakTable<PersistentBoolItem, BoolBox> PersonalItemCache =
             new ConditionalWeakTable<PersistentBoolItem, BoolBox>();
+        private static readonly HashSet<string> RecordedPersonalKeys = new HashSet<string>(128, StringComparer.Ordinal);
+        private static readonly FieldInfo? PickupItemField =
+            typeof(CollectableItemPickup).GetField("item", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 
         private static readonly string[] PersonalRewardActionPrefixes =
         {
@@ -94,7 +101,27 @@ namespace BetterTogether.Bridge.Sync
 
             bool excluded = ComputeIsPersonalOrExcluded(item);
             PersonalItemCache.Add(item, new BoolBox(excluded));
+            if (excluded)
+                RecordPersonalKey(item);
             return excluded;
+        }
+
+        public static bool IsRecordedPersonalKey(string? sceneName, string? objectId)
+        {
+            if (string.IsNullOrEmpty(sceneName) || string.IsNullOrEmpty(objectId))
+                return false;
+            return RecordedPersonalKeys.Contains(sceneName + "\n" + objectId);
+        }
+
+        private static void RecordPersonalKey(PersistentBoolItem item)
+        {
+            try
+            {
+                var data = item.ItemData;
+                if (data != null && !string.IsNullOrEmpty(data.SceneName) && !string.IsNullOrEmpty(data.ID))
+                    RecordedPersonalKeys.Add(data.SceneName + "\n" + data.ID);
+            }
+            catch { }
         }
 
         private static bool ComputeIsPersonalOrExcluded(PersistentBoolItem item)
@@ -117,9 +144,19 @@ namespace BetterTogether.Bridge.Sync
             if (go.GetComponent<DialDoorBridge>() != null)
                 return true;
 
-            if (go.GetComponentInChildren<CollectableItemPickup>(true) != null ||
-                go.GetComponentInParent<CollectableItemPickup>(true) != null)
+            CollectableItemPickup? pickup = go.GetComponentInChildren<CollectableItemPickup>(true)
+                ?? go.GetComponentInParent<CollectableItemPickup>(true);
+            if (pickup != null)
             {
+                // Shared unique progression pickups (ToolCrest, ToolItem, unique Keys/Plot items) are
+                // synchronized to all teammates via `@item:` so their world pickup state MAY sync;
+                // personal pickups (Rosaries, Shards, Mask/Spool pieces, Memory Lockets, Relics, Maps)
+                // MUST remain un-synced so every player can collect their own!
+                SavedItem? saved = PickupItemField?.GetValue(pickup) as SavedItem;
+                if (saved is ToolItem || saved is ToolCrest)
+                    return false;
+                if (saved is CollectableItem col && WorldSaveSyncBridge.IsSharedProgressionCollectable(col))
+                    return false;
                 return true;
             }
 

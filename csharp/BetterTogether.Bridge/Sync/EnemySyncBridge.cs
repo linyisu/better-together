@@ -47,6 +47,8 @@ namespace BetterTogether.Bridge.Sync
         public Vector2 LastSentPos;
         public float LastSentScaleX;
         public float LastMotionSentAt = -10f;
+        public float? SavedGravityScale;
+        public List<Behaviour>? DisabledAiBehaviours;
     }
 
     /// <summary>
@@ -319,13 +321,16 @@ namespace BetterTogether.Bridge.Sync
             if (sceneId != _runtime.Session.CurrentSceneId) return;
             EnsureSceneScanned();
 
+            bool isOwner = _runtime.Session.IsSceneOwner(sceneId);
+            ApplySceneOwnershipStateToAllEnemies(isOwner);
+
             if (deadEntities != null)
             {
                 for (int i = 0; i < deadEntities.Count; i++)
                     ApplyRemoteDeath(deadEntities[i]);
             }
 
-            if (battleWaves != null && !_runtime.Session.IsSceneOwner(sceneId))
+            if (battleWaves != null && !isOwner)
             {
                 for (int i = 0; i < battleWaves.Count; i++)
                 {
@@ -334,6 +339,117 @@ namespace BetterTogether.Bridge.Sync
                     int cleanWave = isCompleted ? 0 : rawWave;
                     HandleRemoteBattleWave(sceneId, battleWaves[i].BattleObjectName, cleanWave, isCompleted);
                 }
+            }
+
+            if (isOwner)
+                BroadcastLiveEnemySnapshots();
+        }
+
+        public void OnPeerEnteredCurrentScene()
+        {
+            if (!_runtime.Session.IsActive || !_runtime.Session.IsCurrentSceneOwner())
+                return;
+            EnsureSceneScanned();
+            BroadcastLiveEnemySnapshots();
+        }
+
+        public bool ShouldSuppressNonOwnerEnemyFsmEvent(Fsm fsm)
+        {
+            if (fsm == null || fsm.FsmComponent == null) return false;
+            var go = fsm.FsmComponent.gameObject;
+            if (go == null) return false;
+
+            if (FsmOwnerTable.TryGetValue(fsm.FsmComponent, out var binding) &&
+                binding != null &&
+                binding.Enemy.SceneId == _runtime.Session.CurrentSceneId)
+            {
+                return !binding.Enemy.Dead;
+            }
+
+            var tracked = FindByGameObject(go);
+            return tracked != null && !tracked.Dead;
+        }
+
+        private void ApplySceneOwnershipStateToAllEnemies(bool isOwner)
+        {
+            for (int i = 0; i < _list.Count; i++)
+                ApplyEnemyOwnershipState(_list[i], isOwner);
+        }
+
+        private static void ApplyEnemyOwnershipState(TrackedEnemy e, bool isOwner)
+        {
+            if (e.Dead || e.Hm == null) return;
+
+            if (!isOwner)
+            {
+                if (e.Rb != null && !e.SavedGravityScale.HasValue)
+                {
+                    e.SavedGravityScale = e.Rb.gravityScale;
+                    e.Rb.gravityScale = 0f;
+                    e.Rb.linearVelocity = Vector2.zero;
+                }
+                if (e.DisabledAiBehaviours == null)
+                {
+                    e.DisabledAiBehaviours = new List<Behaviour>(4);
+                    DisableIfPresent<Walker>(e.Hm.gameObject, e.DisabledAiBehaviours);
+                    DisableIfPresent<WalkerV2>(e.Hm.gameObject, e.DisabledAiBehaviours);
+                    DisableIfPresent<Climber>(e.Hm.gameObject, e.DisabledAiBehaviours);
+                    DisableIfPresent<FlockFlyer>(e.Hm.gameObject, e.DisabledAiBehaviours);
+                }
+            }
+            else
+            {
+                if (e.Rb != null && e.SavedGravityScale.HasValue)
+                {
+                    e.Rb.gravityScale = e.SavedGravityScale.Value;
+                    e.SavedGravityScale = null;
+                }
+                if (e.DisabledAiBehaviours != null)
+                {
+                    for (int i = 0; i < e.DisabledAiBehaviours.Count; i++)
+                    {
+                        var b = e.DisabledAiBehaviours[i];
+                        if (b != null) b.enabled = true;
+                    }
+                    e.DisabledAiBehaviours = null;
+                }
+            }
+        }
+
+        private static void DisableIfPresent<T>(GameObject go, List<Behaviour> disabledList) where T : Behaviour
+        {
+            var comps = go.GetComponents<T>();
+            for (int i = 0; i < comps.Length; i++)
+            {
+                if (comps[i] != null && comps[i].enabled)
+                {
+                    comps[i].enabled = false;
+                    disabledList.Add(comps[i]);
+                }
+            }
+        }
+
+        private void BroadcastLiveEnemySnapshots()
+        {
+            for (int i = 0; i < _list.Count; i++)
+            {
+                var e = _list[i];
+                if (e.Dead || e.Hm == null || !e.Hm.gameObject.activeInHierarchy) continue;
+                foreach (var kv in e.FsmsByKey)
+                {
+                    var fsm = kv.Value;
+                    if (fsm == null || string.IsNullOrEmpty(fsm.ActiveStateName)) continue;
+                    uint seq = ++e.NextFsmStepSeq;
+                    _runtime.EnqueueEvent(new BridgeEvent
+                    {
+                        Kind = BridgeEventKind.LocalEnemyFsmState,
+                        SceneId = e.SceneId,
+                        EntityId = e.EntityId,
+                        TextA = kv.Key,
+                        TextB = $"{seq}#{fsm.ActiveStateName}",
+                    });
+                }
+                OnOwnerHealthChanged(e.Hm);
             }
         }
 
@@ -1897,6 +2013,8 @@ namespace BetterTogether.Bridge.Sync
             _byHm[hm] = tracked;
             _byGo[hm.gameObject] = tracked;
             _list.Add(tracked);
+
+            ApplyEnemyOwnershipState(tracked, _runtime.Session.IsSceneOwner(sceneId));
 
             if (_deadInScene.Contains(entityId))
                 ApplyRemoteDeath(entityId);

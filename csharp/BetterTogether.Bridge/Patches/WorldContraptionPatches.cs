@@ -445,4 +445,16 @@ namespace BetterTogether.Bridge.Patches
             rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Activate);
         }
     }
+
+    [HarmonyPatch(typeof(ItemReceptacle), "AcceptedPrompt")]
+    internal static class ItemReceptacleSyncPatch
+    {
+        private static void Postfix(ItemReceptacle __instance)
+        {
+            if (__instance == null) return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.Contraptions.OnLocalContraptionTriggered(__instance, SceneObjectAction.Open);
+        }
+    }
 }

@@ -1,7 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using BetterTogether.Bridge.Interop;
+using BetterTogether.Bridge.Sync;
 using HarmonyLib;
+using TeamCherry.SharedUtils;
 using UnityEngine;
 
 namespace BetterTogether.Bridge.Patches
@@ -141,16 +144,71 @@ namespace BetterTogether.Bridge.Patches
         }
     }
 
+    [HarmonyPatch(typeof(PlayerData), nameof(PlayerData.IntAdd))]
+    internal static class PlayerDataIntAddPatch
+    {
+        private static void Postfix(PlayerData __instance, string intName)
+        {
+            if (__instance == null || string.IsNullOrEmpty(intName)) return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.WorldSaveSync.EmitPlayerDataInt(intName, __instance.GetInt(intName));
+        }
+    }
+
+    [HarmonyPatch(typeof(PlayerData), nameof(PlayerData.IncrementInt))]
+    internal static class PlayerDataIncrementIntPatch
+    {
+        private static void Postfix(PlayerData __instance, string intName)
+        {
+            if (__instance == null || string.IsNullOrEmpty(intName)) return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.WorldSaveSync.EmitPlayerDataInt(intName, __instance.GetInt(intName));
+        }
+    }
+
+    [HarmonyPatch(typeof(PlayerData), nameof(PlayerData.DecrementInt))]
+    internal static class PlayerDataDecrementIntPatch
+    {
+        private static void Postfix(PlayerData __instance, string intName)
+        {
+            if (__instance == null || string.IsNullOrEmpty(intName)) return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.WorldSaveSync.EmitPlayerDataInt(intName, __instance.GetInt(intName));
+        }
+    }
+
     /// <summary>
-    /// Catches Silksong contraptions (e.g. `Lever.Hit`, `PersistentPressurePlate.Activate`) that
-    /// mutate `PlayerData` via `VariableExtensionsGeneric.SetVariable(fieldName, value)` instead of
-    /// `PlayerData.SetBool` / `PlayerData.SetInt`.
+    /// Hooks Silksong's real `TeamCherry.SharedUtils.VariableExtensions.SetVariable` (both generic
+    /// `bool`/`int` overloads and the 4-arg untyped overload) used by `SetPlayerDataVariable`,
+    /// `PlayerDataCollectable` (Slab Keys, Maps, Silk Hearts), `QuestTargetPlayerDataBools` (Fleas),
+    /// `CollectableItemBasic.uniqueCollectBool`, `ItemReceptacle`, `Lever.Hit`, and `PersistentPressurePlate`.
     /// </summary>
-    [HarmonyPatch(typeof(GenericVariableExtension.VariableExtensionsGeneric),
-        nameof(GenericVariableExtension.VariableExtensionsGeneric.SetVariable),
-        new[] { typeof(object), typeof(string), typeof(object), typeof(Type) })]
+    [HarmonyPatch]
     internal static class PlayerDataSetVariablePatch
     {
+        private static IEnumerable<MethodBase> TargetMethods()
+        {
+            Type extType = typeof(VariableExtensions);
+            const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            foreach (MethodInfo mi in extType.GetMethods(flags))
+            {
+                if (mi.Name != nameof(VariableExtensions.SetVariable))
+                    continue;
+                if (mi.IsGenericMethodDefinition && mi.GetGenericArguments().Length == 1)
+                {
+                    yield return mi.MakeGenericMethod(typeof(bool));
+                    yield return mi.MakeGenericMethod(typeof(int));
+                }
+                else if (!mi.IsGenericMethodDefinition && mi.GetParameters().Length == 4)
+                {
+                    yield return mi;
+                }
+            }
+        }
+
         private static void Postfix(object obj, string fieldName, object value)
         {
             if (obj == null || string.IsNullOrEmpty(fieldName)) return;
@@ -164,6 +222,71 @@ namespace BetterTogether.Bridge.Patches
                 rt.WorldSaveSync.EmitPlayerDataBool(fieldName, b);
             else if (value is int n)
                 rt.WorldSaveSync.EmitPlayerDataInt(fieldName, n);
+        }
+    }
+
+    [HarmonyPatch(typeof(ShopItem), nameof(ShopItem.SetPurchased), new[] { typeof(Action), typeof(int) })]
+    internal static class ShopPurchaseScopePatch
+    {
+        private static void Prefix() => WorldSaveSyncBridge.EnterShopPurchase();
+        private static void Postfix() => WorldSaveSyncBridge.ExitShopPurchase();
+    }
+
+    [HarmonyPatch(typeof(ToolItem), nameof(ToolItem.Unlock), new[] { typeof(Action), typeof(ToolItem.PopupFlags) })]
+    internal static class SharedToolUnlockSyncPatch
+    {
+        private static void Prefix(ToolItem __instance, out bool __state)
+        {
+            __state = __instance != null && !__instance.IsUnlocked;
+        }
+
+        private static void Postfix(ToolItem __instance, bool __state)
+        {
+            if (!__state || __instance == null || !__instance.IsUnlocked) return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.WorldSaveSync.OnLocalToolUnlocked(__instance);
+        }
+    }
+
+    [HarmonyPatch(typeof(ToolCrest), nameof(ToolCrest.Unlock))]
+    internal static class SharedCrestUnlockSyncPatch
+    {
+        private static void Prefix(ToolCrest __instance, out bool __state)
+        {
+            __state = __instance != null && !__instance.IsUnlocked;
+        }
+
+        private static void Postfix(ToolCrest __instance, bool __state)
+        {
+            if (!__state || __instance == null || !__instance.IsUnlocked) return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.WorldSaveSync.OnLocalCrestUnlocked(__instance);
+        }
+    }
+
+    [HarmonyPatch(typeof(CollectableItem), nameof(CollectableItem.Collect), new[] { typeof(int), typeof(bool) })]
+    internal static class SharedCollectableCollectSyncPatch
+    {
+        private static void Postfix(CollectableItem __instance, int amount)
+        {
+            if (__instance == null || amount <= 0) return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.WorldSaveSync.OnLocalCollectableChanged(__instance, amount);
+        }
+    }
+
+    [HarmonyPatch(typeof(CollectableItem), nameof(CollectableItem.Take), new[] { typeof(int), typeof(bool) })]
+    internal static class SharedCollectableTakeSyncPatch
+    {
+        private static void Postfix(CollectableItem __instance, int amount)
+        {
+            if (__instance == null || amount <= 0) return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return;
+            rt.WorldSaveSync.OnLocalCollectableChanged(__instance, -amount);
         }
     }
 

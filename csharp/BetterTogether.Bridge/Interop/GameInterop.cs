@@ -148,6 +148,13 @@ namespace BetterTogether.Bridge.Interop
         public static readonly Action<WeaverLiftButton>? WeaverLiftButtonOnHit =
             CompileVoidMethod<WeaverLiftButton>("OnHit");
 
+        public static readonly AccessTools.FieldRef<CollectableItem, Quest?>? CollectableItemUseQuestForCap =
+            TryFieldRef<CollectableItem, Quest?>("useQuestForCap");
+        public static readonly AccessTools.FieldRef<ItemReceptacle, bool>? ItemReceptacleIsActivated =
+            TryFieldRef<ItemReceptacle, bool>("isActivated");
+        public static readonly Action<ItemReceptacle>? ItemReceptacleStartedActivated =
+            CompileVoidMethod<ItemReceptacle>("StartedActivated");
+
         public static readonly AccessTools.FieldRef<PersistentItem<bool>, PlayMakerFSM?>? PersistentBoolFsm =
             TryFieldRef<PersistentItem<bool>, PlayMakerFSM?>("fsm");
         public static readonly AccessTools.FieldRef<PersistentItem<bool>, bool>? PersistentBoolStarted =

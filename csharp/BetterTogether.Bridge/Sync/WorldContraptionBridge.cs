@@ -162,6 +162,9 @@ namespace BetterTogether.Bridge.Sync
         public bool IsPersonalOrExcludedPersistentBool(string? sceneName, string? objectId)
         {
             if (string.IsNullOrEmpty(objectId)) return false;
+            if (SceneMembership.IsRecordedPersonalKey(sceneName, objectId))
+                return true;
+
             string activeScene = SceneManager.GetActiveScene().name;
             if (string.IsNullOrEmpty(activeScene) || !ScenesMatch(activeScene, sceneName ?? string.Empty))
                 return false;
@@ -698,6 +701,16 @@ namespace BetterTogether.Bridge.Sync
             {
                 if (GameInterop.TrapdoorIsOpen == null || !GameInterop.TrapdoorIsOpen(trapdoor))
                     trapdoor.OpenDoor(action == SceneObjectAction.OpenNegative ? -1 : 1);
+                return true;
+            }
+
+            var receptacle = target.GetComponent<ItemReceptacle>();
+            if (receptacle != null)
+            {
+                if (GameInterop.ItemReceptacleIsActivated == null || !GameInterop.ItemReceptacleIsActivated(receptacle))
+                {
+                    try { GameInterop.ItemReceptacleStartedActivated?.Invoke(receptacle); } catch { }
+                }
                 return true;
             }
 
@@ -1338,6 +1351,7 @@ namespace BetterTogether.Bridge.Sync
             IndexComponents<HarpoonRingSlideLock>(sceneName);
             IndexComponents<TempPressurePlate>(sceneName);
             IndexComponents<Trapdoor>(sceneName);
+            IndexComponents<ItemReceptacle>(sceneName);
             IndexComponents<WeaverLiftButton>(sceneName);
             IndexComponents<UnlockablePropBase>(sceneName);
             IndexComponents<PersistentActivator>(sceneName);
@@ -1394,6 +1408,7 @@ namespace BetterTogether.Bridge.Sync
             {
                 var pbi = pBools[i];
                 if (pbi == null || !IsInScene(pbi.gameObject, sceneName)) continue;
+                _ = SceneMembership.IsPersonalOrExcludedItem(pbi);
                 RegisterObjectKeys(pbi.gameObject);
                 string id = pbi.ItemData?.ID ?? pbi.gameObject.name;
                 if (string.IsNullOrEmpty(id)) continue;

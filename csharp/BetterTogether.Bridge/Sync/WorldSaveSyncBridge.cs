@@ -1,6 +1,7 @@
 using System;
 using System.Reflection;
 using System.Text;
+using BetterTogether.Bridge.Interop;
 using BetterTogether.Native;
 using GlobalEnums;
 using UnityEngine;
@@ -19,6 +20,18 @@ namespace BetterTogether.Bridge.Sync
     {
         private static readonly FieldInfo? HazardRespawningHeroField =
             typeof(GameManager).GetField("hazardRespawningHero", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
+        private const string ItemToolPrefix = "@item:tool:";
+        private const string ItemCrestPrefix = "@item:crest:";
+        private const string ItemCollectablePrefix = "@item:col:";
+        private static int _shopPurchaseDepth;
+
+        public static void EnterShopPurchase() => _shopPurchaseDepth++;
+        public static void ExitShopPurchase()
+        {
+            if (_shopPurchaseDepth > 0) _shopPurchaseDepth--;
+        }
+        public static bool IsInShopPurchase => _shopPurchaseDepth > 0;
 
         private readonly BridgeRuntime _runtime;
         private bool _suppressFlagEmit;
@@ -484,6 +497,58 @@ namespace BetterTogether.Bridge.Sync
             });
         }
 
+        public void OnLocalToolUnlocked(ToolItem tool)
+        {
+            if (_suppressFlagEmit || !_runtime.Session.IsActive || !_runtime.EffectiveSyncWorldProgress || tool == null)
+                return;
+            // Share all Silk Skills (Type == Skill) and all world/boss/chapel tools; vendor tools stay per-player.
+            if (IsInShopPurchase && tool.Type != ToolItemType.Skill)
+                return;
+
+            string name = tool.name;
+            if (string.IsNullOrEmpty(name)) return;
+            EmitPlayerDataBool(ItemToolPrefix + name, true);
+        }
+
+        public void OnLocalCrestUnlocked(ToolCrest crest)
+        {
+            if (_suppressFlagEmit || !_runtime.Session.IsActive || !_runtime.EffectiveSyncWorldProgress || crest == null)
+                return;
+            if (crest.IsHidden || string.Equals(crest.name, "Cursed", StringComparison.Ordinal) ||
+                string.Equals(crest.name, "Cloakless", StringComparison.Ordinal))
+            {
+                return;
+            }
+            if (string.IsNullOrEmpty(crest.name)) return;
+            EmitPlayerDataBool(ItemCrestPrefix + crest.name, true);
+        }
+
+        public void OnLocalCollectableChanged(CollectableItem item, int delta)
+        {
+            if (_suppressFlagEmit || !_runtime.Session.IsActive || !_runtime.EffectiveSyncWorldProgress || item == null || delta == 0)
+                return;
+            if (IsInShopPurchase || !IsSharedProgressionCollectable(item))
+                return;
+
+            string name = item.name;
+            if (string.IsNullOrEmpty(name)) return;
+            EmitPlayerDataInt(ItemCollectablePrefix + name, delta);
+        }
+
+        public static bool IsSharedProgressionCollectable(CollectableItem? item)
+        {
+            if (item == null) return false;
+            if (item.IsConsumable()) return false;
+            if (item is DeliveryQuestItem || item is CollectableItemMemento)
+                return false;
+            if (GameInterop.CollectableItemUseQuestForCap != null && GameInterop.CollectableItemUseQuestForCap(item) != null)
+                return false;
+            // Memory Lockets (`Crest Socket Unlocker`) remain personal per-player upgrades
+            if (string.Equals(item.name, "Crest Socket Unlocker", StringComparison.Ordinal))
+                return false;
+            return true;
+        }
+
         public void HandleRemoteWorldFlag(in WorldFlagValue flag)
         {
             if (!_runtime.EffectiveSyncWorldProgress) return;
@@ -517,10 +582,20 @@ namespace BetterTogether.Bridge.Sync
                         }
                         break;
                     case WorldFlagKind.PlayerDataBool:
+                        if (!string.IsNullOrEmpty(flag.Key) && flag.Key.StartsWith("@item:", StringComparison.Ordinal))
+                        {
+                            ApplyRemoteSharedItemBool(flag.Key, flag.BoolValue);
+                            return;
+                        }
                         if (PlayerData.instance != null && !string.IsNullOrEmpty(flag.Key))
                             PlayerData.instance.SetBool(flag.Key, flag.BoolValue);
                         break;
                     case WorldFlagKind.PlayerDataInt:
+                        if (!string.IsNullOrEmpty(flag.Key) && flag.Key.StartsWith("@item:", StringComparison.Ordinal))
+                        {
+                            ApplyRemoteSharedItemInt(flag.Key, flag.IntValue);
+                            return;
+                        }
                         if (PlayerData.instance != null && !string.IsNullOrEmpty(flag.Key))
                             PlayerData.instance.SetInt(flag.Key, flag.IntValue);
                         break;
@@ -536,6 +611,50 @@ namespace BetterTogether.Bridge.Sync
             finally
             {
                 _suppressFlagEmit = false;
+            }
+        }
+
+        private static void ApplyRemoteSharedItemBool(string key, bool val)
+        {
+            if (!val) return;
+            if (key.StartsWith(ItemToolPrefix, StringComparison.Ordinal))
+            {
+                string toolName = key.Substring(ItemToolPrefix.Length);
+                ToolItem? tool = ToolItemManager.GetToolByName(toolName);
+                if (tool != null && !tool.IsUnlocked)
+                {
+                    // Use non-blocking ItemGet toast so teammate input is never frozen mid-jump!
+                    tool.Unlock(null, ToolItem.PopupFlags.ItemGet);
+                }
+            }
+            else if (key.StartsWith(ItemCrestPrefix, StringComparison.Ordinal))
+            {
+                string crestName = key.Substring(ItemCrestPrefix.Length);
+                ToolCrest? crest = ToolItemManager.GetCrestByName(crestName);
+                if (crest != null && !crest.IsUnlocked)
+                    crest.Unlock();
+            }
+        }
+
+        private static void ApplyRemoteSharedItemInt(string key, int delta)
+        {
+            if (delta == 0 || !key.StartsWith(ItemCollectablePrefix, StringComparison.Ordinal))
+                return;
+            string itemName = key.Substring(ItemCollectablePrefix.Length);
+            CollectableItem? item = CollectableItemManager.GetItemByName(itemName);
+            if (item == null || !IsSharedProgressionCollectable(item))
+                return;
+
+            if (delta > 0)
+            {
+                if (item.CollectedAmount == 0)
+                    item.Collect(delta, showPopup: true);
+            }
+            else
+            {
+                int takeAmt = Math.Min(item.CollectedAmount, -delta);
+                if (takeAmt > 0)
+                    item.Take(takeAmt, showCounter: false);
             }
         }
 

@@ -77,6 +77,8 @@ const PERSONAL_PREFIXES_LOWER: &[&str] = &[
     "collectable",
     "relic",
     "quill",
+    "purchased",
+    "merchantenclave",
 ];
 
 /// Case-insensitive tokens that mark personal stats, currency, inventory slots, or upgrades.
@@ -87,6 +89,8 @@ const PERSONAL_TOKENS_LOWER: &[&str] = &[
     "silk",
     "health",
     "heartpiece",
+    "spool",
+    "toolmetal",
     "damage",
     "slot",
     "notch",
@@ -101,7 +105,7 @@ const PERSONAL_TOKENS_LOWER: &[&str] = &[
 ];
 
 /// Explicit story/world exceptions that happen to contain one of `PERSONAL_TOKENS_LOWER`
-/// (e.g. "silk" in a world boss/door flag) and MUST still synchronize across the team.
+/// (e.g. "silk" in a world boss/door/skill flag) and MUST still synchronize across the team.
 const SHARED_WORLD_OVERRIDES_LOWER: &[&str] = &[
     "defeated",
     "unlocked",
@@ -121,6 +125,10 @@ const SHARED_WORLD_OVERRIDES_LOWER: &[&str] = &[
     "boss",
     "act2",
     "act3",
+    "hassilk",
+    "boundcrest",
+    "extrablueslot",
+    "extrayellowslot",
 ];
 
 impl WorldFlagFilter {
@@ -129,6 +137,9 @@ impl WorldFlagFilter {
         if field_name.is_empty() {
             return false;
         }
+        if field_name.starts_with("@item:") {
+            return true;
+        }
         !Self::is_personal_or_transient(field_name)
     }
 
@@ -136,6 +147,9 @@ impl WorldFlagFilter {
     pub fn should_sync_pd_int(field_name: &str) -> bool {
         if field_name.is_empty() {
             return false;
+        }
+        if field_name.starts_with("@item:") {
+            return true;
         }
         !Self::is_personal_or_transient(field_name)
     }
@@ -150,11 +164,18 @@ impl WorldFlagFilter {
             .iter()
             .any(|prefix| lower.starts_with(prefix))
         {
+            // Allow shared extra-slot & crest-upgrader unlocks despite `tool` / `crest` tokens
+            if lower == "unlockedextrablueslot" || lower == "unlockedextrayellowslot" {
+                return false;
+            }
             return true;
         }
 
-        // Personal map ownership (`has...Map`) stays per-player unless it's a world station unlock
-        if lower.starts_with("has") && lower.ends_with("map") {
+        // Personal map/pin ownership (`has...Map`, `hasPin...`, `hasMarker...`) stays per-player
+        if (lower.starts_with("has") && lower.ends_with("map"))
+            || lower.starts_with("haspin")
+            || lower.starts_with("hasmarker")
+        {
             return true;
         }
 
@@ -201,6 +222,13 @@ mod tests {
         assert!(WorldFlagFilter::should_sync_pd_bool("defeatedLace1"));
         assert!(WorldFlagFilter::should_sync_pd_bool("defeatedSilkBoss"));
         assert!(WorldFlagFilter::should_sync_pd_bool("openedBellGate"));
+        assert!(WorldFlagFilter::should_sync_pd_bool("hasSilkCharge"));
+        assert!(WorldFlagFilter::should_sync_pd_bool("hasSilkBomb"));
+        assert!(WorldFlagFilter::should_sync_pd_bool("hasSilkSpecial"));
+        assert!(WorldFlagFilter::should_sync_pd_bool("UnlockedExtraBlueSlot"));
+        assert!(WorldFlagFilter::should_sync_pd_bool("@item:tool:Silk Spear"));
+        assert!(!WorldFlagFilter::should_sync_pd_bool("purchasedGrindleSimpleKey"));
+        assert!(!WorldFlagFilter::should_sync_pd_bool("tookGreymoor17Spool"));
         assert!(WorldFlagFilter::should_sync_pd_int("bellwayProgress"));
     }
 }

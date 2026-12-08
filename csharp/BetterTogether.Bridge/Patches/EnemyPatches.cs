@@ -335,13 +335,22 @@ namespace BetterTogether.Bridge.Patches
     {
         private static bool Prefix(Fsm __instance, FsmEvent? fsmEvent)
         {
-            if (fsmEvent == null) return true;
+            if (fsmEvent == null || __instance == null) return true;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive) return true;
+
+            // 1. Suppress autonomous enemy FSM transitions on Non-Owner so enemies never
+            //    wake up, roll, or attack differently from SceneOwner.
+            if (!EnemySyncBridge.IsApplyingRemoteFsmState &&
+                !rt.Session.IsCurrentSceneOwner() &&
+                rt.EnemySync.ShouldSuppressNonOwnerEnemyFsmEvent(__instance))
+            {
+                return false;
+            }
+
+            // 2. Per-player one-way Boss Gate Guard (`BG CLOSE` / `BG OPEN`)
             string? ev = fsmEvent.Name;
             if (ev == null || ev.Length < 7 || ev[0] != 'B' || ev[1] != 'G')
-                return true;
-
-            var rt = BridgeRuntime.Instance;
-            if (rt == null || !rt.Session.IsActive || __instance == null)
                 return true;
 
             return rt.EnemySync.OnBeforeBgGateEvent(__instance, ev);
@@ -551,6 +560,39 @@ namespace BetterTogether.Bridge.Patches
 
             // Only let enemy aggro/vision AlertRanges see remote teammates — never room/doorway/cutscene
             // triggers, which would otherwise lock gates prematurely on a player standing outside!
+            if (__instance.GetComponentInParent<HealthManager>(true) == null)
+                return;
+
+            var col = __instance.GetComponent<Collider2D>();
+            if (col == null) return;
+            uint myScene = rt.Session.CurrentSceneId;
+
+            foreach (var kv in rt.Session.RemotePeers)
+            {
+                var p = kv.Value;
+                if (p.SceneId != myScene || p.Avatar == null || !p.Avatar.IsVisible) continue;
+                if (col.OverlapPoint(p.Avatar.transform.position))
+                {
+                    __result = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Lets SceneOwner enemy `TrackTriggerObjects.IsInside` (used by wake/aggro triggers) detect
+    /// same-scene remote teammates identically to local Hornet.
+    /// </summary>
+    [HarmonyPatch(typeof(TrackTriggerObjects), nameof(TrackTriggerObjects.IsInside), MethodType.Getter)]
+    internal static class TrackTriggerObjectsRemotePeerPatch
+    {
+        private static void Postfix(TrackTriggerObjects __instance, ref bool __result)
+        {
+            if (__result || __instance == null) return;
+            var rt = BridgeRuntime.Instance;
+            if (rt == null || !rt.Session.IsActive || !rt.Session.IsCurrentSceneOwner()) return;
+
             if (__instance.GetComponentInParent<HealthManager>(true) == null)
                 return;
 
